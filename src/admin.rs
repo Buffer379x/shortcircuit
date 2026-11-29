@@ -38,7 +38,7 @@ use sqlx::SqlitePool;
 use crate::{
     admin::admin_security::{AuditAction, AuditActor, AuditOutcome, audit_event},
     analytics::Analytics,
-    auth::{Auth, AuthError, IssuedSession, KeyMeta, Session},
+    auth::{Auth, AuthError, BootstrapKind, IssuedSession, KeyMeta, Session},
     domains,
     http::response_headers,
     input::{PublicHosts, normalize_host},
@@ -316,16 +316,27 @@ async fn setup(
     body: Result<Json<Setup>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let input = json_payload(body)?;
-    let issued = refused_attempt(
-        &state,
-        AuditAction::AccountSetup,
-        state
-            .auth
-            .setup(&input.token, &input.username, &input.password)
-            .await,
-    )
-    .await?;
-    discard_staged_restore(&state, "account_setup").await;
+    // Only a valid token sets a staged restore aside, so refused attempts never touch it.
+    let held = if state
+        .auth
+        .bootstrap_valid(BootstrapKind::Setup, &input.token)
+        .await
+    {
+        hold_staged_restore(&state).await
+    } else {
+        None
+    };
+    let result = state
+        .auth
+        .setup_with(
+            &input.token,
+            &input.username,
+            &input.password,
+            held.is_some(),
+        )
+        .await;
+    let result = finish_reset(&state, held, result, "account_setup").await;
+    let issued = refused_attempt(&state, AuditAction::AccountSetup, result).await?;
     Ok(session_response(&state.config, issued, StatusCode::CREATED))
 }
 
@@ -362,13 +373,21 @@ async fn recover(
     body: Result<Json<Recovery>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let input = json_payload(body)?;
-    let issued = refused_attempt(
-        &state,
-        AuditAction::AccountRecovery,
-        state.auth.recover(&input.token, &input.password).await,
-    )
-    .await?;
-    discard_staged_restore(&state, "account_recovery").await;
+    let held = if state
+        .auth
+        .bootstrap_valid(BootstrapKind::Recovery, &input.token)
+        .await
+    {
+        hold_staged_restore(&state).await
+    } else {
+        None
+    };
+    let result = state
+        .auth
+        .recover_with(&input.token, &input.password, held.is_some())
+        .await;
+    let result = finish_reset(&state, held, result, "account_recovery").await;
+    let issued = refused_attempt(&state, AuditAction::AccountRecovery, result).await?;
     Ok(session_response(&state.config, issued, StatusCode::OK))
 }
 
@@ -423,20 +442,65 @@ async fn change_password(
     body: Result<Json<PasswordChange>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let input = json_payload(body)?;
-    let updated = state
+    let held = hold_staged_restore(&state).await;
+    let result = state
         .auth
-        .change_password(
+        .change_password_with(
             &token.0,
             &input.current_password,
             &input.password,
             input.keep_keys,
+            held.is_some(),
         )
-        .await?;
-    discard_staged_restore(&state, "password_change").await;
+        .await;
+    let updated = finish_reset(&state, held, result, "password_change").await?;
     Ok(session_response(&state.config, updated, StatusCode::OK))
 }
 
-/// Discards a browser restore that was staged before the credentials were reset, so it cannot
+/// Sets a staged browser restore aside before a credential reset commits, so that no crash can
+/// later activate it with the earlier credentials. A held restore is never applied, and the
+/// next start removes it.
+async fn hold_staged_restore(state: &AppState) -> Option<crate::restore::HeldRestore> {
+    let database = state.database.clone()?;
+    match tokio::task::spawn_blocking(move || crate::restore::hold_pending_restore(&database)).await
+    {
+        Ok(Ok(held)) => held,
+        _ => {
+            tracing::warn!("could not set the staged browser restore aside");
+            None
+        }
+    }
+}
+
+/// Discards a held restore after a successful reset, whose transaction recorded the discard, or
+/// stages it again after a failed one. A restore staged while the reset ran is discarded too.
+async fn finish_reset<T>(
+    state: &AppState,
+    held: Option<crate::restore::HeldRestore>,
+    result: Result<T, AuthError>,
+    reason: &'static str,
+) -> Result<T, AuthError> {
+    if let Some(held) = held {
+        let succeeded = result.is_ok();
+        let finished = tokio::task::spawn_blocking(move || {
+            if succeeded {
+                held.discard()
+            } else {
+                held.restage()
+            }
+        })
+        .await;
+        if !matches!(finished, Ok(Ok(()))) {
+            tracing::warn!("could not finish the set-aside browser restore");
+        }
+    }
+    if result.is_ok() {
+        discard_staged_restore(state, reason).await;
+    }
+    result
+}
+
+/// Discards a browser restore that was staged while the credentials were reset, so it cannot
 /// bring back earlier credentials at the next restart. The discard is audited as a
 /// `restore_cancel` entry with the reason. The upload route checks the session again after
 /// staging, which covers an upload that finishes after this point.

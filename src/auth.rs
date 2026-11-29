@@ -219,6 +219,18 @@ impl Auth {
         username: &str,
         password: &str,
     ) -> Result<IssuedSession, AuthError> {
+        self.setup_with(token, username, password, false).await
+    }
+
+    /// Like `setup`. `restore_discarded` records, in the same transaction, that the caller set a
+    /// staged browser restore aside for this reset.
+    pub(crate) async fn setup_with(
+        &self,
+        token: &str,
+        username: &str,
+        password: &str,
+        restore_discarded: bool,
+    ) -> Result<IssuedSession, AuthError> {
         let username = valid_label(username).ok_or(AuthError::Invalid)?;
         let kind = BootstrapKind::Setup;
         let digest = self.check_bootstrap(kind, token).await?;
@@ -237,6 +249,9 @@ impl Auth {
             return Err(AuthError::Conflict);
         }
         let session = insert_session(&mut transaction, &hash).await?;
+        if restore_discarded {
+            record_restore_discard(&mut transaction, "account_setup").await?;
+        }
         record_audit(
             &mut transaction,
             AuditAction::AccountSetup,
@@ -300,6 +315,16 @@ impl Auth {
     }
 
     pub async fn recover(&self, token: &str, password: &str) -> Result<IssuedSession, AuthError> {
+        self.recover_with(token, password, false).await
+    }
+
+    /// Like `recover`, see `setup_with` for `restore_discarded`.
+    pub(crate) async fn recover_with(
+        &self,
+        token: &str,
+        password: &str,
+        restore_discarded: bool,
+    ) -> Result<IssuedSession, AuthError> {
         let kind = BootstrapKind::Recovery;
         let digest = self.check_bootstrap(kind, token).await?;
         let hash = self.hash_password(password).await?;
@@ -315,6 +340,9 @@ impl Auth {
         let session = replace_sessions(&mut transaction, &hash).await?;
         // Recovery assumes the previous credentials are compromised, including derived keys.
         revoke_all_keys(&mut transaction, "account_recovery").await?;
+        if restore_discarded {
+            record_restore_discard(&mut transaction, "account_recovery").await?;
+        }
         record_audit(
             &mut transaction,
             AuditAction::AccountRecovery,
@@ -365,6 +393,19 @@ impl Auth {
         password: &str,
         keep_keys: bool,
     ) -> Result<IssuedSession, AuthError> {
+        self.change_password_with(token, current, password, keep_keys, false)
+            .await
+    }
+
+    /// Like `change_password`, see `setup_with` for `restore_discarded`.
+    pub(crate) async fn change_password_with(
+        &self,
+        token: &str,
+        current: &str,
+        password: &str,
+        keep_keys: bool,
+        restore_discarded: bool,
+    ) -> Result<IssuedSession, AuthError> {
         let verified = self.verify_current_session(token, current).await?;
         let hash = self.hash_password(password).await?;
         let mut transaction = self.pool.begin().await?;
@@ -388,6 +429,9 @@ impl Auth {
         let session = replace_sessions(&mut transaction, &hash).await?;
         if !keep_keys {
             revoke_all_keys(&mut transaction, "password_change").await?;
+        }
+        if restore_discarded {
+            record_restore_discard(&mut transaction, "password_change").await?;
         }
         record_audit(
             &mut transaction,
@@ -561,6 +605,11 @@ impl Auth {
         .await?;
         transaction.commit().await?;
         Ok(())
+    }
+
+    /// Whether a setup or recovery token is currently valid, without consuming it.
+    pub(crate) async fn bootstrap_valid(&self, kind: BootstrapKind, token: &str) -> bool {
+        self.check_bootstrap(kind, token).await.is_ok()
     }
 
     async fn check_bootstrap(
@@ -738,6 +787,23 @@ impl KeyRequest {
         .await?;
         Ok(issued_key(row, &secret))
     }
+}
+
+/// Records that a staged browser restore was discarded for a credential reset.
+async fn record_restore_discard(
+    connection: &mut SqliteConnection,
+    reason: &'static str,
+) -> Result<(), AuthError> {
+    record_audit_details(
+        connection,
+        AuditAction::RestoreCancel,
+        AuditActor::Admin,
+        None,
+        AuditOutcome::Success,
+        Some(&serde_json::json!({ "reason": reason })),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Revokes every API key and records one `key_revoke` entry per key with the reason.

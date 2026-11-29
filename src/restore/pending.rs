@@ -19,6 +19,8 @@ struct RestorePaths {
     pending: PathBuf,
     applying: PathBuf,
     result: PathBuf,
+    /// A staged restore set aside during a credential reset. It is never applied.
+    held: PathBuf,
 }
 
 impl RestorePaths {
@@ -27,6 +29,7 @@ impl RestorePaths {
             pending: sibling(database, ".restore-pending.sqlite")?,
             applying: sibling(database, ".restore-applying.sqlite")?,
             result: sibling(database, ".restore-result")?,
+            held: sibling(database, ".restore-held.sqlite")?,
         })
     }
 
@@ -167,6 +170,57 @@ pub(crate) fn cancel_pending_restore(database: &Path) -> io::Result<()> {
     directory.sync_all()
 }
 
+/// A staged restore set aside while the credentials are reset. Setting it aside before the reset
+/// commits means a crash at any point can never activate it with the earlier credentials: a held
+/// file is discarded at the next start.
+pub(crate) struct HeldRestore {
+    paths: RestorePaths,
+}
+
+/// Sets a staged browser restore aside, or returns `None` when none is staged.
+pub(crate) fn hold_pending_restore(database: &Path) -> io::Result<Option<HeldRestore>> {
+    let paths = RestorePaths::new(database)?;
+    if regular_metadata(&paths.pending)?.is_none() {
+        return Ok(None);
+    }
+    let directory = File::open(parent(&paths.pending))?;
+    fs::rename(&paths.pending, &paths.held)?;
+    directory.sync_all()?;
+    Ok(Some(HeldRestore { paths }))
+}
+
+impl HeldRestore {
+    /// Discards the restore after the reset committed.
+    pub(crate) fn discard(self) -> io::Result<()> {
+        let directory = File::open(parent(&self.paths.held))?;
+        fs::remove_file(&self.paths.held)?;
+        directory.sync_all()
+    }
+
+    /// Stages the restore again after the reset failed. If another restore was staged in the
+    /// meantime, that one stays and this one is discarded.
+    pub(crate) fn restage(self) -> io::Result<()> {
+        let directory = File::open(parent(&self.paths.held))?;
+        if self.paths.ensure_can_stage().is_ok() {
+            fs::hard_link(&self.paths.held, &self.paths.pending)?;
+        }
+        fs::remove_file(&self.paths.held)?;
+        directory.sync_all()
+    }
+}
+
+/// Removes a restore that a credential reset set aside but could not finish discarding.
+fn discard_held(database: &Path) -> io::Result<()> {
+    let paths = RestorePaths::new(database)?;
+    if regular_metadata(&paths.held)?.is_some() {
+        let directory = File::open(parent(&paths.held))?;
+        fs::remove_file(&paths.held)?;
+        directory.sync_all()?;
+        tracing::info!("discarded a browser restore that was set aside by a credential reset");
+    }
+    Ok(())
+}
+
 pub(crate) fn restore_status(database: &Path) -> RestoreStatus {
     read_status(database).unwrap_or(RestoreStatus::Unavailable)
 }
@@ -197,6 +251,9 @@ fn read_status(database: &Path) -> io::Result<RestoreStatus> {
 /// Take the server's shared lock after processing a staged activation offline.
 pub async fn apply_pending_restore(database: &Path) -> io::Result<(File, Option<bool>)> {
     let shared = data_lock(database, false)?;
+    if discard_held(database).is_err() {
+        tracing::warn!("could not remove a browser restore set aside by a credential reset");
+    }
     match has_pending_work(database) {
         Ok(true) => {}
         Ok(false) => return Ok((shared, None)),

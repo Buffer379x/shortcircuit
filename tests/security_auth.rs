@@ -882,3 +882,145 @@ async fn a_restore_staged_before_a_credential_reset_never_activates() {
         );
     }
 }
+
+#[tokio::test]
+async fn destination_changes_and_sign_ins_outlive_a_flood_and_bulk_edits_stay_bounded() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let created = app
+        .call(
+            &owner,
+            Method::POST,
+            "/api/v1/links",
+            Some(json!({"host": "go.example", "slug": "bulk", "target": "https://example.org/0"})),
+        )
+        .await;
+    let id = body(created).await["id"].as_i64().unwrap();
+    for edit in 1..=30 {
+        let response = app
+            .call(
+                &owner,
+                Method::PATCH,
+                &format!("/api/v1/links/{id}"),
+                Some(json!({"target": format!("https://example.org/{edit}")})),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    // Thirty edits by one actor share one entry per minute that counts them.
+    let changes: Vec<(Option<String>,)> = sqlx::query_as(
+        "SELECT details FROM admin_audit WHERE action = 'link_target_change' ORDER BY id",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert!((1..=2).contains(&changes.len()), "{changes:?}");
+    let total: i64 = changes
+        .iter()
+        .map(|(details,)| {
+            details
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .and_then(|value| value["count"].as_i64())
+                .unwrap_or(1)
+        })
+        .sum();
+    assert_eq!(total, 30);
+    let login = app
+        .anonymous(
+            "/api/v1/auth/login",
+            json!({"username": "Owner", "password": PASSWORD}),
+        )
+        .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    // 1,100 unprotected entries later, the destination change and the sign-in remain.
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1100)
+         INSERT INTO admin_audit (action, actor, actor_id, outcome)
+         SELECT 'monitoring_update', 'admin', 1, 'success' FROM n",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    assert!(app.audit_count("link_target_change").await >= 1);
+    let sign_ins: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM admin_audit WHERE action = 'login' AND outcome = 'success'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(sign_ins, 1);
+}
+
+#[tokio::test]
+async fn purging_an_empty_history_records_nothing() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let created = app
+        .call(
+            &owner,
+            Method::POST,
+            "/api/v1/links",
+            Some(json!({"host": "go.example", "slug": "empty", "target": "https://example.org/a"})),
+        )
+        .await;
+    let id = body(created).await["id"].as_i64().unwrap();
+    let before = app.audit().await.len();
+    let purge = app
+        .call(
+            &owner,
+            Method::DELETE,
+            &format!("/api/v1/links/{id}/history"),
+            None,
+        )
+        .await;
+    assert_eq!(purge.status(), StatusCode::NO_CONTENT);
+    assert_eq!(app.audit().await.len(), before);
+    assert_eq!(app.security_rows_for("link_history_purge").await, 0);
+}
+
+#[tokio::test]
+async fn a_failed_reset_keeps_the_staged_restore_and_a_set_aside_one_never_activates() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    app.stage_restore(&owner).await;
+    // A refused password change and a refused recovery leave the staged restore in place.
+    let refused = app
+        .change_password(
+            &owner,
+            json!({"current_password": "not-the-password", "password": NEW_PASSWORD}),
+        )
+        .await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let recovery = app
+        .anonymous(
+            "/api/v1/auth/recover",
+            json!({"token": "0".repeat(64), "password": RECOVERED_PASSWORD}),
+        )
+        .await;
+    assert_eq!(recovery.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(app.restore_status(&owner).await, "pending_restart");
+    assert_eq!(app.audit_count("restore_cancel").await, 0);
+
+    // A reset sets the staged restore aside before it commits. If the process stops before the
+    // set-aside file is removed, the next start removes it instead of applying it.
+    let pending = app.database.with_file_name(format!(
+        "{}.restore-pending.sqlite",
+        app.database.file_name().unwrap().to_string_lossy()
+    ));
+    let held = pending.with_file_name(
+        pending
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace("pending", "held"),
+    );
+    assert!(pending.exists(), "{}", pending.display());
+    std::fs::rename(&pending, &held).unwrap();
+    app.pool.close().await;
+    let (_lock, applied) = apply_pending_restore(&app.database).await.unwrap();
+    assert_eq!(applied, None);
+    assert!(!held.exists());
+    let pool = open_database(&app.database).await.unwrap();
+    assert!(Auth::new(pool).login("Owner", PASSWORD).await.is_ok());
+}

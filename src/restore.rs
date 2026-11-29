@@ -22,7 +22,10 @@ use crate::backup::MAX_SNAPSHOT_BYTES;
 mod pending;
 
 pub use pending::apply_pending_restore;
-pub(crate) use pending::{PendingUpload, RestoreStatus, cancel_pending_restore, restore_status};
+pub(crate) use pending::{
+    HeldRestore, PendingUpload, RestoreStatus, cancel_pending_restore, hold_pending_restore,
+    restore_status,
+};
 const MARKER_NAME: &str = "shortcircuit_backup_metadata";
 const MARKER_SQL: &str = "CREATE TABLE shortcircuit_backup_metadata (
     id INTEGER PRIMARY KEY CHECK (id = 1),
