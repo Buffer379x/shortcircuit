@@ -595,7 +595,7 @@
                           },
                           "details": {
                             "type": "object",
-                            "description": "Non-secret details for some actions. domain_delete records host, links, target, count, and environment. A refused entry that aggregates repeated attempts of the same action and actor within one UTC minute has count, the number of attempts. Omitted when the entry has none."
+                            "description": "Non-secret details for some actions. domain_delete records host, links, target, count, and environment. An entry that aggregates repeated refused attempts, or repeated successful security-relevant actions, of the same action, actor, and details within one UTC minute has count, the number of actions, and objects, up to 20 distinct object IDs. Omitted when the entry has none."
                           }
                         },
                         "required": [

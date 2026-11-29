@@ -307,8 +307,10 @@ async fn the_policy_is_opt_in_and_checks_every_destination_write() {
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()["location"], legacy);
 
+    // Repeated changes by one actor within a minute share one entry that counts them.
     let audit: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM admin_audit WHERE action = 'destination_policy_update'",
+        "SELECT sum(coalesce(json_extract(details, '$.count'), 1)) FROM admin_audit
+         WHERE action = 'destination_policy_update'",
     )
     .fetch_one(&app.pool)
     .await

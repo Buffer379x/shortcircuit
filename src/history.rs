@@ -274,7 +274,7 @@ pub(crate) async fn read(
 }
 
 /// Deletes a link's history and records the purge, with the actor and the link only, in the
-/// administrative audit log.
+/// administrative audit log. A purge of an empty history changes nothing and is not recorded.
 pub(crate) async fn purge(
     pool: &SqlitePool,
     hosts: &[String],
@@ -293,10 +293,15 @@ pub(crate) async fn purge(
     if !visible {
         return Ok(false);
     }
-    sqlx::query("DELETE FROM link_history WHERE link_id = ?")
+    let deleted = sqlx::query("DELETE FROM link_history WHERE link_id = ?")
         .bind(link_id)
         .execute(&mut *transaction)
-        .await?;
+        .await?
+        .rows_affected();
+    // A purge that deleted nothing removed no evidence and is not recorded.
+    if deleted == 0 {
+        return Ok(true);
+    }
     record_audit(
         &mut transaction,
         AuditAction::LinkHistoryPurge,
