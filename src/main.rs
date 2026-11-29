@@ -10,12 +10,13 @@ use std::{
 };
 
 use shortcircuit::{
-    AdminConfig, AdminServices, Analytics, Auth, BackupSchedule, BootstrapKind, JobReports,
-    ListenerLimits, Monitor, Notifier, Operations, OperationsEnvironment, PublicControls,
-    PublicHosts, RateLimit, RuntimeSettings, TitleLookup, TrustedProxies, admin_router_with,
-    apply_pending_restore, create_snapshot, data_lock, install_panic_hook,
-    open_database_with_timeout, public_router_with_controls, raise_open_file_limit,
-    restore_snapshot, serve_listener, supervise,
+    ADMIN_MAX_CONNECTIONS, AdminConfig, AdminServices, Analytics, Auth, BackupSchedule,
+    BootstrapKind, JobReports, ListenerLimits, Monitor, Notifier, Operations,
+    OperationsEnvironment, PUBLIC_MAX_CONNECTIONS, PublicControls, PublicHosts, RateLimit,
+    RuntimeSettings, TitleLookup, TrustedProxies, admin_router_with, apply_pending_restore,
+    connection_budgets, create_snapshot, data_lock, install_panic_hook, open_database_with_timeout,
+    public_router_with_controls, raise_open_file_limit, restore_snapshot, serve_listener,
+    supervise,
 };
 use tokio::{net::TcpListener, sync::watch, time};
 use tracing_subscriber::EnvFilter;
@@ -123,7 +124,16 @@ fn rate_limit(variable: &str) -> Result<Option<RateLimit>, AppError> {
 }
 
 async fn serve() -> Result<(), AppError> {
-    raise_open_file_limit();
+    let open_files = raise_open_file_limit();
+    let (public_budget, admin_budget) = connection_budgets(open_files);
+    if (public_budget, admin_budget) != (PUBLIC_MAX_CONNECTIONS, ADMIN_MAX_CONNECTIONS) {
+        tracing::warn!(
+            open_files,
+            public = public_budget,
+            admin = admin_budget,
+            "the open file limit is below the connection budgets; they were reduced to fit. Raise the hard limit, for example with --ulimit nofile=65536:65536"
+        );
+    }
     let database_busy_timeout = busy_timeout()?;
     // Container values for operational settings are start values. Settings > Operations can
     // override each one; they are validated here, before any migration runs.
@@ -138,6 +148,12 @@ async fn serve() -> Result<(), AppError> {
             "TRUSTED_PROXIES contains network ranges; every peer in them can set the client address, so enter only the proxy's exact address"
         );
     }
+    let public_limits = ListenerLimits::PUBLIC
+        .with_max_connections(public_budget)
+        .with_trusted_peers(proxies.clone());
+    let admin_limits = ListenerLimits::ADMIN
+        .with_max_connections(admin_budget)
+        .with_trusted_peers(proxies.clone());
     let public_controls = PublicControls {
         proxies: proxies.clone(),
         password: rate_limit("RATE_LIMIT_PUBLIC_PASSWORD")?.unwrap_or(RateLimit::PASSWORD_DEFAULT),
@@ -272,7 +288,7 @@ async fn serve() -> Result<(), AppError> {
             Some(analytics.clone()),
             public_controls,
         ),
-        ListenerLimits::PUBLIC,
+        public_limits,
         wait_for_stop(receiver.clone()),
     );
     let admin = serve_listener(
@@ -290,7 +306,7 @@ async fn serve() -> Result<(), AppError> {
                 runtime_settings: Some(settings),
             },
         ),
-        ListenerLimits::ADMIN,
+        admin_limits,
         wait_for_stop(receiver),
     );
     let stop_deadline = async move {

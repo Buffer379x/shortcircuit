@@ -8,8 +8,8 @@ use std::{
 
 use axum::{Router, extract::ConnectInfo, routing::get};
 use shortcircuit::{
-    AdminConfig, ListenerLimits, PublicHosts, admin_router, open_database, public_router,
-    serve_listener,
+    AdminConfig, ListenerLimits, PublicHosts, TrustedProxies, admin_router, open_database,
+    public_router, serve_listener,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -73,11 +73,15 @@ async fn status(address: SocketAddr, head: &str) -> u16 {
         .unwrap_or_else(|| panic!("no HTTP response: {response:?}"))
 }
 
+const LARGE_RESPONSE: usize = 32 * 1024 * 1024;
+
 fn probe_router() -> Router {
-    Router::new().route(
-        "/peer",
-        get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.ip().to_string() }),
-    )
+    Router::new()
+        .route(
+            "/peer",
+            get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.ip().to_string() }),
+        )
+        .route("/large", get(|| async { vec![b'x'; LARGE_RESPONSE] }))
 }
 
 async fn database() -> (tempfile::TempDir, sqlx::SqlitePool) {
@@ -252,4 +256,84 @@ async fn shutdown_finishes_after_open_connections_close() {
 fn listener_limits_reject_zero_values() {
     assert!(ListenerLimits::new("test", Duration::ZERO, 1).is_err());
     assert!(ListenerLimits::new("test", Duration::from_secs(1), 0).is_err());
+}
+
+#[tokio::test]
+async fn one_peer_can_hold_only_its_share_of_the_connection_budget() {
+    let limits = limits("public", Duration::from_secs(30), 16).with_max_connections_per_peer(2);
+    let server = start(probe_router(), limits.clone()).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut stream = TcpStream::connect(server.address).await.unwrap();
+        stream.write_all(b"GET /peer HTTP/1.1\r\n").await.unwrap();
+        held.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut refused = TcpStream::connect(server.address).await.unwrap();
+    let _ = refused
+        .write_all(b"GET /peer HTTP/1.1\r\nHost: go.example\r\n\r\n")
+        .await;
+    let (response, closed) = read_until_closed(&mut refused, Duration::from_secs(2)).await;
+    assert!(closed && response.is_empty(), "{response:?}");
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        status(
+            server.address,
+            "GET /peer HTTP/1.1\r\nHost: go.example\r\nConnection: close\r\n\r\n"
+        )
+        .await,
+        200
+    );
+
+    // A trusted reverse proxy carries many clients and has no per-peer cap.
+    let trusted = start(
+        probe_router(),
+        limits.with_trusted_peers(TrustedProxies::parse("127.0.0.1").unwrap()),
+    )
+    .await;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let mut stream = TcpStream::connect(trusted.address).await.unwrap();
+        stream.write_all(b"GET /peer HTTP/1.1\r\n").await.unwrap();
+        held.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        status(
+            trusted.address,
+            "GET /peer HTTP/1.1\r\nHost: go.example\r\nConnection: close\r\n\r\n"
+        )
+        .await,
+        200
+    );
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_the_response_is_disconnected() {
+    let limits =
+        limits("test", Duration::from_secs(30), 4).with_write_timeout(Duration::from_millis(500));
+    let server = start(probe_router(), limits).await;
+    let mut stream = TcpStream::connect(server.address).await.unwrap();
+    stream
+        .write_all(b"GET /large HTTP/1.1\r\nHost: go.example\r\n\r\n")
+        .await
+        .unwrap();
+    // Read nothing while the server's writes stall, then drain what arrived.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut received = 0;
+    let mut closed = false;
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        match timeout(Duration::from_secs(3), stream.read(&mut buffer)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                closed = true;
+                break;
+            }
+            Ok(Ok(read)) => received += read,
+            Err(_) => break,
+        }
+    }
+    assert!(closed, "the stalled connection stays open");
+    assert!(received < LARGE_RESPONSE, "the whole response was sent");
 }
