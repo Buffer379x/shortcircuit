@@ -807,13 +807,18 @@ pub(crate) fn extract_title(body: &[u8], latin1: bool) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
+/// Decodes the named entities `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, and `&nbsp;` and
+/// numeric character references that name a printable character. Anything else is kept as
+/// written. The input is untrusted page text, so offsets are only taken at ASCII bytes, which
+/// are always character boundaries.
 pub(crate) fn decode_entities(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(position) = rest.find('&') {
         output.push_str(&rest[..position]);
         rest = &rest[position..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        // The longest accepted reference, `&#x10FFFF;`, ends within the first 12 bytes.
+        let Some(end) = rest.bytes().take(12).position(|byte| byte == b';') else {
             output.push('&');
             rest = &rest[1..];
             continue;
@@ -850,9 +855,184 @@ pub(crate) fn decode_entities(text: &str) -> String {
     output
 }
 
+/// Deterministic pseudo-random inputs for the property tests of the HTML helpers here and in
+/// `previews`. The parts mix markup tokens, entity fragments, ASCII, multi-byte UTF-8, and stray
+/// bytes that are invalid UTF-8 or Latin-1 text.
+#[cfg(test)]
+pub(crate) mod generated {
+    const PARTS: &[&[u8]] = &[
+        b"&",
+        b";",
+        b"#",
+        b"#x",
+        b"#X",
+        b"amp",
+        b"lt",
+        b"nbsp",
+        b"quot",
+        b"x1F600",
+        b"65",
+        b"<title>",
+        b"</title>",
+        b"<TITLE lang=en>",
+        b"<title",
+        b"<meta ",
+        b"property=",
+        b"name=",
+        b"content=",
+        b"og:image",
+        b"twitter:image",
+        b"<link ",
+        b"rel=icon ",
+        b"rel=\"apple-touch-icon\" ",
+        b"href=",
+        b"type=image/svg+xml ",
+        b"\"",
+        b"'",
+        b"=",
+        b">",
+        b"<",
+        b"/",
+        b"<!--",
+        b"-->",
+        b"<script>",
+        b"</script>",
+        b"</head>",
+        b"<body>",
+        b" ",
+        b"\t",
+        b"\n",
+        b"\r",
+        b"\0",
+        b"\x7f",
+        b"a",
+        b"aaaaaaaaaa",
+        b"https://img.example/a.png",
+        "\u{20ac}".as_bytes(),
+        "\u{e9}".as_bytes(),
+        "\u{1f600}".as_bytes(),
+        "\u{202e}".as_bytes(),
+        "\u{fffd}".as_bytes(),
+        "\u{80}".as_bytes(),
+        b"\xc3",
+        b"\xe2\x82",
+        b"\xe9",
+        b"\xff",
+        b"\x80",
+    ];
+
+    pub(crate) struct Inputs(u64);
+
+    impl Inputs {
+        pub(crate) fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        /// xorshift64*.
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        pub(crate) fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+
+        /// Up to `parts` parts of markup-like bytes, not necessarily valid UTF-8.
+        pub(crate) fn bytes(&mut self, parts: usize) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            for _ in 0..self.below(parts + 1) {
+                match self.below(20) {
+                    0..=13 => bytes.extend_from_slice(PARTS[self.below(PARTS.len())]),
+                    14..=16 => bytes.push(0x20 + self.below(0x5f) as u8),
+                    17 | 18 => bytes.push(self.below(256) as u8),
+                    _ => {
+                        let scalar =
+                            char::from_u32(self.below(0x11_0000) as u32).unwrap_or('\u{fffd}');
+                        bytes.extend_from_slice(scalar.encode_utf8(&mut [0; 4]).as_bytes());
+                    }
+                }
+            }
+            bytes
+        }
+
+        /// Up to `parts` parts of valid UTF-8 text.
+        pub(crate) fn text(&mut self, parts: usize) -> String {
+            String::from_utf8_lossy(&self.bytes(parts)).into_owned()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entity_decoding_keeps_text_with_multibyte_characters_near_an_ampersand() {
+        for text in [
+            "&aaaaaaaaaa\u{20ac} x",
+            "&abcdefghij\u{20ac}x",
+            "&abcdefghij\u{e9}\u{e9}",
+            "&abcdefghijk\u{1f600};",
+            "&\u{20ac};",
+            "&#\u{e9};",
+            "&",
+            "&&&;",
+        ] {
+            assert_eq!(decode_entities(text), text, "{text:?}");
+        }
+        assert_eq!(
+            decode_entities("\u{e9}&amp;\u{20ac}&#x1F600;"),
+            "\u{e9}&\u{20ac}\u{1f600}"
+        );
+        assert_eq!(
+            decode_entities("&#1114111;&#x10FFFF;"),
+            "\u{10ffff}\u{10ffff}"
+        );
+        assert_eq!(
+            extract_title("<title>&aaaaaaaaaa\u{20ac}</title>".as_bytes(), false).as_deref(),
+            Some("&aaaaaaaaaa\u{20ac}")
+        );
+        assert_eq!(
+            extract_title(b"<title>&abcdefghij\xe9\xe9</title>", true).as_deref(),
+            Some("&abcdefghij\u{e9}\u{e9}")
+        );
+        assert_eq!(
+            extract_title(b"<title>&abcdefghij\xe9\xe9</title>", false).as_deref(),
+            Some("&abcdefghij\u{fffd}\u{fffd}")
+        );
+    }
+
+    #[test]
+    fn entity_decoding_and_title_extraction_accept_arbitrary_input() {
+        let mut inputs = generated::Inputs::new(0x5eed_0001);
+        for _ in 0..20_000 {
+            let text = inputs.text(24);
+            let decoded = decode_entities(&text);
+            assert!(decoded.chars().count() <= text.chars().count(), "{text:?}");
+            if !text.contains('&') {
+                assert_eq!(decoded, text);
+            }
+
+            let body = inputs.bytes(32);
+            for latin1 in [false, true] {
+                let Some(title) = extract_title(&body, latin1) else {
+                    continue;
+                };
+                assert!(title.chars().count() <= MAX_TITLE_CHARS, "{body:?}");
+                assert!(!title.chars().any(char::is_control), "{body:?}");
+                assert_eq!(title.trim(), title, "{body:?}");
+            }
+            // Every input that contains a complete title element is examined.
+            let mut wrapped = b"<title>".to_vec();
+            wrapped.extend_from_slice(&body);
+            wrapped.extend_from_slice(b"</title>");
+            let _ = extract_title(&wrapped, false);
+            let _ = extract_title(&wrapped, true);
+        }
+    }
 
     fn public(ip: IpAddr) -> bool {
         match ip {
