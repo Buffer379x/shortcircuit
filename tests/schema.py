@@ -467,10 +467,10 @@ class LinkSchemaTests(unittest.TestCase):
 
 
     def test_audit_retention_keeps_entries_aggregates_refusals_and_queues_notifications(self):
-        # Schema 31: earlier actions and details carry forward; refused entries are aggregated
+        # Schema 30: earlier actions and details carry forward; refused entries are aggregated
         # per minute; security entries outlive the 1,000-row trim for 90 days; notifications
         # are queued with the entry while the flag is set.
-        retention = MIGRATION.with_name("0031_audit_retention.sql")
+        retention = MIGRATION.with_name("0030_audit_retention.sql")
         self.assertTrue(retention.is_file(), "expected a versioned audit retention migration")
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
