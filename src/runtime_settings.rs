@@ -429,7 +429,8 @@ fn hours(
 
 impl Patch {
     /// Whether the change touches the notification target or its authorization, which requires
-    /// a fresh password confirmation.
+    /// a fresh password confirmation. `RuntimeSettings::save` also requires one for a change that
+    /// removes security events from the effective selection.
     pub(crate) fn requires_confirmation(&self) -> bool {
         self.notification_webhook_url.is_some()
             || self.notification_authorization.is_some()
@@ -707,7 +708,9 @@ impl RuntimeSettings {
         {
             return Err(SaveError::Invalid("notification_webhook_not_public"));
         }
-        if patch.requires_confirmation() && !confirm() {
+        if (patch.requires_confirmation() || removes_security(&self.current(), &effective))
+            && !confirm()
+        {
             return Err(SaveError::Unauthorized);
         }
         let changed = changed_fields(&saved, &next);
@@ -769,6 +772,14 @@ impl RuntimeSettings {
         self.0.current.send_replace(Arc::new(effective));
         Ok(())
     }
+}
+
+/// Whether a change stops security notifications from being selected, including a reset to a
+/// default without them. Like a change of the target, it needs a password confirmation, so a
+/// browser session alone cannot silence them.
+fn removes_security(before: &Effective, after: &Effective) -> bool {
+    before.events.value.contains(&EventKind::Security)
+        && !after.events.value.contains(&EventKind::Security)
 }
 
 /// The names of saved columns that a change sets or resets. Values are never listed.

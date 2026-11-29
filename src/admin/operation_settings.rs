@@ -1,6 +1,7 @@
 //! Settings > Operations: health checks, title lookup, scheduled backups, and notifications.
-//! Browser sessions only. A change to the notification target or its authorization needs a
-//! fresh password confirmation through `POST /api/v1/settings/operations/authorize`.
+//! Browser sessions only. A change to the notification target or its authorization, and a change
+//! that removes security events from the selection, needs a fresh password confirmation through
+//! `POST /api/v1/settings/operations/authorize`.
 
 use axum::{
     Extension, Json, Router,

@@ -475,3 +475,50 @@ async fn refused_sign_in_setup_and_recovery_attempts_are_audited_in_aggregate() 
     );
     assert_eq!(login_attempts, 4);
 }
+
+#[tokio::test]
+async fn a_session_without_the_password_cannot_silence_security_notifications() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    app.configure_security_webhook(&owner).await;
+    for input in [
+        json!({"notification_events": ["backup_failed"]}),
+        json!({"notification_events": ["backup_failed"], "notification_click_milestones": [10]}),
+        json!({"notification_webhook_url": ""}),
+        json!({"reset": ["notification_webhook_url"]}),
+    ] {
+        let response = app
+            .call(
+                &owner,
+                Method::PATCH,
+                "/api/v1/settings/operations",
+                Some(input.clone()),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{input}");
+        assert_eq!(
+            body(response).await["code"],
+            "operation_authorization_required"
+        );
+    }
+    let settings = body(
+        app.call(&owner, Method::GET, "/api/v1/settings/operations", None)
+            .await,
+    )
+    .await;
+    assert_eq!(
+        settings["notification_events"]["value"],
+        json!(["security"])
+    );
+    assert_eq!(settings["notifications_active"], true);
+    // The refused attempts are reported, aggregated per minute.
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notification_outbox WHERE event = 'security'
+         AND json_extract(payload, '$.action') = 'operations_settings_update'
+         AND json_extract(payload, '$.outcome') = 'rejected'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!((1..=2).contains(&refused), "{refused}");
+}

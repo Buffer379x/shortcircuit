@@ -3,7 +3,8 @@
   // and notifications.
   // Switches apply at once. Intervals, retention, and notification events are staged and saved
   // through the unsaved-changes bar. The webhook and its Authorization header are write-only and
-  // change only after a password confirmation. Each value shows where it comes from.
+  // change only after a password confirmation, like a change that stops security events. Each
+  // value shows where it comes from.
   import { onMount, tick } from 'svelte';
   import { ApiError } from '../../api';
   import type { NotificationEvent, OperationsSettings, SettingSource } from '../../api';
@@ -147,6 +148,11 @@
         patch[field] = draft[field] ?? -1;
       }
     }
+    // Stopping security events needs the password, like a change of the webhook.
+    if (settings?.notification_events.value.includes('security') && Array.isArray(patch.notification_events) && !patch.notification_events.includes('security')) {
+      openTarget('confirm', patch);
+      return;
+    }
     saving = true;
     try {
       const next = await app.api<OperationsSettings>('/settings/operations', 'PATCH', patch);
@@ -154,7 +160,8 @@
       draft = fromSettings(next);
       toast(tr('opsSaved'));
     } catch (error) {
-      await failField(error instanceof ApiError ? error.code : '', problemMessage(error));
+      if (error instanceof ApiError && error.code === 'operation_authorization_required') openTarget('confirm', patch);
+      else await failField(error instanceof ApiError ? error.code : '', problemMessage(error));
     } finally {
       saving = false;
     }
@@ -202,7 +209,7 @@
   const hours = (value: number) => new Intl.NumberFormat(locale.language, { style: 'unit', unit: 'hour', unitDisplay: 'long' }).format(value);
 
   // ---------- Webhook ----------
-  type TargetMode = 'change' | 'off' | 'reset';
+  type TargetMode = 'change' | 'off' | 'reset' | 'confirm';
   type TargetField = 'url' | 'auth' | 'password' | 'form';
   let targetOpen = $state(false);
   let targetMode = $state<TargetMode>('change');
@@ -212,6 +219,8 @@
   let targetPassword = $state('');
   let targetBusy = $state(false);
   let targetError = $state<{ field: TargetField; message: keyof Messages } | null>(null);
+  // The staged change that waits for the password in 'confirm' mode.
+  let confirmPatch: Record<string, unknown> = {};
   const TARGET_FIELDS: Record<string, TargetField> = {
     invalid_notification_webhook: 'url',
     notification_webhook_not_public: 'url',
@@ -219,8 +228,9 @@
   };
   const TARGET_IDS: Record<TargetField, string> = { url: 'ops-target-url', auth: 'ops-target-auth', password: 'ops-target-password', form: 'ops-target-error' };
 
-  function openTarget(mode: TargetMode) {
+  function openTarget(mode: TargetMode, patch: Record<string, unknown> = {}) {
     targetMode = mode;
+    confirmPatch = patch;
     targetUrl = '';
     targetAuth = '';
     removeAuth = false;
@@ -239,10 +249,10 @@
     event.preventDefault();
     if (targetBusy) return;
     targetError = null;
-    const patch: Record<string, unknown> = {};
+    const patch: Record<string, unknown> = targetMode === 'confirm' ? { ...confirmPatch } : {};
     if (targetMode === 'off') patch.notification_webhook_url = '';
     else if (targetMode === 'reset') patch.reset = ['notification_webhook_url', 'notification_authorization'];
-    else {
+    else if (targetMode === 'change') {
       if (targetUrl.trim()) patch.notification_webhook_url = targetUrl.trim();
       if (removeAuth) patch.notification_authorization = '';
       else if (targetAuth) patch.notification_authorization = targetAuth;
@@ -254,11 +264,15 @@
     try {
       await app.api<void>('/settings/operations/authorize', 'POST', { password: targetPassword });
       targetPassword = '';
-      apply(await app.api<OperationsSettings>('/settings/operations', 'PATCH', patch));
+      const next = await app.api<OperationsSettings>('/settings/operations', 'PATCH', patch);
+      if (targetMode === 'confirm') {
+        settings = next;
+        draft = fromSettings(next);
+      } else apply(next);
       targetAuth = '';
       targetUrl = '';
       targetOpen = false;
-      toast(tr(targetMode === 'off' ? 'opsTargetOffDone' : targetMode === 'reset' ? 'opsResetDone' : 'opsTargetSaved'));
+      toast(tr(TARGET_DONE[targetMode]));
     } catch (error) {
       const code = error instanceof ApiError ? error.code : '';
       if (code === 'invalid_current_password') failure = ['password', 'incorrectCurrentPassword'];
@@ -270,10 +284,13 @@
     if (failure) await failTarget(...failure);
   }
 
-  const targetTitle = $derived(targetMode === 'off' ? tr('opsTargetOffTitle') : targetMode === 'reset' ? tr('opsTargetResetTitle') : tr('opsTargetTitle'));
-  const targetIntro = $derived(targetMode === 'off' ? tr('opsTargetOffIntro') : targetMode === 'reset' ? tr('opsTargetResetIntro') : tr('opsTargetIntro'));
+  const TARGET_DONE: Record<TargetMode, keyof Messages> = { change: 'opsTargetSaved', off: 'opsTargetOffDone', reset: 'opsResetDone', confirm: 'opsSaved' };
+  const TARGET_TITLES: Record<TargetMode, keyof Messages> = { change: 'opsTargetTitle', off: 'opsTargetOffTitle', reset: 'opsTargetResetTitle', confirm: 'opsSecurityOffTitle' };
+  const TARGET_INTROS: Record<TargetMode, keyof Messages> = { change: 'opsTargetIntro', off: 'opsTargetOffIntro', reset: 'opsTargetResetIntro', confirm: 'opsSecurityOffIntro' };
+  const targetTitle = $derived(tr(TARGET_TITLES[targetMode]));
+  const targetIntro = $derived(tr(TARGET_INTROS[targetMode]));
   const resetLabel = $derived(settings?.notification_webhook.container_configured || settings?.notification_authorization.container_configured ? tr('opsResetContainer') : tr('opsResetDefault'));
-  const targetAction = $derived(targetMode === 'off' ? tr('opsTargetOffAction') : targetMode === 'reset' ? resetLabel : tr('opsTargetSave'));
+  const targetAction = $derived(targetMode === 'off' ? tr('opsTargetOffAction') : targetMode === 'reset' ? resetLabel : targetMode === 'confirm' ? tr('save') : tr('opsTargetSave'));
 </script>
 
 {#snippet source(field: string, value: { source: SettingSource; container?: unknown; container_configured?: boolean }, resettable = true)}
@@ -482,7 +499,7 @@
   {#snippet footer()}
     <span class="spacer"></span>
     <button class="btn" type="button" data-variant="ghost" disabled={targetBusy} onclick={() => (targetOpen = false)}>{tr('cancel')}</button>
-    <button class="btn" type="submit" form="ops-target" data-variant={targetMode === 'off' ? 'danger' : 'primary'} disabled={targetBusy} aria-busy={targetBusy}>
+    <button class="btn" type="submit" form="ops-target" data-variant={targetMode === 'off' || targetMode === 'confirm' ? 'danger' : 'primary'} disabled={targetBusy} aria-busy={targetBusy}>
       {#if targetBusy}<span class="spinner" aria-hidden="true"></span>{/if}{targetAction}
     </button>
   {/snippet}

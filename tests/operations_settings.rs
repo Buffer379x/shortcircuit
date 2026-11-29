@@ -354,7 +354,7 @@ async fn the_notification_target_needs_a_password_and_is_never_returned() {
     // The confirmation is used once.
     let (status, _) = app.patch(json!({"notification_authorization": ""})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    // Settings that do not change the target need no confirmation.
+    // Settings that do not change the target and keep security events need no confirmation.
     let (status, events) = app
         .patch(json!({"notification_events": ["security", "backup_failed"]}))
         .await;
@@ -423,6 +423,38 @@ async fn the_notification_target_needs_a_password_and_is_never_returned() {
         entries[1]["details"]["changed"],
         json!(["notification_webhook_url", "notification_authorization"])
     );
+
+    // Removing security events would let a browser session hide its own later actions, so it
+    // needs the same one-use confirmation as a target change, and a refusal changes nothing.
+    let (status, refused) = app
+        .patch(json!({"notification_events": ["backup_failed"]}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refused["code"], "operation_authorization_required");
+    let (status, _) = app.patch(json!({"reset": ["notification_events"]})).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the default selection includes security"
+    );
+    let (status, _) = app
+        .patch(json!({"notification_events": ["backup_failed"]}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(app.authorize(PASSWORD).await, StatusCode::NO_CONTENT);
+    let (status, narrowed) = app
+        .patch(json!({"notification_events": ["backup_failed"]}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        narrowed["notification_events"]["value"],
+        json!(["backup_failed"])
+    );
+    // Adding them back needs no confirmation.
+    let (status, _) = app
+        .patch(json!({"notification_events": ["security", "backup_failed"]}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
 
     // Turning notifications off is a target change and also needs a confirmation.
     assert_eq!(app.authorize(PASSWORD).await, StatusCode::NO_CONTENT);
