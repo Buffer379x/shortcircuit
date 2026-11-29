@@ -17,25 +17,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  # Decides whether the template names an unreleased version. Only then does the publish job
+  # start and wait for the protection rules of the `release` environment.
+  plan:
     if: >-
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     permissions:
       contents: read
-      packages: write
     env:
       RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
       VERSION: 0.9.0-preview.3
-      # The published 0.8.0-preview.3 image: the schema 24 to 29 upgrade path. CI covers the upgrade from 0.9.0-preview.2.
-      PREVIOUS_IMAGE: ghcr.io/buffer379x/shortcircuit@sha256:5e023edc6245ef520b1e42bab8de6b275a53343a2ca0d30f77622b7caa58395d
     outputs:
       version: ${{ steps.version.outputs.version }}
-      image: ${{ steps.publish.outputs.image }}
-      digest: ${{ steps.publish.outputs.digest }}
+      image: ${{ steps.version.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,10 +58,37 @@ jobs:
             exit 1
           fi
           printf 'image=%s\nversion=%s\n' "$image" "$VERSION" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: plan
+    if: needs.plan.outputs.image != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Publishing waits for the protection rules of the `release` environment, such as a required
+    # reviewer, which the repository owner configures in Settings > Environments.
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      # Build provenance: an OIDC token to sign it, and permission to store the attestation.
+      id-token: write
+      attestations: write
+    env:
+      RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      IMAGE: ${{ needs.plan.outputs.image }}
+      # The published 0.8.0-preview.3 image: the schema 24 to 29 upgrade path. CI covers the upgrade from 0.9.0-preview.2.
+      PREVIOUS_IMAGE: ghcr.io/buffer379x/shortcircuit@sha256:5e023edc6245ef520b1e42bab8de6b275a53343a2ca0d30f77622b7caa58395d
+    outputs:
+      version: ${{ needs.plan.outputs.version }}
+      image: ${{ steps.publish.outputs.image }}
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          persist-credentials: false
       - name: Build the amd64 image and start it with the Unraid template defaults
-        if: steps.version.outputs.image != ''
-        env:
-          IMAGE: ${{ steps.version.outputs.image }}
         run: |
           docker build --platform linux/amd64 --tag "$IMAGE" \
             --build-arg "SHORTCIRCUIT_BUILD_REVISION=$RELEASE_SHA" \
@@ -91,9 +116,6 @@ jobs:
           curl --fail --silent --show-error http://localhost:8081/favicon.png --output "$RUNNER_TEMP/favicon.png"
           cmp "$RUNNER_TEMP/favicon.png" assets/branding/favicon.png
       - name: Upgrade a disposable volume from 0.8.0-preview.3
-        if: steps.version.outputs.image != ''
-        env:
-          IMAGE: ${{ steps.version.outputs.image }}
         run: |
           set -euo pipefail
           container=shortcircuit-preview-upgrade
@@ -118,11 +140,9 @@ jobs:
           start_upgrade_test "$IMAGE"
           python3 tests/preview_upgrade.py verify
       - name: Upload the image to GitHub Container Registry
-        if: steps.version.outputs.image != ''
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
-          IMAGE: ${{ steps.version.outputs.image }}
         run: |
           export DOCKER_CONFIG
           DOCKER_CONFIG=$(mktemp -d)
@@ -132,12 +152,19 @@ jobs:
           digest=$(sed -nE 's/^.*: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' "$RUNNER_TEMP/image-push.log")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf 'image=%s\ndigest=%s\n' "$IMAGE" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the build provenance of the published digest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/buffer379x/shortcircuit
+          subject-digest: ${{ steps.publish.outputs.digest }}
 
   public-pull:
     needs: publish
     if: needs.publish.outputs.image != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      attestations: read
     env:
       IMAGE: ${{ needs.publish.outputs.image }}
       DIGEST: ${{ needs.publish.outputs.digest }}
@@ -149,6 +176,12 @@ jobs:
           docker pull --platform linux/amd64 "$IMAGE"
           docker image inspect "$IMAGE" --format '{{range .RepoDigests}}{{println .}}{{end}}' |
             grep -Fx "${IMAGE%:*}@$DIGEST"
+      - name: Verify that the published digest was built by this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "oci://${IMAGE%:*}@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yaml"
 
   # The scanner runs without any write permission. The release job only downloads its output.
   sbom:
@@ -217,6 +250,7 @@ jobs:
           {
             printf 'Development preview for Unraid Docker Manager on linux/amd64.\n\n'
             printf -- '- Image `%s`\n- Digest `%s@%s`\n' "$IMAGE" "${IMAGE%:*}" "$DIGEST"
+            printf -- '- Verify: `gh attestation verify oci://%s@%s --repo %s`\n' "${IMAGE%:*}" "$DIGEST" "$GITHUB_REPOSITORY"
             printf '\n## Changes\n'
             awk -v heading="## $VERSION" '$0 == heading { release = 1; next } release && /^## / { exit } release { print }' CHANGELOG.md
             printf '[Installation and upgrade](https://github.com/%s/blob/v%s/docs/UNRAID_INSTALLATION.md)\n' "$GITHUB_REPOSITORY" "$VERSION"

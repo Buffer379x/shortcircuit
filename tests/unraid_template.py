@@ -1,4 +1,5 @@
 import json
+import re
 import shlex
 import struct
 import tomllib
@@ -57,6 +58,21 @@ class UnraidTemplate(unittest.TestCase):
         self.assertIn("const DEFAULT_BACKUP_INTERVAL: u16 = 24;", runtime)
         self.assertIn("const DEFAULT_BACKUP_KEEP: u16 = 7;", runtime)
         self.assertIsNone(template.find("./Config[@Target='/data']"))
+
+    def test_trusted_proxy_guidance_names_an_exact_address(self):
+        # Trusting a whole Docker network lets every container in it choose its client address.
+        template = self.template()
+        description = template.find("./Config[@Target='TRUSTED_PROXIES']").get("Description")
+        self.assertNotRegex(description, r"\d+\.\d+\.\d+\.\d+/\d+")
+        self.assertIn("Never enter a whole Docker network", description)
+        for doc in ("UNRAID_INSTALLATION.md", "REVERSE_PROXY.md"):
+            self.assertNotRegex((ROOT / "docs" / doc).read_text(), r"TRUSTED_PROXIES[^\n]*\d+\.\d+\.\d+\.\d+/\d+")
+
+    def test_documentation_links_the_template_of_this_version(self):
+        version = (ROOT / "Dockerfile").read_text().split('org.opencontainers.image.version="')[1].split('"')[0]
+        for path in [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]:
+            for linked in re.findall(r"releases/download/v([^/]+)/my-shortcircuit\.xml", path.read_text()):
+                self.assertEqual(linked, version, f"{path.name} links the template of v{linked}")
 
     def test_template_references_the_branding_image(self):
         template = self.template()
