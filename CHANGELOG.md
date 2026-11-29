@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The collapsed sidebar shows an **Expand sidebar** button above the account row, and the account menu opens again in the collapsed sidebar, so the sidebar can be expanded. The Settings section list keeps its labels while the sidebar is collapsed.
+
 ## 0.9.0-preview.1
 
 - After navigation, focus moves to the new page's heading only if it has not moved since: a quick click or keystroke on the new page keeps its focus.

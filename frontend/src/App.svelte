@@ -271,9 +271,14 @@
             </dl>
           </a>
         {/if}
+        {#if collapsed}
+          <button class="btn collapse-button" data-variant="ghost" data-size="sm" data-icon-only aria-label={tr('navExpand')} use:tip={tr('navExpand')} onclick={toggleRail}>
+            <Icon name="panel-left" />
+          </button>
+        {/if}
         <div class="user-row">
           <span class="avatar" aria-hidden="true">{app.user.username.slice(0, 2).toUpperCase()}</span>
-          <div><span class="truncate">{app.user.username}</span><small>{tr('administrator')}</small></div>
+          <div class="user-meta"><span class="truncate">{app.user.username}</span><small>{tr('administrator')}</small></div>
           <Menu label={tr('accountMenu')} icon="ellipsis" size="sm" align="start">
             {#snippet children(close)}
               <a class="menu-item" role="menuitem" href={href('settings')} onclick={close}><Icon name="user" />{tr('accountSettings')}</a>
