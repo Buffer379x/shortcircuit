@@ -494,12 +494,20 @@ async fn connector_client(url: &Url, connector: &Connector) -> Result<Client, Fa
             let candidates = lookup_host((absolute.as_str(), connector.port))
                 .await
                 .map_err(|_| Failure::Dns)?;
-            let addresses = approved_addresses(candidates, |ip| connector.permits(ip))?;
+            let addresses = connector_addresses(connector, candidates)?;
             builder = builder.resolve_to_addrs(name, &addresses);
         }
         _ => return Err(Failure::Blocked),
     }
     builder.build().map_err(|_| Failure::Protocol)
+}
+
+/// The resolved addresses of a connector host, accepted only if all of them lie in its ranges.
+fn connector_addresses(
+    connector: &Connector,
+    candidates: impl Iterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, Failure> {
+    approved_addresses(candidates, |ip| connector.permits(ip))
 }
 
 /// Accepts a DNS answer only if every address passes `allowed`.
@@ -1153,16 +1161,30 @@ mod tests {
         let connector = Connector::new("https://127.0.0.2", "10.0.0.0/8", None);
         assert!(connector.is_err());
         assert!(Connector::new("https://10.255.255.1", "10.0.0.0/24", None).is_err());
-        // A name that resolves outside the pinned ranges is refused before connecting.
-        let webhook = Webhook::new(
-            "https://localhost/notify",
-            None,
-            Some(Connector::new("https://localhost", "10.0.0.0/24", None).unwrap()),
-        )
-        .unwrap();
+        // A name that resolves outside the pinned ranges is refused before connecting, even
+        // when only one of its addresses lies outside them.
+        let connector = Connector::new("https://hooks.lan", "10.0.0.0/24", None).unwrap();
+        let address = |value: &str| value.parse::<SocketAddr>().unwrap();
+        for answer in [
+            vec![address("127.0.0.1:443")],
+            vec![address("[::1]:443")],
+            vec![address("10.0.1.5:443")],
+            vec![address("10.0.0.5:443"), address("127.0.0.1:443")],
+            vec![address("10.0.0.5:443"), address("93.184.216.34:443")],
+        ] {
+            assert_eq!(
+                connector_addresses(&connector, answer.clone().into_iter()),
+                Err(Failure::Blocked),
+                "{answer:?}"
+            );
+        }
         assert_eq!(
-            Fetcher::new().deliver(&webhook, b"{}".to_vec()).await,
-            Err(Failure::Blocked)
+            connector_addresses(&connector, [address("10.0.0.5:443")].into_iter()).unwrap(),
+            [address("10.0.0.5:443")]
+        );
+        assert_eq!(
+            connector_addresses(&connector, std::iter::empty()),
+            Err(Failure::Dns)
         );
         // A public webhook cannot reach a private literal address.
         let public = Webhook::new("https://10.0.0.1/notify", None, None).unwrap();
