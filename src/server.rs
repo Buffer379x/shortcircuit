@@ -116,9 +116,14 @@ impl ListenerLimits {
         })
     }
 
-    /// Replaces the connection budget, for example to fit the open-file limit.
+    /// Replaces the connection budget, for example to fit the open-file limit. A smaller budget
+    /// also lowers the per-peer cap to at most a quarter of it, so one client can never hold the
+    /// whole listener.
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.clamp(1, u32::MAX as usize);
+        self.max_connections_per_peer = self
+            .max_connections_per_peer
+            .min((self.max_connections / 4).max(1));
         self
     }
 
@@ -482,6 +487,19 @@ pub fn raise_open_file_limit() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_smaller_budget_lowers_the_per_peer_cap() {
+        let defaults = ListenerLimits::ADMIN.with_max_connections(ADMIN_MAX_CONNECTIONS);
+        assert_eq!(
+            defaults.max_connections_per_peer,
+            ADMIN_MAX_CONNECTIONS_PER_PEER
+        );
+        let small = ListenerLimits::ADMIN.with_max_connections(32);
+        assert_eq!(small.max_connections_per_peer, 8);
+        let tiny = ListenerLimits::PUBLIC.with_max_connections(2);
+        assert_eq!(tiny.max_connections_per_peer, 1);
+    }
 
     #[test]
     fn budgets_fit_the_open_file_limit() {
