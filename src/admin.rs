@@ -143,7 +143,9 @@ pub fn admin_router_with(
         .route("/api/v1/keys/{id}/rotate", post(admin_security::rotate_key))
         .route("/api/v1/audit", get(admin_security::list_audit))
         .merge(overview::routes(monitor.clone()))
-        .merge(operations.map_or_else(Router::new, operations::routes))
+        .merge(operations.map_or_else(Router::new, |operations| {
+            operations::routes(operations, analytics.as_ref().map(Analytics::health))
+        }))
         .merge(settings_routes)
         .merge(monitor.map_or_else(Router::new, monitoring::routes))
         .merge(qr_templates::routes())

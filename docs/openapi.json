@@ -6671,6 +6671,44 @@
                     "operations_settings": {
                       "$ref": "#/components/schemas/OperationsSettings",
                       "description": "Effective operational settings and their sources. Present on the full server."
+                    },
+                    "analytics_recording": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "dropped",
+                        "detail_skipped",
+                        "detail_paused",
+                        "detail_limit_per_minute",
+                        "detail_limit_per_day"
+                      ],
+                      "description": "Analytics recording status of this process. Present when analytics runs.",
+                      "properties": {
+                        "dropped": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "description": "Events dropped since startup because the queue was full or a write failed."
+                        },
+                        "detail_skipped": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "description": "Visit details not stored since startup because a detail budget was used up or storage was low. The visits are in the daily totals."
+                        },
+                        "detail_paused": {
+                          "type": "boolean",
+                          "description": "True while free storage is below the low-storage threshold. Visit details pause; daily totals continue."
+                        },
+                        "detail_limit_per_minute": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "Visit details stored per UTC minute across all hosts."
+                        },
+                        "detail_limit_per_day": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "Visit details stored per UTC day across all hosts."
+                        }
+                      }
                     }
                   },
                   "required": [
@@ -9172,6 +9210,14 @@
             "minimum": 0,
             "description": "Events dropped by this process since startup across all hosts. Null for a host-bound API key because dropped events have no host."
           },
+          "detail_skipped": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Visit details not stored by this process since startup because the global detail budget was used up or free storage was low. These visits are still counted in the totals. Null for a host-bound API key."
+          },
           "start_day": {
             "type": "integer",
             "format": "int64",
@@ -9344,6 +9390,7 @@
           "daily",
           "top_links",
           "dropped",
+          "detail_skipped",
           "start_day",
           "end_day",
           "host",

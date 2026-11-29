@@ -194,7 +194,10 @@ impl Operations {
     }
 }
 
-pub(super) fn routes(operations: Operations) -> Router<AppState> {
+pub(super) fn routes(
+    operations: Operations,
+    analytics: Option<crate::analytics::HealthReader>,
+) -> Router<AppState> {
     Router::new()
         .route("/api/v1/system", get(diagnostics))
         .route("/api/v1/system/backups", get(stored_backups))
@@ -203,6 +206,7 @@ pub(super) fn routes(operations: Operations) -> Router<AppState> {
         .route("/api/v1/system/backup", get(download))
         .route("/api/v1/system/restore", post(upload).delete(cancel))
         .layer(Extension(operations))
+        .layer(Extension(analytics))
 }
 
 #[derive(Serialize)]
@@ -233,6 +237,10 @@ struct Diagnostics {
     storage: crate::resources::Storage,
     cpu: crate::resources::Cpu,
     container_memory: crate::resources::ContainerMemory,
+    /// Analytics recording status: skipped detail rows, the storage pause, and retention
+    /// backlog. Absent when the process runs without analytics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analytics_recording: Option<crate::analytics::Health>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -248,6 +256,7 @@ struct DatabaseDiagnostics {
 async fn diagnostics(
     State(state): State<AppState>,
     Extension(operations): Extension<Operations>,
+    Extension(analytics): Extension<Option<crate::analytics::HealthReader>>,
 ) -> Result<Json<Diagnostics>, Problem> {
     let metrics: DatabaseDiagnostics = sqlx::query_as(
         "SELECT sqlite_version() AS sqlite_version,
@@ -314,6 +323,7 @@ async fn diagnostics(
         storage,
         cpu,
         container_memory,
+        analytics_recording: analytics.as_ref().map(crate::analytics::HealthReader::read),
     }))
 }
 
