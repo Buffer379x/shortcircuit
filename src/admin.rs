@@ -1,6 +1,7 @@
 mod access;
 pub(crate) mod admin_security;
 mod assets;
+mod body_deadline;
 mod bulk;
 mod catalog;
 mod catalog_search;
@@ -240,6 +241,9 @@ pub fn admin_router_with(
         .merge(application)
         .fallback(move |request: axum::extract::Request| access::unrouted(state.clone(), request))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn(|request, next| {
+            body_deadline::limit_body_time(request, next, body_deadline::BODY_DEADLINE)
+        }))
         .layer(middleware::from_fn(assets::security_headers))
         .layer(middleware::from_fn(response_headers))
 }

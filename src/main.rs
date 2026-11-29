@@ -131,6 +131,13 @@ async fn serve() -> Result<(), AppError> {
         OperationsEnvironment::from_env(|name| env::var(name).ok()).map_err(io::Error::other)?;
     let proxies =
         TrustedProxies::parse(&setting("TRUSTED_PROXIES", "")?).map_err(io::Error::other)?;
+    let wide = proxies.wide_ranges();
+    if !wide.is_empty() {
+        tracing::warn!(
+            ranges = %wide.join(","),
+            "TRUSTED_PROXIES contains network ranges; every peer in them can set the client address, so enter only the proxy's exact address"
+        );
+    }
     let public_controls = PublicControls {
         proxies: proxies.clone(),
         password: rate_limit("RATE_LIMIT_PUBLIC_PASSWORD")?.unwrap_or(RateLimit::PASSWORD_DEFAULT),

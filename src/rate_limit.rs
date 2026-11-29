@@ -50,6 +50,21 @@ impl TrustedProxies {
         Ok(Self(networks))
     }
 
+    /// Trusted entries that cover more than a few addresses. Every peer inside a trusted range
+    /// may choose the client address through `X-Forwarded-For`, so a range that spans a Docker
+    /// network also trusts every other container in it.
+    pub fn wide_ranges(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(Network::base)
+            .filter(|(address, prefix)| match address {
+                IpAddr::V4(_) => *prefix < 30,
+                IpAddr::V6(_) => *prefix < 126,
+            })
+            .map(|(address, prefix)| format!("{address}/{prefix}"))
+            .collect()
+    }
+
     /// The client address for display and logs. An unattributable request reports the TCP
     /// peer.
     pub fn client(&self, request: &Request) -> IpAddr {
@@ -638,6 +653,21 @@ impl AttemptLimiter {
 
 #[cfg(test)]
 mod tests {
+    use super::TrustedProxies as Proxies;
+
+    #[test]
+    fn wide_trusted_ranges_are_reported() {
+        let proxies =
+            Proxies::parse("172.31.53.2, 10.0.0.0/30, 172.18.0.0/16, ::1, fd00::/64").unwrap();
+        assert_eq!(proxies.wide_ranges(), ["172.18.0.0/16", "fd00::/64"]);
+        assert!(
+            Proxies::parse("192.0.2.7")
+                .unwrap()
+                .wide_ranges()
+                .is_empty()
+        );
+    }
+
     use super::*;
     use axum::body::Body;
 
