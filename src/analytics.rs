@@ -37,10 +37,13 @@ pub(crate) const DETAIL_ROWS_PER_DAY: u64 = 200_000;
 /// How often the writer rechecks free space on the data filesystem.
 const STORAGE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
+/// The pause before the next retention run when a run ended with expired rows left.
+const RETENTION_BACKLOG_PAUSE: Duration = Duration::from_secs(60);
+/// Deletion time of one retention run. A larger backlog continues after the backlog pause.
+const RETENTION_RUN_BUDGET: Duration = Duration::from_secs(20);
 const PRUNE_BATCH_SIZE: u64 = 512;
-const MAX_PRUNE_BATCHES: usize = 64;
 /// Pause between retention chunks, so the writer can take the write lock in between.
-const PRUNE_PAUSE: Duration = Duration::from_millis(10);
+pub(crate) const PRUNE_PAUSE: Duration = Duration::from_millis(10);
 const MAX_HEADER_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -75,6 +78,8 @@ struct Shared {
     /// Set while free space on the data filesystem is below the low-storage threshold. Detail
     /// rows pause; daily totals continue.
     storage_low: AtomicBool,
+    /// Set while the last retention run ended with expired rows left.
+    retention_behind: AtomicBool,
 }
 
 impl Shared {
@@ -108,6 +113,7 @@ impl Shared {
             warned_at: AtomicU64::new(0),
             detail_skipped: AtomicU64::new(0),
             storage_low: AtomicBool::new(false),
+            retention_behind: AtomicBool::new(false),
         }
     }
 
@@ -144,6 +150,8 @@ pub(crate) struct Health {
     pub(crate) detail_skipped: u64,
     /// True while low free storage pauses detail rows.
     pub(crate) detail_paused: bool,
+    /// True while expired rows remain and retention runs again after a short pause.
+    pub(crate) retention_behind: bool,
     pub(crate) detail_limit_per_minute: u64,
     pub(crate) detail_limit_per_day: u64,
 }
@@ -159,6 +167,7 @@ impl HealthReader {
             dropped: shared.dropped.load(Ordering::Relaxed),
             detail_skipped: shared.detail_skipped.load(Ordering::Relaxed),
             detail_paused: shared.storage_low.load(Ordering::Relaxed),
+            retention_behind: shared.retention_behind.load(Ordering::Relaxed),
             detail_limit_per_minute: DETAIL_ROWS_PER_MINUTE,
             detail_limit_per_day: DETAIL_ROWS_PER_DAY,
         }
@@ -249,6 +258,8 @@ impl Analytics {
         let (stop_background, background_stopped) = watch::channel(false);
         let retention = AbortOnDrop(tokio::spawn(run_retention(
             pool.clone(),
+            Arc::clone(&shared),
+            RetentionTiming::DEFAULT,
             background_stopped.clone(),
         )));
         let storage = AbortOnDrop(tokio::spawn(run_storage_check(
@@ -872,34 +883,76 @@ async fn storage_is_low(pool: &SqlitePool, directory: &std::path::Path) -> Optio
     }
 }
 
+#[derive(Clone, Copy)]
+struct RetentionTiming {
+    interval: Duration,
+    backlog_pause: Duration,
+    run_budget: Duration,
+}
+
+impl RetentionTiming {
+    const DEFAULT: Self = Self {
+        interval: RETENTION_INTERVAL,
+        backlog_pause: RETENTION_BACKLOG_PAUSE,
+        run_budget: RETENTION_RUN_BUDGET,
+    };
+}
+
 /// Applies analytics and link history retention at startup and then hourly until `stop` is set.
-async fn run_retention(pool: SqlitePool, mut stop: watch::Receiver<bool>) {
-    let mut timer = time::interval(RETENTION_INTERVAL);
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+/// A run that ends with expired rows left is followed by the next one after a short pause, until
+/// the backlog is gone.
+async fn run_retention(
+    pool: SqlitePool,
+    shared: Arc<Shared>,
+    timing: RetentionTiming,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut next = Instant::now();
     loop {
         tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => return,
-            _ = timer.tick() => {}
+            () = time::sleep_until(next) => {}
         }
         let stopped = || *stop.borrow();
-        if prune(&pool, &stopped).await.is_err() {
+        let deadline = Instant::now() + timing.run_budget;
+        let analytics = prune(&pool, deadline, &stopped).await.unwrap_or_else(|_| {
             tracing::warn!("analytics retention failed");
-        }
+            true
+        });
         if stopped() {
             return;
         }
-        if history::prune(&pool).await.is_err() {
-            tracing::warn!("link history retention failed");
+        let links = history::prune(&pool, deadline, &stopped)
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!("link history retention failed");
+                true
+            });
+        let behind = !(analytics && links);
+        if behind && !shared.retention_behind.load(Ordering::Relaxed) {
+            tracing::info!("retention has a backlog and continues after a short pause");
         }
+        shared.retention_behind.store(behind, Ordering::Relaxed);
+        next = Instant::now()
+            + if behind {
+                timing.backlog_pause
+            } else {
+                timing.interval
+            };
     }
 }
 
 /// Deletes expired detail rows and daily totals in short single-statement transactions of at
-/// most `PRUNE_BATCH_SIZE` rows each, pausing between chunks, and at most `MAX_PRUNE_BATCHES`
-/// chunks per run. A larger backlog continues in the next run.
-async fn prune(pool: &SqlitePool, stopped: impl Fn() -> bool) -> Result<(), sqlx::Error> {
-    for _ in 0..MAX_PRUNE_BATCHES {
+/// most `PRUNE_BATCH_SIZE` rows each, pausing between chunks, until no expired rows are left,
+/// `deadline` passes, or `stopped` returns true. At least one chunk runs. Returns whether the
+/// backlog is cleared.
+async fn prune(
+    pool: &SqlitePool,
+    deadline: Instant,
+    stopped: impl Fn() -> bool,
+) -> Result<bool, sqlx::Error> {
+    loop {
         let expired_details = sqlx::query(
             "DELETE FROM analytics_events WHERE id IN (
                 SELECT id FROM analytics_events
@@ -929,12 +982,14 @@ async fn prune(pool: &SqlitePool, stopped: impl Fn() -> bool) -> Result<(), sqlx
         .execute(pool)
         .await?
         .rows_affected();
-        if (expired_details < PRUNE_BATCH_SIZE && expired_rollups < PRUNE_BATCH_SIZE) || stopped() {
-            break;
+        if expired_details < PRUNE_BATCH_SIZE && expired_rollups < PRUNE_BATCH_SIZE {
+            return Ok(true);
+        }
+        if stopped() || Instant::now() >= deadline {
+            return Ok(false);
         }
         time::sleep(PRUNE_PAUSE).await;
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -969,6 +1024,10 @@ mod tests {
 
     fn unlimited() -> DetailBudget {
         DetailBudget::new(u64::MAX, u64::MAX)
+    }
+
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(60)
     }
 
     #[tokio::test]
@@ -1276,7 +1335,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        prune(&pool, || false).await.unwrap();
+        assert!(prune(&pool, later(), || false).await.unwrap());
 
         let details: i64 = sqlx::query_scalar("SELECT count(*) FROM analytics_events")
             .fetch_one(&pool)
@@ -1325,24 +1384,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retention_is_bounded_per_run_and_stops_between_chunks() {
+    async fn retention_runs_in_bounded_chunks_until_the_backlog_is_gone() {
         let (_directory, pool) = database().await;
-        let per_run = MAX_PRUNE_BATCHES as i64 * PRUNE_BATCH_SIZE as i64;
-        seed_expired_events(&pool, per_run + 100).await;
-        // One run deletes at most MAX_PRUNE_BATCHES chunks; the rest waits for the next run.
-        prune(&pool, || false).await.unwrap();
-        assert_eq!(expired_events(&pool).await, 100);
-
-        seed_expired_events(&pool, 2000).await;
-        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let chunk = PRUNE_BATCH_SIZE as i64;
+        seed_expired_events(&pool, 100_000).await;
+        // A spent budget still deletes one chunk and reports the remaining backlog.
+        assert!(!prune(&pool, Instant::now(), || false).await.unwrap());
+        assert_eq!(expired_events(&pool).await, 100_000 - chunk);
         // The stop request is checked after each chunk.
-        prune(&pool, || checks.fetch_add(1, Ordering::Relaxed) >= 1)
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        assert!(
+            !prune(&pool, later(), || checks.fetch_add(1, Ordering::Relaxed)
+                >= 1)
             .await
-            .unwrap();
-        assert_eq!(
-            expired_events(&pool).await,
-            2100 - 2 * PRUNE_BATCH_SIZE as i64
+            .unwrap()
         );
+        assert_eq!(expired_events(&pool).await, 100_000 - 3 * chunk);
+        // With time left, one run removes the whole backlog, far beyond the former hourly cap.
+        assert!(prune(&pool, later(), || false).await.unwrap());
+        assert_eq!(expired_events(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_hits_its_budget_resumes_after_the_backlog_pause() {
+        let (_directory, pool) = database().await;
+        seed_expired_events(&pool, 4 * PRUNE_BATCH_SIZE as i64 + 10).await;
+        let shared = Arc::new(Shared::new(load_snapshot(&pool).await.unwrap()));
+        let (stop, stopped) = watch::channel(false);
+        // Each run deletes one chunk; the next run follows after the short pause, not the hour.
+        let timing = RetentionTiming {
+            interval: Duration::from_secs(3600),
+            backlog_pause: Duration::from_millis(20),
+            run_budget: Duration::ZERO,
+        };
+        let task = tokio::spawn(run_retention(
+            pool.clone(),
+            Arc::clone(&shared),
+            timing,
+            stopped,
+        ));
+        let started = Instant::now();
+        let mut saw_behind = false;
+        while expired_events(&pool).await > 0 {
+            saw_behind |= shared.retention_behind.load(Ordering::Relaxed);
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "retention did not catch up"
+            );
+            time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(saw_behind, "the backlog is reported while it lasts");
+        while shared.retention_behind.load(Ordering::Relaxed) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            time::sleep(Duration::from_millis(2)).await;
+        }
+        stop.send_replace(true);
+        task.await.unwrap();
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 //! Storage bounds of public analytics: unmatched requests are counted only in the daily totals,
-//! and detail rows stay within a global budget.
+//! detail rows stay within a global budget, and retention clears an expired backlog.
 
 use std::time::{Duration, Instant};
 
@@ -142,4 +142,44 @@ async fn a_request_flood_keeps_detail_rows_within_the_budget_and_totals_exact() 
     )
     .await;
     assert!(referrers <= details);
+}
+
+#[tokio::test]
+async fn retention_clears_an_expired_backlog_beyond_one_hourly_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = open_database(&temp.path().join("retention.db"))
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+         INSERT INTO analytics_events (occurred_at, link_id, host, kind, visit_class, source,
+                                       referrer, browser, os, device, traffic_source)
+         SELECT unixepoch() - 400 * 86400 + i, NULL, 'go.example', 'blocked', 'unknown',
+                'unknown', NULL, 'unknown', 'unknown', 'unknown', 'unknown' FROM n;
+         INSERT INTO analytics_events (occurred_at, host, kind, visit_class, source)
+             VALUES (unixepoch(), 'go.example', 'blocked', 'unknown', 'unknown');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (analytics, worker) = Analytics::start(pool.clone()).await.unwrap();
+    let started = Instant::now();
+    while count(&pool, "SELECT count(*) FROM analytics_events").await > 1 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "expired rows remain"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(analytics);
+    worker.await.unwrap();
+    // The current row is kept.
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM analytics_events WHERE occurred_at >= unixepoch() - 3600"
+        )
+        .await,
+        1
+    );
 }

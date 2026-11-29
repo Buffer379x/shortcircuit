@@ -6679,6 +6679,7 @@
                         "dropped",
                         "detail_skipped",
                         "detail_paused",
+                        "retention_behind",
                         "detail_limit_per_minute",
                         "detail_limit_per_day"
                       ],
@@ -6697,6 +6698,10 @@
                         "detail_paused": {
                           "type": "boolean",
                           "description": "True while free storage is below the low-storage threshold. Visit details pause; daily totals continue."
+                        },
+                        "retention_behind": {
+                          "type": "boolean",
+                          "description": "True while expired analytics or link history rows remain after a retention run used its time budget. Retention then runs again after a short pause."
                         },
                         "detail_limit_per_minute": {
                           "type": "integer",
