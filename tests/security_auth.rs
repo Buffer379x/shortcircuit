@@ -345,10 +345,11 @@ async fn security_entries_and_their_notifications_survive_a_flood_of_refused_cha
     assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
     assert_eq!(app.security_rows_for("key_revoke").await, 1);
 
-    // Refused changes need no password. Spread over five addresses they stay inside the API
-    // budget, but they are aggregated into one entry per minute and cannot push the security
-    // entries out of the log.
+    // Refused changes need no password. Authenticated requests are charged to the session's
+    // API budget, so spreading them over several addresses does not help; whatever gets through
+    // is aggregated into one entry per minute and cannot push the security entries out of the log.
     let mut refused = 0;
+    let mut limited = 0;
     for index in 0..1001 {
         let response = app
             .call_from(
@@ -359,11 +360,17 @@ async fn security_entries_and_their_notifications_survive_a_flood_of_refused_cha
                 Some(json!({"notification_webhook_url": "https://hooks.example/other"})),
             )
             .await;
-        if response.status() == StatusCode::FORBIDDEN {
-            refused += 1;
+        match response.status() {
+            StatusCode::FORBIDDEN => refused += 1,
+            StatusCode::TOO_MANY_REQUESTS => limited += 1,
+            status => panic!("unexpected {status}"),
         }
     }
-    assert_eq!(refused, 1001);
+    assert_eq!(refused + limited, 1001);
+    assert!(
+        refused > 0 && limited > 0,
+        "{refused} refused, {limited} limited"
+    );
     assert_eq!(app.audit_count("key_revoke").await, 1);
     // One success, and the refused attempts in one entry per minute window.
     let entries = app.audit_count("operations_settings_update").await;
@@ -375,7 +382,7 @@ async fn security_entries_and_their_notifications_survive_a_flood_of_refused_cha
     .fetch_one(&app.pool)
     .await
     .unwrap();
-    assert_eq!(counted, 1001);
+    assert_eq!(counted, i64::from(refused));
     // Each aggregated entry queues one notification, not one per attempt.
     let notified: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM notification_outbox WHERE event = 'security'

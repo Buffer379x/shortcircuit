@@ -61,7 +61,7 @@ mod tests {
     fn router(deadline: Duration) -> Router {
         Router::new()
             .route(
-                "/api/v1/echo",
+                "/echo",
                 post(|Json(value): Json<serde_json::Value>| async move { Json(value) }),
             )
             .route(
@@ -90,7 +90,7 @@ mod tests {
     async fn a_stalled_body_is_rejected_when_the_deadline_passes() {
         let response = tokio::time::timeout(
             Duration::from_secs(5),
-            router(Duration::from_millis(50)).oneshot(post_to("/api/v1/echo", stalled())),
+            router(Duration::from_millis(50)).oneshot(post_to("/echo", stalled())),
         )
         .await
         .expect("the deadline ends the request")
@@ -101,7 +101,7 @@ mod tests {
     #[tokio::test]
     async fn complete_bodies_pass_unchanged() {
         let response = router(Duration::from_millis(500))
-            .oneshot(post_to("/api/v1/echo", Body::from(r#"{"a":1}"#)))
+            .oneshot(post_to("/echo", Body::from(r#"{"a":1}"#)))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
