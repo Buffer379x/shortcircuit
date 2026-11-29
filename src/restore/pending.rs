@@ -91,24 +91,30 @@ impl PendingUpload {
         check_snapshot_header(&mut incoming, &metadata)?;
         drop(incoming);
         let mut schemas = Schemas::new(&self.stage.directory, migrator).await?;
-        let (schema_version, created_at) = validate_snapshot(self.path(), &mut schemas).await?;
-        let target_schema_version = schemas.current_version();
-        if schema_version < target_schema_version {
-            // Prove the upgrade on a private copy. The upload itself stays at its own schema
-            // until startup activates it, which repeats the upgrade on its staged copy.
-            let source = self.path().to_owned();
-            let trial = self.stage.directory.join("upgrade-trial.sqlite");
-            let copy = trial.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut source = open_regular(&source)?;
-                let metadata = source.metadata()?;
-                copy_private(&mut source, &metadata, &copy)
-            })
-            .await??;
-            let upgraded = upgrade_snapshot(&trial, schema_version, &schemas).await;
-            let _ = fs::remove_file(&trial);
-            upgraded?;
+        // Check a private copy: the checks open it read-write, and the upload itself stays
+        // byte-identical, at its own schema, until startup activates it. Startup repeats the
+        // checks and the upgrade on its own staged copy.
+        let source = self.path().to_owned();
+        let trial = self.stage.directory.join("validation.sqlite");
+        let copy = trial.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut source = open_regular(&source)?;
+            let metadata = source.metadata()?;
+            copy_private(&mut source, &metadata, &copy)
+        })
+        .await??;
+        let checked = async {
+            let (schema_version, created_at) = validate_snapshot(&trial, &mut schemas).await?;
+            if schema_version < schemas.current_version() {
+                // Prove the upgrade on the same private copy.
+                upgrade_snapshot(&trial, schema_version, &schemas).await?;
+            }
+            Ok::<_, RestoreError>((schema_version, created_at))
         }
+        .await;
+        let _ = fs::remove_file(&trial);
+        let (schema_version, created_at) = checked?;
+        let target_schema_version = schemas.current_version();
         Ok(ValidatedUpload {
             pending: self,
             schema_version,
@@ -194,8 +200,11 @@ pub async fn apply_pending_restore(database: &Path) -> io::Result<(File, Option<
     match has_pending_work(database) {
         Ok(true) => {}
         Ok(false) => return Ok((shared, None)),
-        Err(_) => {
-            tracing::warn!("could not inspect pending browser restore");
+        Err(error) => {
+            tracing::warn!(
+                reason_code = io_code(&error),
+                "could not inspect pending browser restore"
+            );
             return Ok((shared, None));
         }
     }
@@ -205,8 +214,11 @@ pub async fn apply_pending_restore(database: &Path) -> io::Result<(File, Option<
         Ok(exclusive) => {
             match apply_offline(database, Arc::new(exclusive), crate::store::migrator()).await {
                 Ok(outcome) => outcome,
-                Err(_) => {
-                    tracing::warn!("could not finish pending browser restore");
+                Err(error) => {
+                    tracing::warn!(
+                        reason_code = io_code(&error),
+                        "could not finish pending browser restore"
+                    );
                     Some(false)
                 }
             }
@@ -224,6 +236,10 @@ async fn apply_offline(
 ) -> io::Result<Option<bool>> {
     let paths = RestorePaths::new(database)?;
     if regular_metadata(&paths.applying)?.is_some() {
+        tracing::warn!(
+            reason_code = "interrupted",
+            "pending browser restore was interrupted"
+        );
         paths.finish(b"interrupted\n")?;
         return Ok(Some(false));
     }
@@ -247,12 +263,17 @@ async fn apply_offline(
                 (true, b"applied\n")
             }
             Err(error) => {
-                // Schema refusals carry no paths or data, so they can be logged.
+                // Reason codes and schema refusals carry no paths or data, so they can be logged.
+                let code = reason_code(error.as_ref());
                 match error.downcast_ref::<SchemaRefusal>() {
                     Some(refusal) => {
-                        tracing::warn!(reason = %refusal, "pending browser restore failed");
+                        tracing::warn!(
+                            reason_code = code,
+                            reason = %refusal,
+                            "pending browser restore failed"
+                        );
                     }
-                    None => tracing::warn!("pending browser restore failed"),
+                    None => tracing::warn!(reason_code = code, "pending browser restore failed"),
                 }
                 (false, b"failed\n")
             }
