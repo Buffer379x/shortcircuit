@@ -176,7 +176,7 @@
   border-radius: var(--radius-sm);
 }
 
-.user-row > div {
+.user-meta {
   display: grid;
   min-width: 0;
   flex: 1;
@@ -188,40 +188,44 @@
   font-size: var(--text-xs);
 }
 
-/* Collapsed rail */
+/* Collapsed rail. Scoped to the sidebar so page navigation that reuses .nav-item keeps its labels. */
 .app[data-collapsed] .sidebar {
   padding-inline: 10px;
 }
 
-.app[data-collapsed] .nav-item {
+.app[data-collapsed] .sidebar .nav-item {
   justify-content: center;
   padding: 0;
 }
 
-.app[data-collapsed] .nav-item > span,
-.app[data-collapsed] .nav-label,
-.app[data-collapsed] .instance,
-.app[data-collapsed] .user-row > div,
-.app[data-collapsed] .brand img {
+.app[data-collapsed] .sidebar .nav-item > span,
+.app[data-collapsed] .sidebar .nav-label,
+.app[data-collapsed] .sidebar .instance,
+.app[data-collapsed] .sidebar .user-meta,
+.app[data-collapsed] .sidebar .brand img {
   display: none;
 }
 
-.app[data-collapsed] .nav-item::before {
+.app[data-collapsed] .sidebar .nav-item::before {
   left: -10px;
 }
 
-.app[data-collapsed] .brand {
+.app[data-collapsed] .sidebar .brand {
   justify-content: center;
   padding: 0;
 }
 
-.app[data-collapsed] .user-row {
+.app[data-collapsed] .sidebar-foot .collapse-button {
+  justify-self: center;
+}
+
+.app[data-collapsed] .sidebar .user-row {
   justify-content: center;
   padding: 4px 0;
 }
 
-.app[data-collapsed] .nav-label + .nav-item,
-.app[data-collapsed] .nav-group + .nav-group {
+.app[data-collapsed] .sidebar .nav-label + .nav-item,
+.app[data-collapsed] .sidebar .nav-group + .nav-group {
   border-top: 1px solid var(--border-subtle);
   padding-top: var(--space-2);
 }

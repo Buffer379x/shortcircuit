@@ -632,6 +632,17 @@ async function verify() {
     await page.getByRole('navigation', { name: 'Settings sections', exact: true })
       .getByRole('button', { name: 'Privacy and analytics', exact: true }).click();
     await page.waitForURL(/#\/settings\?section=privacy$/);
+    // The collapsed rail hides only sidebar labels and keeps a visible way back.
+    await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
+    const expandRail = page.getByRole('button', { name: 'Expand sidebar', exact: true });
+    await expandRail.waitFor();
+    assert.equal(await page.getByRole('navigation', { name: 'Settings sections', exact: true })
+      .getByText('Privacy and analytics', { exact: true }).isVisible(), true);
+    await page.getByRole('button', { name: 'Account menu', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Expand sidebar', exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await expandRail.click();
+    await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).waitFor();
     const dnt = page.getByRole('checkbox', { name: 'Honor Do Not Track', exact: true });
     const savebar = page.getByRole('region', { name: 'Unsaved changes', exact: true });
     const honored = await dnt.isChecked();
