@@ -1,6 +1,6 @@
 services:
   shortcircuit:
-    image: shortcircuit:0.9.0-preview.2
+    image: shortcircuit:0.9.0-preview.3
     build:
       context: .
       args:
