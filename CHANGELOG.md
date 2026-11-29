@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.0-preview.3
+
 - The sidebar toggle keeps its place at the top: beside the wordmark when expanded, centered under the mark in the collapsed rail. In the rail, tooltips open beside each icon instead of covering the one above, and the account menu shows a user icon and fits the rail. Below 900 px the navigation drawer always shows labels, also when the sidebar was collapsed on a wider screen.
 
 ## 0.9.0-preview.2
