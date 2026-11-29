@@ -70,9 +70,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-      # Build provenance: an OIDC token to sign it, and permission to store the attestation.
-      id-token: write
-      attestations: write
     env:
       RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
       VERSION: ${{ needs.plan.outputs.version }}
@@ -152,14 +149,26 @@ jobs:
           digest=$(sed -nE 's/^.*: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' "$RUNNER_TEMP/image-push.log")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           printf 'image=%s\ndigest=%s\n' "$IMAGE" "$digest" >> "$GITHUB_OUTPUT"
+
+  # Signs the provenance of the pushed digest in a job that runs no repository code, so only
+  # this job can request the OIDC token.
+  attest:
+    needs: publish
+    if: needs.publish.outputs.digest != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
       - name: Attest the build provenance of the published digest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/buffer379x/shortcircuit
-          subject-digest: ${{ steps.publish.outputs.digest }}
+          subject-digest: ${{ needs.publish.outputs.digest }}
 
   public-pull:
-    needs: publish
+    needs: [publish, attest]
     if: needs.publish.outputs.image != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5

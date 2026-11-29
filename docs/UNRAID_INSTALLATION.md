@@ -27,12 +27,13 @@ Plain HTTP in **Admin origin** is allowed only for loopback addresses. An `http:
 Docker lets every container on a network reach the others' ports, regardless of `--publish`. A container on the same network as ShortCircuit can therefore reach the admin listener and the public listener directly. It bypasses the proxy's access lists, TLS, and request buffering. The application still requires authentication, but the exposure is unnecessary. Give ShortCircuit a network of its own:
 
 1. In **Settings › Docker**, enable **Preserve user defined networks** (stop the Docker service to change it).
-2. On the Unraid console, create a small network and attach Nginx Proxy Manager with a fixed address:
+2. On the Unraid console, create a small network:
 
    ~~~sh
    docker network create --driver bridge --subnet 172.31.53.0/29 --gateway 172.31.53.1 sc-proxy
-   docker network connect --ip 172.31.53.2 sc-proxy <npm-container>
    ~~~
+
+   In the Nginx Proxy Manager container editor, select **Network type** `sc-proxy` and the fixed IP `172.31.53.2`, and keep its published ports for 80 and 443. Unraid keeps this setting when it updates or re-creates the container. If NPM must stay on another network as well, attach it with `docker network connect --ip 172.31.53.2 sc-proxy <npm-container>` instead, and repeat that command after every NPM update, for example with a User Scripts entry at array start: Unraid does not re-apply a manual `docker network connect`, and the proxy then cannot reach ShortCircuit.
 
 3. In the ShortCircuit container editor, select **Network type** `sc-proxy`, set the fixed IP `172.31.53.3`, remove both `--publish` entries, and set `TRUSTED_PROXIES=172.31.53.2`.
 4. In Nginx Proxy Manager, forward the public host to `http://172.31.53.3:8080` and the admin host to `http://172.31.53.3:8081`.

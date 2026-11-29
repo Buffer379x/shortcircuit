@@ -621,9 +621,17 @@ impl DetailBudget {
     }
 
     /// Takes one detail row for an event at `occurred_at`, or returns false when the minute or
-    /// the day is used up. A late event counts against the current window.
+    /// the day is used up. A late event counts against the current window. An event more than an
+    /// hour before the current window means the clock was set back, so the windows start over
+    /// instead of staying in the future until the clock catches up.
     fn take(&mut self, occurred_at: i64) -> bool {
         let (minute, day) = (occurred_at.div_euclid(60), occurred_at.div_euclid(86_400));
+        if minute < self.minute - CLOCK_STEP_MINUTES {
+            self.minute = minute;
+            self.minute_used = 0;
+            self.day = day;
+            self.day_used = 0;
+        }
         if day > self.day {
             self.day = day;
             self.day_used = 0;
@@ -640,6 +648,9 @@ impl DetailBudget {
         true
     }
 }
+
+/// A backward jump of the event clock beyond this many minutes is treated as a clock change.
+const CLOCK_STEP_MINUTES: i64 = 60;
 
 async fn run_writer(
     pool: SqlitePool,
@@ -1252,6 +1263,21 @@ mod tests {
         // A late event counts against the current window.
         assert!(!budget.take(day - 1));
         assert!(budget.take(day + 86_400));
+    }
+
+    #[test]
+    fn the_detail_budget_starts_over_after_the_clock_is_set_back() {
+        let mut budget = DetailBudget::new(2, 2);
+        let later = 20_000 * 86_400 + 3_600;
+        assert!(budget.take(later));
+        assert!(budget.take(later));
+        assert!(!budget.take(later));
+        // Slightly late events stay in the current window.
+        assert!(!budget.take(later - 30 * 60));
+        // A clock set back by a day is a new window, not a full one in the future.
+        assert!(budget.take(later - 86_400));
+        assert!(budget.take(later - 86_400));
+        assert!(!budget.take(later - 86_400));
     }
 
     #[tokio::test]
