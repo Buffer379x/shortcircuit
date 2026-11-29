@@ -654,6 +654,9 @@ async fn scrub_snapshot(path: &Path) -> Result<(), RestoreError> {
     crate::notifications::after_restore(&mut *transaction).await?;
     crate::titles::discard_pending(&mut *transaction).await?;
     crate::previews::discard_pending(&mut *transaction).await?;
+    // Outgoing integrations start only when the restoring installation turns them on, even if
+    // the file carries saved switches or webhook credentials.
+    crate::runtime_settings::scrub_snapshot(&mut transaction).await?;
     transaction.commit().await?;
     // Rebuild the file to discard free pages belonging to older temporary credentials.
     sqlx::query("VACUUM").execute(&mut snapshot).await?;
