@@ -18,7 +18,7 @@ mod public_pages;
 mod qr_templates;
 mod titles;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
@@ -68,6 +68,9 @@ struct AppState {
     api_attempts: Arc<AttemptLimiter>,
     /// Authenticated admin API requests, per session or API key and process.
     api_credentials: Arc<AttemptLimiter>,
+    /// The live database, when browser restores are available, to discard a staged restore
+    /// when the credentials are reset.
+    database: Option<PathBuf>,
 }
 
 /// Optional services that add routes to the admin listener.
@@ -142,6 +145,7 @@ pub fn admin_router_with(
             config.api_limit,
         )),
         config: Arc::new(config),
+        database: operations.as_ref().map(Operations::database),
     };
 
     let settings_routes = match (&operations, runtime_settings) {
@@ -317,6 +321,7 @@ async fn setup(
             .await,
     )
     .await?;
+    discard_staged_restore(&state, "account_setup").await;
     Ok(session_response(&state.config, issued, StatusCode::CREATED))
 }
 
@@ -359,6 +364,7 @@ async fn recover(
         state.auth.recover(&input.token, &input.password).await,
     )
     .await?;
+    discard_staged_restore(&state, "account_recovery").await;
     Ok(session_response(&state.config, issued, StatusCode::OK))
 }
 
@@ -402,6 +408,9 @@ async fn logout(
 struct PasswordChange {
     current_password: String,
     password: String,
+    /// Keeps the API keys. By default a password change revokes them.
+    #[serde(default)]
+    keep_keys: bool,
 }
 
 async fn change_password(
@@ -412,9 +421,56 @@ async fn change_password(
     let input = json_payload(body)?;
     let updated = state
         .auth
-        .change_password(&token.0, &input.current_password, &input.password)
+        .change_password(
+            &token.0,
+            &input.current_password,
+            &input.password,
+            input.keep_keys,
+        )
         .await?;
+    discard_staged_restore(&state, "password_change").await;
     Ok(session_response(&state.config, updated, StatusCode::OK))
+}
+
+/// Discards a browser restore that was staged before the credentials were reset, so it cannot
+/// bring back earlier credentials at the next restart. The discard is audited as a
+/// `restore_cancel` entry with the reason. The upload route checks the session again after
+/// staging, which covers an upload that finishes after this point.
+async fn discard_staged_restore(state: &AppState, reason: &'static str) {
+    let Some(database) = state.database.clone() else {
+        return;
+    };
+    let result =
+        tokio::task::spawn_blocking(move || crate::restore::cancel_pending_restore(&database))
+            .await;
+    let outcome = match result {
+        Ok(Ok(())) => AuditOutcome::Success,
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => return,
+        _ => {
+            tracing::warn!("could not discard the staged browser restore");
+            AuditOutcome::Failed
+        }
+    };
+    let mut connection = match state.pool.acquire().await {
+        Ok(connection) => connection,
+        Err(_) => {
+            tracing::warn!("could not record the discarded browser restore");
+            return;
+        }
+    };
+    if admin_security::record_audit_details(
+        &mut connection,
+        AuditAction::RestoreCancel,
+        AuditActor::Admin,
+        None,
+        outcome,
+        Some(&serde_json::json!({ "reason": reason })),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("could not record the discarded browser restore");
+    }
 }
 
 fn session_response(config: &AdminConfig, input: IssuedSession, status: StatusCode) -> Response {
@@ -436,9 +492,12 @@ async fn list_keys(State(state): State<AppState>) -> Result<Json<KeyList>, Probl
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyInput {
+    /// The administrator password, verified like a key rotation.
+    current_password: String,
     name: String,
     scopes: Vec<String>,
     host: Option<String>,
+    /// At most `KEY_MAX_LIFETIME_SECONDS` ahead. Without it the key expires after 90 days.
     expires_at: Option<i64>,
 }
 
@@ -450,6 +509,7 @@ struct KeyCreated {
 
 async fn create_key(
     State(state): State<AppState>,
+    Extension(token): Extension<access::BrowserToken>,
     body: Result<Json<KeyInput>, JsonRejection>,
 ) -> Result<(StatusCode, Json<KeyCreated>), Problem> {
     let input = json_payload(body)?;
@@ -465,10 +525,36 @@ async fn create_key(
     } else {
         None
     };
-    let issued = state
+    let issued = match state
         .auth
-        .create_key(&input.name, input.scopes, host, input.expires_at)
-        .await?;
+        .create_key_for_session(
+            &token.0,
+            &input.current_password,
+            &input.name,
+            input.scopes,
+            host,
+            input.expires_at,
+        )
+        .await
+    {
+        Ok(issued) => issued,
+        Err(AuthError::Unauthorized) => {
+            if audit_event(
+                &state.pool,
+                AuditAction::KeyCreate,
+                AuditActor::Admin,
+                None,
+                AuditOutcome::Rejected,
+            )
+            .await
+            .is_err()
+            {
+                tracing::warn!("could not record a refused key creation");
+            }
+            return Err(Problem(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+        }
+        Err(error) => return Err(error.into()),
+    };
     Ok((
         StatusCode::CREATED,
         Json(KeyCreated {
@@ -533,6 +619,7 @@ impl From<AuthError> for Problem {
     fn from(error: AuthError) -> Self {
         match error {
             AuthError::Invalid => Self::invalid("invalid_auth_input"),
+            AuthError::InvalidExpiry => Self::invalid("invalid_expiration"),
             AuthError::Unauthorized => Self::unauthorized(),
             AuthError::NotFound => Self(StatusCode::NOT_FOUND, "not_found"),
             AuthError::Conflict => Self(StatusCode::CONFLICT, "auth_conflict"),

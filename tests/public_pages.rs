@@ -468,7 +468,7 @@ async fn api_keys_cannot_read_or_change_public_pages() {
         .api(
             Method::POST,
             "/api/v1/keys",
-            Some(json!({"name": "Writer", "scopes": ["read", "write", "delete"]})),
+            Some(json!({"current_password": "synthetic-admin-password", "name": "Writer", "scopes": ["read", "write", "delete"]})),
         )
         .await;
     assert_eq!(key.status(), StatusCode::CREATED);

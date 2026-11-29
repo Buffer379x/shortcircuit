@@ -344,6 +344,7 @@ fn authorize_browser(
         && (matches!(
             path,
             "/api/v1/auth/password"
+                | "/api/v1/keys"
                 | "/api/v1/system/backup/authorize"
                 | "/api/v1/system/restore/authorize"
                 | "/api/v1/settings/operations/authorize"

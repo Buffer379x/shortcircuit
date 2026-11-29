@@ -514,7 +514,7 @@ async fn api_keys_cannot_preview_or_delete_and_bound_keys_block_deletion() {
         .admin(
             "POST",
             "/api/v1/keys",
-            Some(json!({"name": "Bound key", "scopes": ["read", "write", "delete"], "host": "old.example"})),
+            Some(json!({"current_password": "synthetic-test-password", "name": "Bound key", "scopes": ["read", "write", "delete"], "host": "old.example"})),
         )
         .await;
     assert_eq!(response.status(), StatusCode::CREATED);
@@ -593,7 +593,7 @@ async fn an_environment_host_loses_its_settings_and_links_but_stays_served() {
         .admin(
             "POST",
             "/api/v1/keys",
-            Some(json!({"name": "Env key", "scopes": ["read"], "host": "env.example"})),
+            Some(json!({"current_password": "synthetic-test-password", "name": "Env key", "scopes": ["read"], "host": "env.example"})),
         )
         .await;
     assert_eq!(response.status(), StatusCode::CREATED);

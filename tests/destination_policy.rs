@@ -520,7 +520,7 @@ async fn a_host_bound_key_learns_nothing_about_links_on_other_hosts() {
         .admin(
             "POST",
             "/api/v1/keys",
-            Some(json!({"name": "Other host", "scopes": ["write"], "host": "s.example"})),
+            Some(json!({"current_password": "synthetic-test-password", "name": "Other host", "scopes": ["write"], "host": "s.example"})),
         )
         .await;
     let token = json_body(response).await["token"]

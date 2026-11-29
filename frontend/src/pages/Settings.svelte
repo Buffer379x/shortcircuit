@@ -141,6 +141,7 @@
   let passwordOpen = $state(false);
   let current = $state('');
   let nextPassword = $state('');
+  let keepKeys = $state(false);
   let changing = $state(false);
   let passwordError = $state<{ field: 'current' | 'next'; message: keyof Messages } | null>(null);
   const nextOk = $derived(passwordAllowed(nextPassword));
@@ -149,6 +150,7 @@
   function openPassword() {
     current = '';
     nextPassword = '';
+    keepKeys = false;
     passwordError = null;
     passwordOpen = true;
   }
@@ -168,12 +170,14 @@
     changing = true;
     let message: keyof Messages | null = null;
     try {
-      const updated = await app.api<User | undefined>('/auth/password', 'POST', { current_password: current, password: nextPassword });
+      const kept = keepKeys;
+      const updated = await app.api<User | undefined>('/auth/password', 'POST', { current_password: current, password: nextPassword, keep_keys: kept });
       current = '';
       nextPassword = '';
       await onPasswordChanged(updated);
       passwordOpen = false;
-      toast(tr('passwordChanged'), { body: tr('admOtherSessions') });
+      if (!kept) app.counts.keys = 0;
+      toast(tr('passwordChanged'), { body: kept ? tr('admOtherSessions') : `${tr('admOtherSessions')} ${tr('admKeysRevoked')}` });
     } catch (failure) {
       message = problemMessage(failure, 'invalidCredentials');
     } finally {
@@ -354,6 +358,7 @@
       {#if passwordError?.field === 'next'}<p class="field-error" id="st-new-error"><Icon name="circle-alert" />{locale.t[passwordError.message]}</p>{/if}
       <p class="field-hint rule" id="st-new-rule" data-ok={nextOk || undefined}>{#if nextOk}<Icon name="check" />{/if}{nextLength ? tr('admPasswordRuleCount', { count: nextLength }) : tr('admPasswordRule')}</p>
     </div>
+    <label class="check"><input class="checkbox" type="checkbox" bind:checked={keepKeys} disabled={changing} aria-describedby="st-keep-keys-hint" /><span>{tr('admKeepKeys')}<small id="st-keep-keys-hint">{tr('admKeepKeysHint')}</small></span></label>
   </form>
   {#snippet footer()}
     <span class="spacer"></span>

@@ -920,7 +920,7 @@
         ],
         "operationId": "changePassword",
         "summary": "Change the administrator password",
-        "description": "Verify the current password, set a new password, and revoke previous browser sessions and outstanding recovery claims.",
+        "description": "Verify the current password, set a new password, and revoke previous browser sessions and outstanding recovery claims. Every API key is revoked unless keep_keys is true, and a staged browser restore is discarded. Each revocation and the discard are audited.",
         "security": [
           {
             "browserSession": [],
@@ -1088,7 +1088,7 @@
         ],
         "operationId": "recoverAdmin",
         "summary": "Recover administrator access",
-        "description": "Use a CLI recovery token to set a new password and revoke existing browser sessions. The token expires after 15 minutes and is consumed on success.",
+        "description": "Use a CLI recovery token to set a new password and revoke existing browser sessions and every API key. A staged browser restore is discarded. The token expires after 15 minutes and is consumed on success.",
         "security": [],
         "parameters": [
           {
@@ -2793,7 +2793,7 @@
         ],
         "operationId": "createApiKey",
         "summary": "Create a scoped API key",
-        "description": "Issue a bearer credential with explicit link scopes. An optional host restricts its use to that public host.",
+        "description": "Issue a bearer credential with explicit link scopes after verifying the current administrator password. An optional host restricts its use to that public host. The key expires after at most 366 days, by default after 90 days. Shares the RATE_LIMIT_SENSITIVE budget. A wrong password returns 401 invalid_credentials and is audited; an expiry in the past or beyond the limit returns 422 invalid_expiration.",
         "security": [
           {
             "browserSession": [],
@@ -2847,7 +2847,7 @@
             }
           },
           "401": {
-            "description": "A valid browser session is required.",
+            "description": "A valid browser session and the current password are required. A wrong password returns code invalid_credentials.",
             "headers": {
               "WWW-Authenticate": {
                 "schema": {
@@ -9453,7 +9453,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Expiration in UTC Unix seconds, or null for no expiration."
+            "description": "Expiration in UTC Unix seconds, or null for a key created before keys had a maximum lifetime. Such a key never expires until it is rotated or revoked."
           },
           "created_at": {
             "type": "integer",
@@ -9484,10 +9484,19 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
+          "current_password",
           "name",
           "scopes"
         ],
         "properties": {
+          "current_password": {
+            "type": "string",
+            "format": "password",
+            "writeOnly": true,
+            "minLength": 1,
+            "maxLength": 1024,
+            "description": "The current administrator password, verified like a key rotation."
+          },
           "name": {
             "type": "string",
             "description": "After trimming surrounding whitespace, use 1 to 64 Unicode characters without control characters."
@@ -9512,7 +9521,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "A future time in UTC Unix seconds. Omit or pass null for no expiration."
+            "description": "A future time in UTC Unix seconds, at most 366 days ahead. Omit or pass null to expire after 90 days."
           }
         }
       },
@@ -9586,6 +9595,11 @@
             "minLength": 12,
             "maxLength": 1024,
             "description": "The new password, at least 12 Unicode characters and at most 1,024 UTF-8 bytes."
+          },
+          "keep_keys": {
+            "type": "boolean",
+            "default": false,
+            "description": "Keep the API keys. By default a password change revokes every key."
           }
         }
       },

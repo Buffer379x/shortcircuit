@@ -1,6 +1,7 @@
 <script lang="ts">
-  // API keys: create with scopes, domain, and expiry; show the secret once; rotate with the
-  // administrator password; revoke with confirmation.
+  // API keys: create with scopes, domain, and an expiry of at most 366 days, confirmed with the
+  // administrator password; show the secret once; rotate with the password; revoke with
+  // confirmation. Keys from before the lifetime limit may never expire and are marked.
   import { onMount, tick } from 'svelte';
   import { ApiError, scopes } from '../api';
   import type { Key, Scope } from '../api';
@@ -25,11 +26,14 @@
     delete: ['admScopeDelete', 'deleteScope'],
     analytics: ['admScopeAnalytics', 'analyticsScope'],
   };
-  const presets = ['30', '90', '365', 'never', 'custom'] as const;
+  const presets = ['30', '90', '365', 'custom'] as const;
   type Preset = typeof presets[number];
   const presetLabels: Record<Preset, keyof Messages> = {
-    '30': 'admExpires30', '90': 'admExpires90', '365': 'admExpires365', never: 'never', custom: 'admExpiresCustom',
+    '30': 'admExpires30', '90': 'admExpires90', '365': 'admExpires365', custom: 'admExpiresCustom',
   };
+  // The server refuses expiries more than 366 days ahead.
+  const MAX_LIFETIME_MS = 366 * 86_400_000;
+  type KeyField = 'name' | 'scopes' | 'expires' | 'password';
 
   let items = $state<Key[]>([]);
   let loading = $state(true);
@@ -40,10 +44,11 @@
   let name = $state('');
   let permissions = $state<Scope[]>([]);
   let host = $state('');
-  let preset = $state<Preset>('365');
+  let preset = $state<Preset>('90');
   let expiration = $state('');
+  let createPassword = $state('');
   let saving = $state(false);
-  let fieldError = $state<{ field: 'name' | 'scopes' | 'expires'; message: keyof Messages } | null>(null);
+  let fieldError = $state<{ field: KeyField; message: keyof Messages } | null>(null);
   let formError = $state<keyof Messages | null>(null);
 
   let secret = $state('');
@@ -86,30 +91,31 @@
   function openCreate() {
     name = '';
     host = '';
-    preset = '365';
+    preset = '90';
     expiration = '';
+    createPassword = '';
     permissions = ['read'];
     fieldError = null;
     formError = null;
     createOpen = true;
   }
 
-  function errorFor(field: 'name' | 'scopes' | 'expires') {
+  function errorFor(field: KeyField) {
     return fieldError?.field === field ? fieldError.message : null;
   }
 
-  async function fail(field: 'name' | 'scopes' | 'expires', message: keyof Messages, focus: string) {
+  async function fail(field: KeyField, message: keyof Messages, focus: string) {
     fieldError = { field, message };
     await tick();
     document.querySelector<HTMLElement>(focus)?.focus();
   }
 
-  function expiresAt(): number | null | 'invalid' {
-    if (preset === 'never') return null;
+  function expiresAt(): number | 'invalid' | 'late' {
     if (preset !== 'custom') return Math.floor(Date.now() / 1000) + Number(preset) * 86_400;
     if (!expiration) return 'invalid';
     const value = new Date(expiration);
     if (Number.isNaN(value.getTime()) || value.getTime() <= Date.now()) return 'invalid';
+    if (value.getTime() > Date.now() + MAX_LIFETIME_MS) return 'late';
     return Math.floor(value.getTime() / 1000);
   }
 
@@ -121,14 +127,18 @@
     if (!labelAllowed(name.trim())) return fail('name', 'invalidKeyName', '#key-name');
     if (!permissions.length) return fail('scopes', 'invalidScopes', '#key-scopes input');
     const expires = expiresAt();
-    if (expires === 'invalid') return fail('expires', 'invalidExpiration', preset === 'custom' ? '#key-expires-at' : '#key-expires');
+    if (expires === 'invalid' || expires === 'late') {
+      return fail('expires', expires === 'late' ? 'admExpiresTooLate' : 'invalidExpiration', preset === 'custom' ? '#key-expires-at' : '#key-expires');
+    }
+    if (!createPassword) return fail('password', 'admPasswordRequired', '#key-create-password');
     saving = true;
     try {
       const result = await app.api<{ key: Key; token: string }>('/keys', 'POST', {
+        current_password: createPassword,
         name: name.trim(),
         scopes: permissions,
         ...(host ? { host } : {}),
-        ...(expires !== null ? { expires_at: expires } : {}),
+        expires_at: expires,
       });
       items = [result.key, ...items.filter((key) => key.id !== result.key.id)];
       app.counts.keys = items.length;
@@ -136,10 +146,12 @@
       showSecret(result.token, false);
     } catch (error) {
       const message = problemMessage(error);
-      if (message === 'invalidScopes') await fail('scopes', message, '#key-scopes input');
+      if (error instanceof ApiError && error.code === 'invalid_credentials') await fail('password', 'incorrectCurrentPassword', '#key-create-password');
+      else if (message === 'invalidScopes') await fail('scopes', message, '#key-scopes input');
       else if (message === 'invalidExpiration') await fail('expires', message, '#key-expires');
       else formError = message;
     } finally {
+      createPassword = '';
       saving = false;
     }
   }
@@ -256,6 +268,13 @@
     {/snippet}
   </PageHeader>
 
+  {#if items.some((key) => key.expires_at === null)}
+    <div class="notice" data-tone="warning">
+      <Icon name="clock" />
+      <div><b>{tr('admKeysWithoutExpiry')}</b><p>{tr('admKeysWithoutExpiryHint')}</p></div>
+    </div>
+  {/if}
+
   <section class="panel" aria-label={tr('apiKeys')} aria-busy={loading}>
     {#if loadError}
       <div class="panel-body">
@@ -291,7 +310,7 @@
                 <td>{#if key.host}<span class="mono small">{key.host}</span>{:else}<span class="muted">{tr('admAllDomains')}</span>{/if}</td>
                 <td class="nowrap">{safe(date, key.created_at)}</td>
                 <td class="nowrap">
-                  {#if state === 'never'}<span class="muted">{tr('never')}</span>
+                  {#if state === 'never'}<Badge state={{ tone: 'warning', icon: 'clock', label: tr('admNoExpiry') }} />
                   {:else if state === 'expired'}<Badge state={{ tone: 'neutral', icon: 'hourglass', label: tr('expired') }} />
                   {:else}<span class:warn={state === 'soon'}>{#if state === 'soon'}<Icon name="clock" />{/if}{safe(stamp, key.expires_at ?? 0)}</span>{/if}
                 </td>
@@ -318,7 +337,7 @@
   </div>
 </div>
 
-{#snippet err(field: 'name' | 'scopes' | 'expires')}
+{#snippet err(field: KeyField)}
   {@const message = errorFor(field)}
   {#if message}<p class="field-error" id="key-{field}-error"><Icon name="circle-alert" />{locale.t[message]}</p>{/if}
 {/snippet}
@@ -363,7 +382,14 @@
       {/if}
     </div>
     {@render err('expires')}
-    {#if preset === 'custom'}<p class="field-hint" id="key-expires-hint">{tr('admExpiresLocal')}</p>{/if}
+    {#if preset === 'custom'}<p class="field-hint" id="key-expires-hint">{tr('admExpiresLocal')} {tr('admExpiresLimit')}</p>{/if}
+    <input class="visually-hidden" type="text" name="username" autocomplete="username" value={app.user?.username ?? ''} readonly tabindex="-1" aria-hidden="true" />
+    <div class="field">
+      <label class="field-label" for="key-create-password">{tr('currentPassword')}</label>
+      <input id="key-create-password" class="input" type="password" autocomplete="current-password" bind:value={createPassword} disabled={saving} aria-invalid={errorFor('password') ? 'true' : undefined} aria-describedby={errorFor('password') ? 'key-password-error key-create-password-hint' : 'key-create-password-hint'} />
+      {@render err('password')}
+      <p class="field-hint" id="key-create-password-hint">{tr('admRotatePasswordHint')}</p>
+    </div>
     {#if formError}<div class="notice" data-tone="error" role="alert"><Icon name="circle-alert" /><div><p>{locale.t[formError]}</p></div></div>{/if}
   </form>
   {#snippet footer()}

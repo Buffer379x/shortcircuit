@@ -102,6 +102,11 @@ impl Operations {
         }
     }
 
+    /// The live database path.
+    pub(super) fn database(&self) -> PathBuf {
+        self.shared.database.clone()
+    }
+
     /// Reports the effective operational settings in diagnostics.
     pub fn with_settings(mut self, settings: RuntimeSettings) -> Self {
         self.settings = Some(settings);
@@ -599,6 +604,14 @@ async fn upload(
         let problem = stage_problem(error);
         audit(&state, AuditAction::RestoreStage, error_outcome(&problem)).await;
         return Err(problem);
+    }
+    // A password change or recovery that finished while staging discards a staged restore. If it
+    // finished after that discard looked, the session is gone now, so withdraw the file here.
+    if let Err(error) = state.auth.session(&token.0).await {
+        let database = operations.shared.database.clone();
+        let _ = tokio::task::spawn_blocking(move || cancel_pending_restore(&database)).await;
+        audit(&state, AuditAction::RestoreStage, AuditOutcome::Rejected).await;
+        return Err(error.into());
     }
     audit(&state, AuditAction::RestoreStage, AuditOutcome::Success).await;
     Ok((StatusCode::CREATED, Json(report)))

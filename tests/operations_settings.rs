@@ -525,7 +525,7 @@ async fn invalid_changes_and_api_keys_are_refused() {
         app.call(
             Method::POST,
             "/api/v1/keys",
-            Some(json!({"name": "automation", "scopes": ["read", "write", "delete"]})),
+            Some(json!({"current_password": PASSWORD, "name": "automation", "scopes": ["read", "write", "delete"]})),
         )
         .await,
     )
