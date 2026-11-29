@@ -18,7 +18,9 @@ pub(super) fn routes(titles: TitleLookup) -> Router<AppState> {
     Router::new()
         .route("/api/v1/title-lookups", get(list).post(queue_untitled))
         .route("/api/v1/links/{id}/title-lookup", post(queue_link))
-        // Browser sessions only, like title lookups: it starts outgoing requests.
+        // Browser sessions only, like title lookups: it starts outgoing requests on demand.
+        // The automatic preview of a newly created link, including one created with an API
+        // key, runs in the worker without this route.
         .route("/api/v1/links/{id}/preview/refresh", post(refresh_preview))
         .layer(Extension(titles))
 }

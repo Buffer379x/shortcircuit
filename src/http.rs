@@ -322,8 +322,8 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
         }
     } else if post {
         return match result.outcome {
-            // A blocked link answers exactly like a missing one, so visitors cannot tell that
-            // a disabled, scheduled, or used-up slug exists.
+            // A blocked link answers with the missing-link page. Other paths without a
+            // protected link answer 405, so a POST can still tell an inactive slug apart.
             Outcome::Blocked => {
                 missing(
                     &state,
