@@ -26,6 +26,7 @@ mod restore;
 mod runtime_settings;
 mod server;
 mod store;
+mod supervisor;
 mod titles;
 
 pub use admin::{
@@ -51,6 +52,9 @@ pub use server::{
     PUBLIC_MAX_CONNECTIONS, raise_open_file_limit, serve_listener,
 };
 pub use store::{open_database, open_database_with_timeout};
+pub use supervisor::{
+    FIRST_RESTART_DELAY, JobReports, MAX_RESTART_DELAY, install_panic_hook, supervise,
+};
 pub use titles::TitleLookup;
 
 /// The source revision embedded at build time, if one was supplied.

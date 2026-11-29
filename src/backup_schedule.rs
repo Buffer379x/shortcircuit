@@ -17,6 +17,7 @@ use crate::{notifications::Notifier, runtime_settings::RuntimeSettings};
 
 /// The scheduled backup job. The interval and retention come from the effective settings and
 /// apply without a restart; an interval of 0 turns the schedule off.
+#[derive(Clone)]
 pub struct BackupSchedule {
     settings: RuntimeSettings,
     notifier: Notifier,

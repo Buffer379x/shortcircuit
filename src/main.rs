@@ -10,11 +10,12 @@ use std::{
 };
 
 use shortcircuit::{
-    AdminConfig, AdminServices, Analytics, Auth, BackupSchedule, BootstrapKind, ListenerLimits,
-    Monitor, Notifier, Operations, OperationsEnvironment, PublicControls, PublicHosts, RateLimit,
-    RuntimeSettings, TitleLookup, TrustedProxies, admin_router_with, apply_pending_restore,
-    create_snapshot, data_lock, open_database_with_timeout, public_router_with_controls,
-    raise_open_file_limit, restore_snapshot, serve_listener,
+    AdminConfig, AdminServices, Analytics, Auth, BackupSchedule, BootstrapKind, JobReports,
+    ListenerLimits, Monitor, Notifier, Operations, OperationsEnvironment, PublicControls,
+    PublicHosts, RateLimit, RuntimeSettings, TitleLookup, TrustedProxies, admin_router_with,
+    apply_pending_restore, create_snapshot, data_lock, install_panic_hook,
+    open_database_with_timeout, public_router_with_controls, raise_open_file_limit,
+    restore_snapshot, serve_listener, supervise,
 };
 use tokio::{net::TcpListener, sync::watch, time};
 use tracing_subscriber::EnvFilter;
@@ -197,14 +198,23 @@ async fn serve() -> Result<(), AppError> {
 
     let (analytics, mut writer) = Analytics::start(pool.clone()).await?;
     let (stop, receiver) = watch::channel(false);
-    let sampler = tokio::spawn(operations.sample_resources(receiver.clone()));
+    // Each job restarts after a panic; aborting its supervisor also stops the job.
+    let reports = Some(JobReports::new(pool.clone(), notifier.clone()));
+    let sampler = {
+        let operations = operations.clone();
+        let receiver = receiver.clone();
+        supervise("sampler", receiver.clone(), reports.clone(), move || {
+            operations.sample_resources(receiver.clone())
+        })
+    };
     let monitoring = {
         let monitor = monitor.clone();
         let pool = pool.clone();
         let receiver = receiver.clone();
-        Some(tokio::spawn(
-            async move { monitor.run(pool, receiver).await },
-        ))
+        supervise("monitor", receiver.clone(), reports.clone(), move || {
+            let (monitor, pool, receiver) = (monitor.clone(), pool.clone(), receiver.clone());
+            async move { monitor.run(pool, receiver).await }
+        })
     };
     let notification_job = {
         let notifier = notifier.clone();
@@ -215,23 +225,36 @@ async fn serve() -> Result<(), AppError> {
             .map_or_else(|| PathBuf::from("."), PathBuf::from);
         // Only the counter, so the notifier never keeps the analytics writer alive.
         let dropped = analytics.dropped_counter();
-        Some(tokio::spawn(async move {
-            notifier.run(pool, directory, Some(dropped), receiver).await
-        }))
+        supervise(
+            "notifications",
+            receiver.clone(),
+            reports.clone(),
+            move || {
+                let (notifier, pool, receiver) = (notifier.clone(), pool.clone(), receiver.clone());
+                let (directory, dropped) = (directory.clone(), dropped.clone());
+                async move { notifier.run(pool, directory, Some(dropped), receiver).await }
+            },
+        )
     };
     let title_job = {
         let titles = titles.clone();
         let pool = pool.clone();
         let receiver = receiver.clone();
-        Some(tokio::spawn(
-            async move { titles.run(pool, receiver).await },
-        ))
+        supervise("titles", receiver.clone(), reports.clone(), move || {
+            let (titles, pool, receiver) = (titles.clone(), pool.clone(), receiver.clone());
+            async move { titles.run(pool, receiver).await }
+        })
     };
-    let scheduled = Some(tokio::spawn(backup_schedule.run(
-        pool.clone(),
-        database.with_file_name("backups"),
-        receiver.clone(),
-    )));
+    let mut scheduled = {
+        let pool = pool.clone();
+        let directory = database.with_file_name("backups");
+        let receiver = receiver.clone();
+        supervise("backups", receiver.clone(), reports, move || {
+            backup_schedule
+                .clone()
+                .run(pool.clone(), directory.clone(), receiver.clone())
+        })
+    };
     let public = serve_listener(
         public_socket,
         public_router_with_controls(
@@ -284,21 +307,16 @@ async fn serve() -> Result<(), AppError> {
             tracing::warn!("analytics flush deadline reached");
         }
     }
-    for task in [monitoring, title_job, notification_job, Some(sampler)]
-        .into_iter()
-        .flatten()
-    {
+    for task in [monitoring, title_job, notification_job, sampler] {
         task.abort();
         let _ = task.await;
     }
-    if let Some(mut task) = scheduled {
-        match time::timeout(Duration::from_secs(5), &mut task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => tracing::warn!("scheduled backup job stopped unexpectedly"),
-            Err(_) => {
-                task.abort();
-                tracing::warn!("scheduled backup shutdown deadline reached");
-            }
+    match time::timeout(Duration::from_secs(5), &mut scheduled).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => tracing::warn!("scheduled backup job stopped unexpectedly"),
+        Err(_) => {
+            scheduled.abort();
+            tracing::warn!("scheduled backup shutdown deadline reached");
         }
     }
     if time::timeout(Duration::from_secs(2), pool.close())
@@ -428,6 +446,7 @@ fn run() -> Result<(), AppError> {
                 .with_env_filter(filter)
                 .json()
                 .init();
+            install_panic_hook();
             runtime()?.block_on(serve())
         }
         _ => Err(io::Error::other(

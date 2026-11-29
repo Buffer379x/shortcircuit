@@ -112,7 +112,7 @@ impl Operations {
     pub fn sample_resources(
         &self,
         stop: tokio::sync::watch::Receiver<bool>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = ()> + Send + use<> {
         self.shared.cpu.clone().run(stop)
     }
 

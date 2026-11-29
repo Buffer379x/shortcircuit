@@ -152,6 +152,11 @@ pub(crate) enum Event {
     BackupFailed {
         at: i64,
     },
+    /// A background job stopped unexpectedly and was restarted. Once per job and UTC day.
+    JobFailed {
+        job: &'static str,
+        day: i64,
+    },
 }
 
 /// A notification event, from its API name.
@@ -375,6 +380,17 @@ impl Notifier {
                     format!("backup_failed:{at}"),
                     Some(at),
                     json!({"source": "scheduled"}),
+                )
+            }
+            Event::JobFailed { job, day } => {
+                if !config.wants(EventKind::JobFailed) {
+                    return Ok(());
+                }
+                (
+                    "job_failed",
+                    format!("job_failed:{job}:{day}"),
+                    None,
+                    json!({"job": job}),
                 )
             }
         };

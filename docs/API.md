@@ -222,7 +222,7 @@ Relative image URLs resolve against the final page URL after redirects; only `ht
 | `link_expired` | A link's expiry time has passed, within seven days, once per link and expiry time | `link_id`, `expires_at` |
 | `click_milestone` | Today's retained redirects lift a link's total across a configured milestone, once per link and milestone | `link_id`, `milestone` |
 | `backup_failed` | A scheduled backup could not be created or verified | `source` |
-| `job_failed` | The analytics queue dropped events, at most once per UTC day | `job`, `dropped_events` |
+| `job_failed` | The analytics queue dropped events, or a background job (`sampler`, `monitor`, `notifications`, `titles`, `backups`) stopped unexpectedly and was restarted, at most once per job and UTC day | `job`; `dropped_events` for `analytics` |
 | `storage_low` | Free space on the data volume is below the diagnostics threshold, at most once per UTC day | `available_bytes`, `low_threshold_bytes` |
 | `security` | A recovery, password change, key change, restore step, destination policy change, or operations settings change, or any rejected or failed audited action except sign-in | `audit_id`, `action`, `outcome` |
 
