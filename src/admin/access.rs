@@ -4,6 +4,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::{Host, Url};
 
@@ -11,7 +12,7 @@ use crate::{
     confirmation::{Notice, notice},
     history::Actor,
     input::{normalize_host, request_host_port},
-    rate_limit::{RateLimit, TrustedProxies},
+    rate_limit::{ClientKey, RateLimit, TrustedProxies},
 };
 
 use super::{AppState, Problem};
@@ -19,6 +20,10 @@ use super::{AppState, Problem};
 const HTTPS_SESSION_COOKIE: &str = "__Host-shortcircuit_session";
 const HTTP_SESSION_COOKIE: &str = "shortcircuit_session";
 const CSRF_HEADER: &str = "x-csrf-token";
+const LOGIN_PATH: &str = "/api/v1/auth/login";
+/// Sign-in, setup, and recovery have their own budgets instead of the API budget.
+const ENTRY_PATHS: [&str; 3] = [LOGIN_PATH, "/api/v1/auth/setup", "/api/v1/auth/recover"];
+const SESSION_BUDGET_DOMAIN: &[u8] = b"shortcircuit/api-budget/session/v1\0";
 const DEFAULT_SHORTCODE_LENGTH: usize = 10;
 pub(super) const MAX_SHORTCODE_LENGTH: usize = 32;
 
@@ -201,30 +206,119 @@ pub(super) async fn entry_access(
     next: Next,
 ) -> Result<Response, Problem> {
     require_origin(request.headers(), &state.config)?;
-    state
-        .attempts
-        .allow(state.config.proxies.client(&request))
-        .map_err(rate_error)?;
-    Ok(next.run(request).await)
+    let client = state.config.proxies.client_key(&request);
+    if request.uri().path() != LOGIN_PATH {
+        // Setup and recovery tokens carry 256 random bits, so guessing gains nothing from a
+        // shared ceiling. Only the budget per client applies.
+        state.bootstrap_attempts.allow(client).map_err(rate_error)?;
+        return Ok(next.run(request).await);
+    }
+    let attempt = state.attempts.begin(client).map_err(rate_error)?;
+    let response = next.run(request).await;
+    // A successful sign-in, or one refused before verification because every password
+    // worker was busy, leaves the shared ceiling. Every other outcome stays charged.
+    if response.status().is_success() || response.status() == StatusCode::TOO_MANY_REQUESTS {
+        attempt.release();
+    }
+    Ok(response)
 }
 
+/// Marks a response whose request was charged to the budget of its session or API key.
+#[derive(Clone, Copy)]
+pub(super) struct ApiCharged;
+
+/// Requests without credentials are charged to the unauthenticated budget before routing.
+/// Requests with a session cookie or an `Authorization` header are charged after
+/// authentication to the budget of that session or key, so an unauthenticated flood from the
+/// same address cannot block them. If their credentials are not accepted, they count as
+/// unauthenticated afterwards, and a response without side effects becomes `429`.
 pub(super) async fn api_limit(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Result<Response, Problem> {
-    if request.uri().path().starts_with("/api/v1/") {
-        state
-            .api_attempts
-            .allow(state.config.proxies.client(&request))
-            .map_err(rate_error)?;
+    let path = request.uri().path();
+    if !path.starts_with("/api/v1/") || ENTRY_PATHS.contains(&path) {
+        return Ok(next.run(request).await);
     }
-    Ok(next.run(request).await)
+    let client = state.config.proxies.client_key(&request);
+    if !has_credentials(request.headers(), &state.config) {
+        state.api_attempts.allow(client).map_err(rate_error)?;
+        return Ok(next.run(request).await);
+    }
+    let read_only = matches!(*request.method(), Method::GET | Method::HEAD);
+    let response = next.run(request).await;
+    if response.extensions().get::<ApiCharged>().is_some() {
+        return Ok(response);
+    }
+    match state.api_attempts.allow(client) {
+        Err(status)
+            if read_only
+                || matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) =>
+        {
+            Err(rate_error(status))
+        }
+        _ => Ok(response),
+    }
+}
+
+fn has_credentials(headers: &HeaderMap, config: &AdminConfig) -> bool {
+    headers.contains_key(header::AUTHORIZATION)
+        || headers.get_all(header::COOKIE).iter().any(|field| {
+            field.to_str().is_ok_and(|value| {
+                value.split(';').any(|item| {
+                    item.trim()
+                        .split_once('=')
+                        .is_some_and(|(name, _)| name == config.cookie_name())
+                })
+            })
+        })
+}
+
+/// Charges one request to the API budget of an authenticated session.
+pub(super) fn charge_session(state: &AppState, token: &str) -> Result<ApiCharged, Problem> {
+    let digest = Sha256::new()
+        .chain_update(SESSION_BUDGET_DOMAIN)
+        .chain_update(token.as_bytes())
+        .finalize();
+    let mut prefix = [0; 16];
+    prefix.copy_from_slice(&digest[..16]);
+    charge(state, ClientKey::Session(u128::from_be_bytes(prefix)))
+}
+
+fn charge(state: &AppState, credential: ClientKey) -> Result<ApiCharged, Problem> {
+    state
+        .api_credentials
+        .allow(credential)
+        .map(|()| ApiCharged)
+        .map_err(rate_error)
+}
+
+/// Marks a response as charged to an authenticated budget.
+pub(super) fn charged(mut response: Response) -> Response {
+    response.extensions_mut().insert(ApiCharged);
+    response
+}
+
+/// Runs the rest of an authenticated request and marks its response, including refusals.
+async fn authenticated(
+    charge: Result<ApiCharged, Problem>,
+    request: Result<Request, Problem>,
+    next: Next,
+) -> Response {
+    let response = match (charge, request) {
+        (Err(problem), _) | (Ok(_), Err(problem)) => problem.into_response(),
+        (Ok(_), Ok(request)) => next.run(request).await,
+    };
+    charged(response)
 }
 
 pub(super) async fn browser_access(
     State(state): State<AppState>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Result<Response, Problem> {
     if request.headers().contains_key(header::AUTHORIZATION) {
@@ -233,6 +327,17 @@ pub(super) async fn browser_access(
     let token =
         session_token(request.headers(), &state.config)?.ok_or_else(Problem::unauthorized)?;
     let session = state.auth.session(&token).await?;
+    let budget = charge_session(&state, &token);
+    let request = authorize_browser(&state, request, token, session);
+    Ok(authenticated(budget, request, next).await)
+}
+
+fn authorize_browser(
+    state: &AppState,
+    mut request: Request,
+    token: String,
+    session: crate::auth::Session,
+) -> Result<Request, Problem> {
     require_csrf(&request, &state.config, &session.csrf)?;
     let path = request.uri().path();
     if request.method() == Method::POST
@@ -246,57 +351,72 @@ pub(super) async fn browser_access(
     {
         state
             .sensitive_attempts
-            .allow(state.config.proxies.client(&request))
+            .allow(state.config.proxies.client_key(&request))
             .map_err(rate_error)?;
     }
     request.extensions_mut().insert(BrowserToken(token));
     request
         .extensions_mut()
         .insert(Actor::Admin(session.username));
-    Ok(next.run(request).await)
+    Ok(request)
 }
 
 pub(super) async fn link_access(
     State(state): State<AppState>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Result<Response, Problem> {
     let cookie = session_token(request.headers(), &state.config)?;
     let bearer =
         single_header(request.headers(), header::AUTHORIZATION.as_str())?.map(str::to_owned);
-    let (host, actor, analytics) = match (cookie, bearer) {
+    match (cookie, bearer) {
         (Some(token), None) => {
             let session = state.auth.session(&token).await?;
-            require_csrf(&request, &state.config, &session.csrf)?;
-            (None, Actor::Admin(session.username), true)
+            let budget = charge_session(&state, &token);
+            let request = require_csrf(&request, &state.config, &session.csrf)
+                .map(|()| with_link_access(request, None, Actor::Admin(session.username), true));
+            Ok(authenticated(budget, request, next).await)
         }
         (None, Some(value)) => {
             let key = bearer_key(&state, &value).await?;
+            let budget = charge(&state, ClientKey::ApiKey(key.id));
             let scope = match *request.method() {
-                Method::GET | Method::HEAD => "read",
-                Method::POST | Method::PATCH => "write",
-                Method::DELETE => "delete",
-                _ => {
-                    return Err(Problem(
-                        StatusCode::METHOD_NOT_ALLOWED,
-                        "method_not_allowed",
-                    ));
-                }
+                Method::GET | Method::HEAD => Ok("read"),
+                Method::POST | Method::PATCH => Ok("write"),
+                Method::DELETE => Ok("delete"),
+                _ => Err(Problem(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "method_not_allowed",
+                )),
             };
-            if !key.allows(scope) {
-                return Err(Problem(StatusCode::FORBIDDEN, "insufficient_scope"));
-            }
-            let analytics = key.allows("analytics");
-            (key.host, Actor::ApiKey(key.id), analytics)
+            let request = scope
+                .and_then(|scope| {
+                    key.allows(scope)
+                        .then_some(())
+                        .ok_or(Problem(StatusCode::FORBIDDEN, "insufficient_scope"))
+                })
+                .map(|()| {
+                    let analytics = key.allows("analytics");
+                    with_link_access(request, key.host, Actor::ApiKey(key.id), analytics)
+                });
+            Ok(authenticated(budget, request, next).await)
         }
-        _ => return Err(Problem::unauthorized()),
-    };
+        _ => Err(Problem::unauthorized()),
+    }
+}
+
+fn with_link_access(
+    mut request: Request,
+    host: Option<String>,
+    actor: Actor,
+    analytics: bool,
+) -> Request {
     request.extensions_mut().insert(LinkAccess {
         host,
         actor,
         analytics,
     });
-    Ok(next.run(request).await)
+    request
 }
 
 /// Read access to analytics reports for a browser session or a key with the analytics scope.
@@ -320,22 +440,30 @@ pub(super) async fn report_access(
     let cookie = session_token(request.headers(), &state.config)?;
     let bearer =
         single_header(request.headers(), header::AUTHORIZATION.as_str())?.map(str::to_owned);
-    let access = match (cookie, bearer) {
+    let (budget, access) = match (cookie, bearer) {
         (Some(token), None) => {
             state.auth.session(&token).await?;
-            ReportAccess { host: None }
+            (
+                charge_session(&state, &token),
+                Ok(ReportAccess { host: None }),
+            )
         }
         (None, Some(value)) => {
             let key = bearer_key(&state, &value).await?;
-            if !key.allows("analytics") {
-                return Err(Problem(StatusCode::FORBIDDEN, "insufficient_scope"));
-            }
-            ReportAccess { host: key.host }
+            let budget = charge(&state, ClientKey::ApiKey(key.id));
+            let access = key
+                .allows("analytics")
+                .then_some(ReportAccess { host: key.host })
+                .ok_or(Problem(StatusCode::FORBIDDEN, "insufficient_scope"));
+            (budget, access)
         }
         _ => return Err(Problem::unauthorized()),
     };
-    request.extensions_mut().insert(access);
-    Ok(next.run(request).await)
+    let request = access.map(|access| {
+        request.extensions_mut().insert(access);
+        request
+    });
+    Ok(authenticated(budget, request, next).await)
 }
 
 async fn bearer_key(state: &AppState, value: &str) -> Result<crate::auth::KeyAccess, Problem> {

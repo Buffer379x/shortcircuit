@@ -173,16 +173,32 @@ async fn one_link_has_its_own_password_budget_per_client_and_across_clients() {
     let other_link = app.attempt("/beta", &beta, "wrong-password-1", first).await;
     assert_eq!(other_link.status(), StatusCode::FORBIDDEN);
 
-    // Another client may try once more before the link's ceiling stops everyone.
+    // Another client fills the link's ceiling of failed attempts.
     let wrong = app
         .attempt("/alpha", &alpha, "wrong-password-2", second)
         .await;
     assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
-    let distributed = app
+    // A client that already failed on the link waits for the next window.
+    let again = app
+        .attempt("/alpha", &alpha, "budget-test-password", second)
+        .await;
+    assert!(limited(&again));
+    assert!(!again.headers().contains_key(header::LOCATION));
+    // A client without failures keeps a reserve, so the correct password still works.
+    let unlocked = app
         .attempt("/alpha", &alpha, "budget-test-password", third)
         .await;
-    assert!(limited(&distributed));
-    assert!(!distributed.headers().contains_key(header::LOCATION));
+    assert_eq!(unlocked.status(), StatusCode::SEE_OTHER);
+    // A fresh guesser gets one failed attempt from the reserve, then waits.
+    let guesser = "203.0.113.50:1000";
+    let wrong = app
+        .attempt("/alpha", &alpha, "wrong-password-3", guesser)
+        .await;
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+    assert!(limited(
+        &app.attempt("/alpha", &alpha, "budget-test-password", guesser)
+            .await
+    ));
 
     // Other links keep working with the correct password.
     let unlocked = app
@@ -196,7 +212,7 @@ async fn one_link_has_its_own_password_budget_per_client_and_across_clients() {
 }
 
 #[tokio::test]
-async fn the_process_budget_still_bounds_attempts_across_links() {
+async fn the_process_budget_still_bounds_failed_attempts_across_links() {
     let app = App::start(PublicControls {
         password: RateLimit::new(2, 2).unwrap(),
         password_link: RateLimit::new(5, 30).unwrap(),
@@ -205,8 +221,10 @@ async fn the_process_budget_still_bounds_attempts_across_links() {
     .await;
     app.protected("alpha").await;
     app.protected("beta").await;
+    app.protected("gamma").await;
     let alpha = app.challenge("/alpha").await;
     let beta = app.challenge("/beta").await;
+    let gamma = app.challenge("/gamma").await;
     let client = "192.0.2.1:1000";
     assert_eq!(
         app.attempt("/alpha", &alpha, "wrong-password-1", client)
@@ -220,8 +238,22 @@ async fn the_process_budget_still_bounds_attempts_across_links() {
             .status(),
         StatusCode::FORBIDDEN
     );
+    // The process-wide ceiling of failed attempts is full: clients that failed are refused
+    // on every link.
+    let other = "198.51.100.7:1000";
+    assert_eq!(
+        app.attempt("/gamma", &gamma, "wrong-password-1", other)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     assert!(limited(
-        &app.attempt("/beta", &beta, "budget-test-password", "198.51.100.7:1000")
+        &app.attempt("/gamma", &gamma, "budget-test-password", other)
             .await
     ));
+    // A client without failures still opens a link with the correct password.
+    let unlocked = app
+        .attempt("/beta", &beta, "budget-test-password", "203.0.113.9:1000")
+        .await;
+    assert_eq!(unlocked.status(), StatusCode::SEE_OTHER);
 }

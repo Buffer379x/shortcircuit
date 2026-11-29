@@ -13,8 +13,16 @@ use axum::{
 const WINDOW: Duration = Duration::from_secs(60);
 const MAX_ATTEMPTS: u32 = 100_000;
 const MAX_TRUSTED_PROXIES: usize = 64;
+/// Only the last entries of a forwarding chain are read.
 const MAX_FORWARDED_ADDRESSES: usize = 32;
-const MAX_FORWARDED_BYTES: usize = 2048;
+/// The longest textual IP address, with some room for surrounding spaces.
+const MAX_FORWARDED_ENTRY: usize = 64;
+/// Client keys tracked per window and limiter. Further keys share the one unattributable
+/// budget, so a map holds at most one more entry.
+const MAX_TRACKED_CLIENTS: usize = 16_384;
+/// Scopes, such as protected links, tracked per window and limiter. Further scopes are refused
+/// until the window ends.
+const MAX_TRACKED_SCOPES: usize = 4_096;
 
 #[derive(Clone, Default)]
 pub struct TrustedProxies(Vec<Network>);
@@ -42,43 +50,68 @@ impl TrustedProxies {
         Ok(Self(networks))
     }
 
+    /// The client address for display and logs. An unattributable request reports the TCP
+    /// peer.
     pub fn client(&self, request: &Request) -> IpAddr {
-        let Some(ConnectInfo(peer)) = request.extensions().get::<ConnectInfo<SocketAddr>>() else {
-            return IpAddr::V4(Ipv4Addr::LOCALHOST);
-        };
-        let address = peer.ip().to_canonical();
+        match self.client_key(request) {
+            ClientKey::Address(address) => address,
+            _ => peer(request).to_canonical(),
+        }
+    }
+
+    /// The budget key of a request: the TCP peer, or with a trusted peer the first untrusted
+    /// address of its `X-Forwarded-For` chain, read from the right. A chain that cannot be
+    /// read reliably (several header fields, an unreadable or overlong entry, or more than 32
+    /// trusted hops) is unattributable and never charged to the proxy's own key.
+    pub(crate) fn client_key(&self, request: &Request) -> ClientKey {
+        let address = peer(request).to_canonical();
         if !self.contains(address) {
-            return address;
+            return ClientKey::address(address);
         }
 
         // A trusted ingress must overwrite the field or append the observed sender.
         // Walk back from the connection until the chain crosses the trust boundary.
         let fields = request.headers().get_all("x-forwarded-for");
         let mut values = fields.iter();
-        let Some(value) = values.next().and_then(|field| field.to_str().ok()) else {
-            return address;
+        let Some(field) = values.next() else {
+            // The proxy itself sent the request.
+            return ClientKey::address(address);
         };
-        if values.next().is_some() || value.len() > MAX_FORWARDED_BYTES {
-            return address;
+        if values.next().is_some() {
+            return ClientKey::Unattributable;
         }
+        let Ok(value) = field.to_str() else {
+            return ClientKey::Unattributable;
+        };
         for (index, value) in value.rsplit(',').enumerate() {
-            if index == MAX_FORWARDED_ADDRESSES {
-                return address;
+            let value = value.trim();
+            if index == MAX_FORWARDED_ADDRESSES || value.len() > MAX_FORWARDED_ENTRY {
+                return ClientKey::Unattributable;
             }
-            let Ok(candidate) = value.trim().parse::<IpAddr>() else {
-                return address;
+            let Ok(candidate) = value.parse::<IpAddr>() else {
+                return ClientKey::Unattributable;
             };
             let candidate = candidate.to_canonical();
             if !self.contains(candidate) {
-                return candidate;
+                return ClientKey::address(candidate);
             }
         }
-        address
+        // Every hop is trusted infrastructure.
+        ClientKey::address(address)
     }
 
     fn contains(&self, candidate: IpAddr) -> bool {
         self.0.iter().any(|network| network.contains(candidate))
     }
+}
+
+fn peer(request: &Request) -> IpAddr {
+    request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |ConnectInfo(peer)| {
+            peer.ip()
+        })
 }
 
 const PROXY_ERROR: &str =
@@ -91,6 +124,36 @@ fn budget_key(peer: IpAddr) -> IpAddr {
             u128::from(address) & (u128::MAX << 64),
         )),
         address => address,
+    }
+}
+
+/// The network that shares one reserve: an IPv4 /24 or an IPv6 /48.
+fn reserve_network(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V4(address) => IpAddr::V4(Ipv4Addr::from(u32::from(address) & 0xffff_ff00)),
+        IpAddr::V6(address) => IpAddr::V6(std::net::Ipv6Addr::from(
+            u128::from(address) & (u128::MAX << 80),
+        )),
+    }
+}
+
+/// Whose budget a request uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ClientKey {
+    /// A client address. IPv6 addresses are reduced to their /64 prefix.
+    Address(IpAddr),
+    /// An authenticated browser session, by a digest of its token.
+    Session(u128),
+    /// An authenticated API key, by its ID.
+    ApiKey(i64),
+    /// Requests that cannot be attributed to one client. They share one budget and never
+    /// receive a reserve.
+    Unattributable,
+}
+
+impl ClientKey {
+    pub(crate) fn address(address: IpAddr) -> Self {
+        Self::Address(budget_key(address))
     }
 }
 
@@ -202,91 +265,374 @@ impl RateLimit {
     }
 }
 
+/// A small budget per client that a full shared ceiling cannot take away.
+///
+/// While a ceiling is full, a client key whose own record in the window holds fewer than
+/// `per_key` charged attempts may still try. Those attempts draw on a separate reserve pool
+/// as large as the ceiling, and at most `per_network` reserve charges come from one IPv4 /24
+/// or IPv6 /48 network. So an attacker needs many networks to drain the reserve, and the
+/// total charged attempts per window stay below twice the ceiling.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Reserve {
+    per_key: u32,
+    per_network: u32,
+}
+
+impl Reserve {
+    pub(crate) const NONE: Self = Self {
+        per_key: 0,
+        per_network: 0,
+    };
+    /// Password and token checks: a client without a failed attempt in the window may try
+    /// once more while the ceiling is full.
+    pub(crate) const VERIFICATION: Self = Self {
+        per_key: 1,
+        per_network: 2,
+    };
+    /// Unauthenticated admin API requests, such as the session status of the sign-in page.
+    pub(crate) const REQUESTS: Self = Self {
+        per_key: 10,
+        per_network: 20,
+    };
+}
+
+/// Fixed one-minute windows with a budget per client key and a shared ceiling, optionally
+/// also per scope (such as a protected link).
+///
+/// Every admitted attempt counts toward its client's budget. It also counts toward the
+/// shared ceilings until [`Attempt::release`] is called, which callers do when a password or
+/// token was correct or when nothing was verified. So only failed verifications fill a
+/// ceiling, and a correct password never uses it up. A refused attempt counts toward no
+/// budget.
 pub(crate) struct AttemptLimiter {
+    name: &'static str,
     limit: RateLimit,
     /// An optional budget per object, such as a protected link.
     scoped: Option<RateLimit>,
-    window: Mutex<Attempts>,
+    reserve: Reserve,
+    window: Mutex<Window>,
 }
 
-/// Counters of one fixed window. Only counted attempts create entries, and every counted
-/// attempt also counts toward `total`, so each map holds at most `limit.global` entries until
-/// the window resets and clears them.
-struct Attempts {
+#[derive(Default)]
+struct Usage {
+    /// Admitted attempts, which the client's budget bounds.
+    attempts: u32,
+    /// Attempts that still count toward a shared ceiling.
+    charged: u32,
+}
+
+#[derive(Default)]
+struct Ceiling {
+    charged: u32,
+    reserved: u32,
+    networks: HashMap<IpAddr, u32>,
+}
+
+/// Counters of one window. Each map is bounded: client keys by `MAX_TRACKED_CLIENTS`,
+/// scopes by `MAX_TRACKED_SCOPES`, and reserve networks by the reserve pool.
+struct Window {
     since: Instant,
-    per_peer: HashMap<IpAddr, u32>,
-    total: u32,
-    per_scope: HashMap<i64, u32>,
-    per_scope_peer: HashMap<(i64, IpAddr), u32>,
+    generation: u64,
+    clients: HashMap<ClientKey, Usage>,
+    process: Ceiling,
+    scopes: HashMap<i64, Ceiling>,
+    scope_clients: HashMap<(i64, ClientKey), Usage>,
+    /// Budgets already reported as exhausted in this window.
+    reported: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Charge {
+    Ceiling,
+    Reserve(IpAddr),
+}
+
+#[derive(Clone, Copy)]
+enum Exhausted {
+    Client = 1,
+    Ceiling = 2,
+    ScopeClient = 4,
+    ScopeCeiling = 8,
+}
+
+impl Exhausted {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Ceiling => "shared",
+            Self::ScopeClient => "client_per_object",
+            Self::ScopeCeiling => "shared_per_object",
+        }
+    }
+}
+
+/// An admitted attempt. Dropping it keeps it charged, as a failed attempt.
+#[must_use]
+pub(crate) struct Attempt<'a> {
+    limiter: &'a AttemptLimiter,
+    generation: u64,
+    key: ClientKey,
+    process: Option<Charge>,
+    scope: Option<(i64, ClientKey, Option<Charge>)>,
+}
+
+impl Attempt<'_> {
+    /// Removes the attempt from the shared ceilings, because the password or token was
+    /// correct or nothing was verified. It still counts toward the client's own budget.
+    pub(crate) fn release(self) {
+        let Ok(mut window) = self.limiter.window.lock() else {
+            return;
+        };
+        if window.generation != self.generation {
+            return;
+        }
+        if let Some(usage) = window.clients.get_mut(&self.key) {
+            usage.charged = usage.charged.saturating_sub(1);
+        }
+        if let Some(charge) = self.process {
+            window.process.refund(charge);
+        }
+        if let Some((scope, key, charge)) = self.scope {
+            if let Some(usage) = window.scope_clients.get_mut(&(scope, key)) {
+                usage.charged = usage.charged.saturating_sub(1);
+            }
+            if let (Some(charge), Some(ceiling)) = (charge, window.scopes.get_mut(&scope)) {
+                ceiling.refund(charge);
+            }
+        }
+    }
+}
+
+impl Ceiling {
+    /// Whether one more attempt fits, and from which pool. `None` refuses it.
+    fn admits(
+        &self,
+        limit: RateLimit,
+        key: ClientKey,
+        usage: &Usage,
+        reserve: Reserve,
+    ) -> Option<Charge> {
+        if self.charged < limit.global {
+            return Some(Charge::Ceiling);
+        }
+        let ClientKey::Address(address) = key else {
+            return None;
+        };
+        let network = reserve_network(address);
+        (usage.charged < reserve.per_key
+            && self.reserved < limit.global
+            && self.networks.get(&network).copied().unwrap_or(0) < reserve.per_network)
+            .then_some(Charge::Reserve(network))
+    }
+
+    fn charge(&mut self, charge: Charge) {
+        match charge {
+            Charge::Ceiling => self.charged += 1,
+            Charge::Reserve(network) => {
+                self.reserved += 1;
+                *self.networks.entry(network).or_default() += 1;
+            }
+        }
+    }
+
+    fn refund(&mut self, charge: Charge) {
+        match charge {
+            Charge::Ceiling => self.charged = self.charged.saturating_sub(1),
+            Charge::Reserve(network) => {
+                self.reserved = self.reserved.saturating_sub(1);
+                if let Some(count) = self.networks.get_mut(&network) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.networks.remove(&network);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl AttemptLimiter {
-    pub(crate) fn with_limit(limit: RateLimit) -> Self {
+    pub(crate) fn with_limit(name: &'static str, limit: RateLimit) -> Self {
         Self {
+            name,
             limit,
             scoped: None,
-            window: Mutex::new(Attempts {
+            reserve: Reserve::NONE,
+            window: Mutex::new(Window {
                 since: Instant::now(),
-                per_peer: HashMap::new(),
-                total: 0,
-                per_scope: HashMap::new(),
-                per_scope_peer: HashMap::new(),
+                generation: 0,
+                clients: HashMap::new(),
+                process: Ceiling::default(),
+                scopes: HashMap::new(),
+                scope_clients: HashMap::new(),
+                reported: 0,
             }),
         }
     }
 
+    /// Only a budget per client key, without a shared ceiling.
+    pub(crate) fn per_client(name: &'static str, per_peer: u32) -> Self {
+        Self::with_limit(
+            name,
+            RateLimit {
+                per_peer,
+                global: u32::MAX,
+            },
+        )
+    }
+
     /// Adds a budget per scope: `per_peer` attempts per client key and scope, and `global`
     /// attempts per scope across all clients.
-    pub(crate) fn with_scope_limit(limit: RateLimit, scoped: RateLimit) -> Self {
+    pub(crate) fn with_scope_limit(
+        name: &'static str,
+        limit: RateLimit,
+        scoped: RateLimit,
+    ) -> Self {
         Self {
             scoped: Some(scoped),
-            ..Self::with_limit(limit)
+            ..Self::with_limit(name, limit)
         }
     }
 
-    pub(crate) fn allow(&self, peer: IpAddr) -> Result<(), StatusCode> {
-        self.check(peer, None)
+    pub(crate) fn with_reserve(mut self, reserve: Reserve) -> Self {
+        self.reserve = reserve;
+        self
     }
 
-    /// Counts one attempt against the client, process, and scope budgets. A denied attempt
-    /// counts toward none of them.
-    pub(crate) fn allow_scoped(&self, peer: IpAddr, scope: i64) -> Result<(), StatusCode> {
-        self.check(peer, Some(scope))
+    /// Counts one request that stays charged, for plain request budgets.
+    pub(crate) fn allow(&self, key: ClientKey) -> Result<(), StatusCode> {
+        self.check(key, None).map(|_| ())
     }
 
-    fn check(&self, peer: IpAddr, scope: Option<i64>) -> Result<(), StatusCode> {
+    /// Admits one verification attempt. Call [`Attempt::release`] when it succeeded.
+    pub(crate) fn begin(&self, key: ClientKey) -> Result<Attempt<'_>, StatusCode> {
+        self.check(key, None)
+    }
+
+    /// Admits one verification attempt against the client, process, and scope budgets.
+    pub(crate) fn begin_scoped(
+        &self,
+        key: ClientKey,
+        scope: i64,
+    ) -> Result<Attempt<'_>, StatusCode> {
+        self.check(key, Some(scope))
+    }
+
+    fn check(&self, key: ClientKey, scope: Option<i64>) -> Result<Attempt<'_>, StatusCode> {
         let mut window = self
             .window
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if window.since.elapsed() >= WINDOW {
             window.since = Instant::now();
-            window.per_peer.clear();
-            window.total = 0;
-            window.per_scope.clear();
-            window.per_scope_peer.clear();
+            window.generation = window.generation.wrapping_add(1);
+            window.clients.clear();
+            window.process = Ceiling::default();
+            window.scopes.clear();
+            window.scope_clients.clear();
+            window.reported = 0;
         }
-        let key = budget_key(peer);
-        let used = |count: Option<&u32>| count.copied().unwrap_or(0);
-        if window.total >= self.limit.global
-            || used(window.per_peer.get(&key)) >= self.limit.per_peer
+        let window = &mut *window;
+        let key = if window.clients.contains_key(&key) || window.clients.len() < MAX_TRACKED_CLIENTS
         {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+            key
+        } else {
+            ClientKey::Unattributable
+        };
+        let empty = Usage::default();
+        let usage = window.clients.get(&key).unwrap_or(&empty);
+        if usage.attempts >= self.limit.per_peer {
+            return Err(self.exhausted(window, Exhausted::Client));
         }
-        let scope = scope.zip(self.scoped);
-        if let Some((scope, limit)) = scope
-            && (used(window.per_scope.get(&scope)) >= limit.global
-                || used(window.per_scope_peer.get(&(scope, key))) >= limit.per_peer)
-        {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+        // Without a shared ceiling, nothing is charged to one.
+        let process = if self.limit.global == u32::MAX {
+            None
+        } else {
+            Some(
+                window
+                    .process
+                    .admits(self.limit, key, usage, self.reserve)
+                    .ok_or_else(|| self.exhausted(window, Exhausted::Ceiling))?,
+            )
+        };
+        let scope = match scope.zip(self.scoped) {
+            None => None,
+            Some((scope, limit)) => {
+                if !window.scopes.contains_key(&scope) && window.scopes.len() >= MAX_TRACKED_SCOPES
+                {
+                    return Err(self.exhausted(window, Exhausted::ScopeCeiling));
+                }
+                let scope_key = if window.scope_clients.contains_key(&(scope, key))
+                    || window.scope_clients.len() < MAX_TRACKED_CLIENTS
+                {
+                    key
+                } else {
+                    ClientKey::Unattributable
+                };
+                let usage = window
+                    .scope_clients
+                    .get(&(scope, scope_key))
+                    .unwrap_or(&empty);
+                if usage.attempts >= limit.per_peer {
+                    return Err(self.exhausted(window, Exhausted::ScopeClient));
+                }
+                let empty_ceiling = Ceiling::default();
+                let charge = window
+                    .scopes
+                    .get(&scope)
+                    .unwrap_or(&empty_ceiling)
+                    .admits(limit, scope_key, usage, self.reserve)
+                    .ok_or_else(|| self.exhausted(window, Exhausted::ScopeCeiling))?;
+                Some((scope, scope_key, limit, charge))
+            }
+        };
+
+        let usage = window.clients.entry(key).or_default();
+        usage.attempts += 1;
+        usage.charged += 1;
+        if let Some(charge) = process {
+            window.process.charge(charge);
+            if window.process.charged == self.limit.global && charge == Charge::Ceiling {
+                self.report(window, Exhausted::Ceiling);
+            }
         }
-        *window.per_peer.entry(key).or_default() += 1;
-        window.total += 1;
-        if let Some((scope, _)) = scope {
-            *window.per_scope.entry(scope).or_default() += 1;
-            *window.per_scope_peer.entry((scope, key)).or_default() += 1;
+        let scope = scope.map(|(scope, scope_key, limit, charge)| {
+            let usage = window.scope_clients.entry((scope, scope_key)).or_default();
+            usage.attempts += 1;
+            usage.charged += 1;
+            let ceiling = window.scopes.entry(scope).or_default();
+            ceiling.charge(charge);
+            if ceiling.charged == limit.global && charge == Charge::Ceiling {
+                self.report(window, Exhausted::ScopeCeiling);
+            }
+            (scope, scope_key, Some(charge))
+        });
+        Ok(Attempt {
+            limiter: self,
+            generation: window.generation,
+            key,
+            process,
+            scope,
+        })
+    }
+
+    /// Logs the first time per window that a budget of this limiter is used up. The event
+    /// names neither the client nor the account.
+    fn report(&self, window: &mut Window, budget: Exhausted) {
+        let bit = budget as u8;
+        if window.reported & bit == 0 {
+            window.reported |= bit;
+            tracing::warn!(
+                limiter = self.name,
+                budget = budget.name(),
+                "rate limit reached for this minute"
+            );
         }
-        Ok(())
+    }
+
+    fn exhausted(&self, window: &mut Window, budget: Exhausted) -> StatusCode {
+        self.report(window, budget);
+        StatusCode::TOO_MANY_REQUESTS
     }
 }
 
@@ -306,18 +652,37 @@ mod tests {
         request
     }
 
+    fn key(address: &str) -> ClientKey {
+        ClientKey::address(address.parse().unwrap())
+    }
+
+    /// One distinct client in its own /24 network per index.
+    fn spread(index: u32) -> ClientKey {
+        ClientKey::address(IpAddr::V4(Ipv4Addr::from(0x0a00_0001 + (index << 8))))
+    }
+
+    const LIMITED: Result<(), StatusCode> = Err(StatusCode::TOO_MANY_REQUESTS);
+
+    fn fail(limiter: &AttemptLimiter, key: ClientKey) -> Result<(), StatusCode> {
+        limiter.begin(key).map(drop)
+    }
+
+    fn succeed(limiter: &AttemptLimiter, key: ClientKey) -> Result<(), StatusCode> {
+        limiter.begin(key).map(Attempt::release)
+    }
+
+    fn fail_scoped(limiter: &AttemptLimiter, key: ClientKey, scope: i64) -> Result<(), StatusCode> {
+        limiter.begin_scoped(key, scope).map(drop)
+    }
+
     #[test]
     fn ipv6_clients_share_a_budget_per_64_prefix() {
-        let limiter = AttemptLimiter::with_limit(RateLimit::new(2, 100).unwrap());
-        let first: IpAddr = "2001:db8:1:2::10".parse().unwrap();
-        let neighbor: IpAddr = "2001:db8:1:2:ffff::1".parse().unwrap();
-        let other: IpAddr = "2001:db8:1:3::10".parse().unwrap();
-        assert!(limiter.allow(first).is_ok());
-        assert!(limiter.allow(neighbor).is_ok());
-        assert_eq!(limiter.allow(first), Err(StatusCode::TOO_MANY_REQUESTS));
-        assert!(limiter.allow(other).is_ok());
-        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
-        assert_eq!(budget_key(mapped), "192.0.2.1".parse::<IpAddr>().unwrap());
+        let limiter = AttemptLimiter::with_limit("test", RateLimit::new(2, 100).unwrap());
+        assert!(limiter.allow(key("2001:db8:1:2::10")).is_ok());
+        assert!(limiter.allow(key("2001:db8:1:2:ffff::1")).is_ok());
+        assert_eq!(limiter.allow(key("2001:db8:1:2::10")), LIMITED);
+        assert!(limiter.allow(key("2001:db8:1:3::10")).is_ok());
+        assert_eq!(key("::ffff:192.0.2.1"), key("192.0.2.1"));
     }
 
     #[test]
@@ -337,102 +702,337 @@ mod tests {
             proxies.client(&chain),
             "198.51.100.1".parse::<IpAddr>().unwrap()
         );
+        assert_eq!(proxies.client_key(&chain), key("198.51.100.1"));
     }
 
     #[test]
-    fn malformed_and_fully_trusted_chains_fall_back_to_the_peer() {
+    fn unreadable_chains_from_a_trusted_peer_are_unattributable() {
         let proxies = TrustedProxies::parse("192.0.2.0/24").unwrap();
         let peer = "192.0.2.4".parse::<IpAddr>().unwrap();
-        assert_eq!(
-            proxies.client(&request("[::ffff:192.0.2.4]:8080", "198.51.100.1, unknown")),
-            peer
-        );
-        assert_eq!(
-            proxies.client(&request("192.0.2.4:8080", "192.0.2.7")),
-            peer
-        );
+        let unreadable = request("[::ffff:192.0.2.4]:8080", "198.51.100.1, unknown");
+        assert_eq!(proxies.client_key(&unreadable), ClientKey::Unattributable);
+        // Display falls back to the peer.
+        assert_eq!(proxies.client(&unreadable), peer);
         let mut duplicate = request("192.0.2.4:8080", "198.51.100.1");
         duplicate
             .headers_mut()
             .append("x-forwarded-for", "203.0.113.10".parse().unwrap());
-        assert_eq!(proxies.client(&duplicate), peer);
+        assert_eq!(proxies.client_key(&duplicate), ClientKey::Unattributable);
+        let hops = format!("198.51.100.1{}", ", 192.0.2.9".repeat(40));
+        assert_eq!(
+            proxies.client_key(&request("192.0.2.4:8080", &hops)),
+            ClientKey::Unattributable
+        );
+        let long_entry = format!("198.51.100.1, {}", "1".repeat(100));
+        assert_eq!(
+            proxies.client_key(&request("192.0.2.4:8080", &long_entry)),
+            ClientKey::Unattributable
+        );
+        assert_eq!(
+            proxies.client_key(&request("192.0.2.4:8080", "")),
+            ClientKey::Unattributable
+        );
         assert!(TrustedProxies::parse("0.0.0.0/0").is_err());
         assert!(TrustedProxies::parse("192.0.2.4,").is_err());
     }
 
     #[test]
-    fn limits_requests_per_peer_and_globally_without_counting_denials() {
-        let limiter = AttemptLimiter::with_limit(RateLimit::new(1, 2).unwrap());
-        let first = "192.0.2.1".parse().unwrap();
-        let second = "192.0.2.2".parse().unwrap();
-        let third = "192.0.2.3".parse().unwrap();
-        assert_eq!(limiter.allow(first), Ok(()));
-        assert_eq!(limiter.allow(first), Err(StatusCode::TOO_MANY_REQUESTS));
-        assert_eq!(limiter.allow(second), Ok(()));
-        assert_eq!(limiter.allow(third), Err(StatusCode::TOO_MANY_REQUESTS));
-        assert_eq!(limiter.window.lock().unwrap().per_peer.len(), 2);
+    fn long_chains_use_the_address_the_proxy_appended_and_trusted_chains_the_peer() {
+        let proxies = TrustedProxies::parse("192.0.2.0/24").unwrap();
+        let padded = format!("{}203.0.113.5", "198.51.100.1, ".repeat(400));
+        assert!(padded.len() > 4096);
+        assert_eq!(
+            proxies.client_key(&request("192.0.2.4:8080", &padded)),
+            key("203.0.113.5")
+        );
+        // A request from trusted infrastructure only, with or without the header.
+        assert_eq!(
+            proxies.client_key(&request("192.0.2.4:8080", "192.0.2.7")),
+            key("192.0.2.4")
+        );
+        let mut plain = request("192.0.2.4:8080", "x");
+        plain.headers_mut().remove("x-forwarded-for");
+        assert_eq!(proxies.client_key(&plain), key("192.0.2.4"));
+    }
+
+    #[test]
+    fn plain_budgets_count_every_request_per_client_and_globally() {
+        let limiter = AttemptLimiter::with_limit("test", RateLimit::new(1, 2).unwrap());
+        assert_eq!(limiter.allow(key("192.0.2.1")), Ok(()));
+        assert_eq!(limiter.allow(key("192.0.2.1")), LIMITED);
+        assert_eq!(limiter.allow(key("192.0.2.2")), Ok(()));
+        // Without a reserve, the full ceiling refuses everyone.
+        assert_eq!(limiter.allow(key("192.0.2.3")), LIMITED);
+        assert_eq!(limiter.window.lock().unwrap().clients.len(), 2);
+    }
+
+    #[test]
+    fn only_failed_verifications_fill_the_shared_ceiling() {
+        let limiter = AttemptLimiter::with_limit(
+            "test",
+            RateLimit {
+                per_peer: 3,
+                global: 2,
+            },
+        )
+        .with_reserve(Reserve::VERIFICATION);
+        let owner = key("203.0.113.9");
+        for _ in 0..3 {
+            assert_eq!(succeed(&limiter, owner), Ok(()));
+        }
+        // Successes still count toward the client's own budget.
+        assert_eq!(succeed(&limiter, owner), LIMITED);
+        assert_eq!(limiter.window.lock().unwrap().process.charged, 0);
+        assert_eq!(fail(&limiter, key("192.0.2.1")), Ok(()));
+        assert_eq!(fail(&limiter, key("192.0.2.1")), Ok(()));
+        assert_eq!(limiter.window.lock().unwrap().process.charged, 2);
+    }
+
+    #[test]
+    fn a_full_ceiling_keeps_a_reserve_for_clients_without_failures() {
+        let limiter = AttemptLimiter::with_limit("test", RateLimit::new(8, 60).unwrap())
+            .with_reserve(Reserve::VERIFICATION);
+        // Eight clients with eight failures each fill the ceiling of 60.
+        for client in 0..8 {
+            for _ in 0..8 {
+                let _ = fail(&limiter, spread(client));
+            }
+        }
+        assert_eq!(limiter.window.lock().unwrap().process.charged, 60);
+        // A client that already failed gets no reserve.
+        assert_eq!(fail(&limiter, spread(7)), LIMITED);
+        // A fresh client with the correct password still signs in, repeatedly.
+        let owner = key("203.0.113.9");
+        assert_eq!(succeed(&limiter, owner), Ok(()));
+        assert_eq!(succeed(&limiter, owner), Ok(()));
+        // A fresh client gets one failed attempt from the reserve, then waits.
+        let guesser = key("198.51.100.20");
+        assert_eq!(fail(&limiter, guesser), Ok(()));
+        assert_eq!(fail(&limiter, guesser), LIMITED);
+        // The unattributable key never has a reserve.
+        assert_eq!(fail(&limiter, ClientKey::Unattributable), LIMITED);
+    }
+
+    #[test]
+    fn the_reserve_is_bounded_per_network_and_in_total() {
+        let limiter = AttemptLimiter::with_limit("test", RateLimit::new(8, 60).unwrap())
+            .with_reserve(Reserve::VERIFICATION);
+        for client in 0..8 {
+            for _ in 0..8 {
+                let _ = fail(&limiter, spread(client));
+            }
+        }
+        // Two failing clients per /24 use up that network's reserve.
+        assert_eq!(fail(&limiter, key("198.51.100.1")), Ok(()));
+        assert_eq!(fail(&limiter, key("198.51.100.2")), Ok(()));
+        assert_eq!(fail(&limiter, key("198.51.100.3")), LIMITED);
+        // A /48 shares one reserve across its /64 prefixes.
+        assert_eq!(fail(&limiter, key("2001:db8:1:1::1")), Ok(()));
+        assert_eq!(fail(&limiter, key("2001:db8:1:2::1")), Ok(()));
+        assert_eq!(fail(&limiter, key("2001:db8:1:3::1")), LIMITED);
+        // Thousands of fresh clients across networks get at most the ceiling again.
+        let admitted = (100..5_000)
+            .filter(|client| fail(&limiter, spread(*client)).is_ok())
+            .count();
+        assert_eq!(admitted, 60 - 4);
+        let window = limiter.window.lock().unwrap();
+        assert_eq!(window.process.charged + window.process.reserved, 120);
+        assert!(window.process.networks.len() <= 60);
+        drop(window);
+        // Once the reserve is gone, a fresh client waits for the next window.
+        assert_eq!(succeed(&limiter, key("203.0.113.9")), LIMITED);
+    }
+
+    #[test]
+    fn released_reserve_attempts_return_to_the_pool() {
+        let limiter = AttemptLimiter::with_limit("test", RateLimit::new(2, 2).unwrap())
+            .with_reserve(Reserve::VERIFICATION);
+        assert_eq!(fail(&limiter, key("192.0.2.1")), Ok(()));
+        assert_eq!(fail(&limiter, key("192.0.2.1")), Ok(()));
+        let attempt = limiter.begin(key("198.51.100.1")).unwrap();
+        assert_eq!(limiter.window.lock().unwrap().process.reserved, 1);
+        attempt.release();
+        let window = limiter.window.lock().unwrap();
+        assert_eq!(window.process.reserved, 0);
+        assert!(window.process.networks.is_empty());
+        assert_eq!(window.clients[&key("198.51.100.1")].attempts, 1);
+    }
+
+    #[test]
+    fn an_attempt_from_an_earlier_window_releases_nothing() {
+        let limiter = AttemptLimiter::with_limit("test", RateLimit::new(2, 2).unwrap());
+        let attempt = limiter.begin(key("192.0.2.1")).unwrap();
+        {
+            let mut window = limiter.window.lock().unwrap();
+            window.since -= WINDOW;
+        }
+        assert_eq!(fail(&limiter, key("192.0.2.2")), Ok(()));
+        attempt.release();
+        assert_eq!(limiter.window.lock().unwrap().process.charged, 1);
+    }
+
+    #[test]
+    fn client_only_budgets_have_no_shared_ceiling() {
+        let limiter = AttemptLimiter::per_client("test", 2);
+        for client in 0..1_000 {
+            assert_eq!(fail(&limiter, spread(client)), Ok(()));
+        }
+        assert_eq!(fail(&limiter, spread(1)), Ok(()));
+        assert_eq!(fail(&limiter, spread(1)), LIMITED);
     }
 
     #[test]
     fn scoped_budgets_bound_one_link_per_client_and_across_clients() {
         let limiter = AttemptLimiter::with_scope_limit(
+            "test",
             RateLimit::new(8, 60).unwrap(),
             RateLimit::new(2, 3).unwrap(),
-        );
-        let first: IpAddr = "192.0.2.1".parse().unwrap();
-        let second: IpAddr = "2001:db8:1:2::1".parse().unwrap();
-        let neighbor: IpAddr = "2001:db8:1:2::2".parse().unwrap();
-        let third: IpAddr = "192.0.2.3".parse().unwrap();
-        assert_eq!(limiter.allow_scoped(first, 1), Ok(()));
-        assert_eq!(limiter.allow_scoped(first, 1), Ok(()));
+        )
+        .with_reserve(Reserve::VERIFICATION);
+        let first = key("192.0.2.1");
+        let second = key("2001:db8:1:2::1");
+        let neighbor = key("2001:db8:1:2::2");
+        assert_eq!(fail_scoped(&limiter, first, 1), Ok(()));
+        assert_eq!(fail_scoped(&limiter, first, 1), Ok(()));
         // The client exhausted its budget for link 1, but not for link 2.
-        assert_eq!(
-            limiter.allow_scoped(first, 1),
-            Err(StatusCode::TOO_MANY_REQUESTS)
-        );
-        assert_eq!(limiter.allow_scoped(first, 2), Ok(()));
-        // A second client reaches the link's ceiling, which then stops everyone else.
-        assert_eq!(limiter.allow_scoped(second, 1), Ok(()));
-        assert_eq!(
-            limiter.allow_scoped(third, 1),
-            Err(StatusCode::TOO_MANY_REQUESTS)
-        );
-        assert_eq!(limiter.allow_scoped(third, 2), Ok(()));
+        assert_eq!(fail_scoped(&limiter, first, 1), LIMITED);
+        assert_eq!(fail_scoped(&limiter, first, 2), Ok(()));
+        // A second client fills the link's ceiling.
+        assert_eq!(fail_scoped(&limiter, second, 1), Ok(()));
+        // A client that failed on the link is refused; a fresh one still gets its reserve.
+        assert_eq!(fail_scoped(&limiter, second, 1), LIMITED);
+        let fresh = key("198.51.100.7");
+        let attempt = limiter.begin_scoped(fresh, 1).unwrap();
+        attempt.release();
+        assert_eq!(fail_scoped(&limiter, fresh, 2), Ok(()));
         // A /64 neighbor shares the client's budget for a link.
-        assert_eq!(limiter.allow_scoped(second, 3), Ok(()));
-        assert_eq!(limiter.allow_scoped(neighbor, 3), Ok(()));
-        assert_eq!(
-            limiter.allow_scoped(second, 3),
-            Err(StatusCode::TOO_MANY_REQUESTS)
-        );
-        // Denied attempts count toward no budget.
+        assert_eq!(fail_scoped(&limiter, second, 3), Ok(()));
+        assert_eq!(fail_scoped(&limiter, neighbor, 3), Ok(()));
+        assert_eq!(fail_scoped(&limiter, second, 3), LIMITED);
+        // Refused and released attempts count toward no shared ceiling.
         let window = limiter.window.lock().unwrap();
-        assert_eq!(window.total, 7);
-        assert_eq!(window.per_scope.get(&1), Some(&3));
-        assert_eq!(window.per_scope.get(&2), Some(&2));
-        assert_eq!(window.per_scope.get(&3), Some(&2));
-        assert_eq!(window.per_peer.get(&third), Some(&1));
+        assert_eq!(window.process.charged, 7);
+        assert_eq!(window.scopes[&1].charged, 3);
+        assert_eq!(window.scopes[&1].reserved, 0);
+        assert_eq!(window.scopes[&2].charged, 2);
+        assert_eq!(window.scopes[&3].charged, 2);
+        assert_eq!(window.clients[&fresh].attempts, 2);
     }
 
     #[test]
-    fn scoped_maps_stay_within_the_process_budget() {
+    fn eight_clients_cannot_lock_every_protected_link() {
         let limiter = AttemptLimiter::with_scope_limit(
+            "test",
+            RateLimit::PASSWORD_DEFAULT,
+            RateLimit::PASSWORD_LINK_DEFAULT,
+        )
+        .with_reserve(Reserve::VERIFICATION);
+        for client in 0..8 {
+            for link in 0..8 {
+                let _ = fail_scoped(&limiter, spread(client), link);
+            }
+        }
+        assert_eq!(limiter.window.lock().unwrap().process.charged, 60);
+        for link in 0..8 {
+            let visitor = key(&format!("203.0.{link}.9"));
+            let attempt = limiter.begin_scoped(visitor, link).unwrap();
+            attempt.release();
+        }
+
+        // Six clients with five failures each fill one link's ceiling of 30.
+        let limiter = AttemptLimiter::with_scope_limit(
+            "test",
+            RateLimit::PASSWORD_DEFAULT,
+            RateLimit::PASSWORD_LINK_DEFAULT,
+        )
+        .with_reserve(Reserve::VERIFICATION);
+        for client in 0..6 {
+            for _ in 0..5 {
+                assert_eq!(fail_scoped(&limiter, spread(client), 1), Ok(()));
+            }
+        }
+        assert_eq!(fail_scoped(&limiter, spread(6), 1), Ok(()));
+        assert_eq!(fail_scoped(&limiter, spread(6), 1), LIMITED);
+        let attempt = limiter.begin_scoped(key("203.0.113.9"), 1).unwrap();
+        attempt.release();
+    }
+
+    #[test]
+    fn each_exhausted_budget_is_logged_once_per_window_without_the_client() {
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let limiter = AttemptLimiter::with_limit("sign_in", RateLimit::new(1, 2).unwrap());
+            for _ in 0..3 {
+                let _ = fail(&limiter, key("192.0.2.77"));
+            }
+            for client in 0..3 {
+                let _ = fail(&limiter, spread(client));
+            }
+        });
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let events: Vec<serde_json::Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let budgets: Vec<&str> = events
+            .iter()
+            .map(|event| event["fields"]["budget"].as_str().unwrap())
+            .collect();
+        assert_eq!(budgets, ["client", "shared"]);
+        assert!(
+            events
+                .iter()
+                .all(|event| event["level"] == "WARN" && event["fields"]["limiter"] == "sign_in")
+        );
+        assert!(!output.contains("192.0.2") && !output.contains("10.0."));
+    }
+
+    #[test]
+    fn maps_stay_bounded() {
+        let limiter = AttemptLimiter::with_scope_limit(
+            "test",
             RateLimit::new(1, 50).unwrap(),
             RateLimit::new(1, 1).unwrap(),
-        );
+        )
+        .with_reserve(Reserve::VERIFICATION);
         for index in 0..500_i64 {
-            let peer = IpAddr::V4(Ipv4Addr::from(0xC000_0200_u32 + index as u32));
-            let _ = limiter.allow_scoped(peer, index);
+            let _ = fail_scoped(&limiter, spread(index as u32), index);
         }
         let window = limiter.window.lock().unwrap();
-        assert_eq!(window.total, 50);
-        assert!(window.per_peer.len() <= 50);
-        assert!(window.per_scope.len() <= 50);
-        assert!(window.per_scope_peer.len() <= 50);
+        assert_eq!(window.process.charged + window.process.reserved, 100);
+        assert!(window.clients.len() <= 100);
+        assert!(window.scopes.len() <= 100);
+        assert!(window.scope_clients.len() <= 100);
+        drop(window);
+        // Successful attempts from many clients stop adding keys at the tracking bound and
+        // then share the unattributable budget.
+        let plain = AttemptLimiter::per_client("test", 1);
+        for index in 0..(MAX_TRACKED_CLIENTS as u32 + 10) {
+            let _ = plain.allow(ClientKey::address(IpAddr::V4(Ipv4Addr::from(index))));
+        }
+        let window = plain.window.lock().unwrap();
+        assert_eq!(window.clients.len(), MAX_TRACKED_CLIENTS + 1);
+        assert_eq!(window.clients[&ClientKey::Unattributable].attempts, 1);
         drop(window);
         // Without a scope limit, scoped calls apply only the client and process budgets.
-        let plain = AttemptLimiter::with_limit(RateLimit::new(1, 2).unwrap());
-        assert_eq!(plain.allow_scoped("192.0.2.9".parse().unwrap(), 7), Ok(()));
-        assert!(plain.window.lock().unwrap().per_scope.is_empty());
+        let unscoped = AttemptLimiter::with_limit("test", RateLimit::new(1, 2).unwrap());
+        assert_eq!(fail_scoped(&unscoped, key("192.0.2.9"), 7), Ok(()));
+        assert!(unscoped.window.lock().unwrap().scopes.is_empty());
     }
 }

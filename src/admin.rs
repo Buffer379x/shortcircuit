@@ -42,7 +42,7 @@ use crate::{
     input::{PublicHosts, normalize_host},
     monitor::Monitor,
     notifications::Notifier,
-    rate_limit::AttemptLimiter,
+    rate_limit::{AttemptLimiter, Reserve},
     runtime_settings::RuntimeSettings,
     titles::TitleLookup,
 };
@@ -58,9 +58,15 @@ struct AppState {
     auth: Auth,
     hosts: PublicHosts,
     config: Arc<AdminConfig>,
+    /// Sign-in attempts: only failed ones fill the shared ceiling.
     attempts: Arc<AttemptLimiter>,
+    /// Setup and recovery with a CLI token: a budget per client key only.
+    bootstrap_attempts: Arc<AttemptLimiter>,
     sensitive_attempts: Arc<AttemptLimiter>,
+    /// Admin API requests without valid credentials, per client key and process.
     api_attempts: Arc<AttemptLimiter>,
+    /// Authenticated admin API requests, per session or API key and process.
+    api_credentials: Arc<AttemptLimiter>,
 }
 
 /// Optional services that add routes to the admin listener.
@@ -114,9 +120,26 @@ pub fn admin_router_with(
         pool: pool.clone(),
         auth: Auth::new(pool.clone()),
         hosts,
-        attempts: Arc::new(AttemptLimiter::with_limit(config.entry_limit)),
-        sensitive_attempts: Arc::new(AttemptLimiter::with_limit(config.sensitive_limit)),
-        api_attempts: Arc::new(AttemptLimiter::with_limit(config.api_limit)),
+        attempts: Arc::new(
+            AttemptLimiter::with_limit("sign_in", config.entry_limit)
+                .with_reserve(Reserve::VERIFICATION),
+        ),
+        bootstrap_attempts: Arc::new(AttemptLimiter::per_client(
+            "setup_and_recovery",
+            config.entry_limit.per_peer(),
+        )),
+        sensitive_attempts: Arc::new(AttemptLimiter::with_limit(
+            "password_confirmation",
+            config.sensitive_limit,
+        )),
+        api_attempts: Arc::new(
+            AttemptLimiter::with_limit("api_unauthenticated", config.api_limit)
+                .with_reserve(Reserve::REQUESTS),
+        ),
+        api_credentials: Arc::new(AttemptLimiter::with_limit(
+            "api_authenticated",
+            config.api_limit,
+        )),
         config: Arc::new(config),
     };
 
@@ -242,21 +265,33 @@ struct SessionStatus {
 async fn session_status(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-) -> Result<Json<SessionStatus>, Problem> {
+) -> Result<Response, Problem> {
     let setup_required = !state.auth.has_account().await?;
+    let mut charged = None;
     let user = if let Some(token) = access::session_token(&headers, &state.config)? {
         match state.auth.session(&token).await {
-            Ok(session) => Some(session),
+            Ok(session) => {
+                match access::charge_session(&state, &token) {
+                    Ok(marker) => charged = Some(marker),
+                    Err(problem) => return Ok(access::charged(problem.into_response())),
+                }
+                Some(session)
+            }
             Err(AuthError::Unauthorized) => None,
             Err(error) => return Err(error.into()),
         }
     } else {
         None
     };
-    Ok(Json(SessionStatus {
+    let mut response = Json(SessionStatus {
         setup_required,
         user,
-    }))
+    })
+    .into_response();
+    if let Some(charged) = charged {
+        response.extensions_mut().insert(charged);
+    }
+    Ok(response)
 }
 
 #[derive(Deserialize)]
