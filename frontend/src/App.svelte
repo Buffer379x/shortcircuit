@@ -50,6 +50,15 @@
   let signOutError = $state<keyof Messages | null>(null);
   let instance = $state<InstanceStatus | null>(null);
   let collapsed = $state(readFlag('shortcircuit-rail'));
+  // The rail exists only while the sidebar is a column; the drawer below 900 px always shows labels.
+  const wideQuery = matchMedia('(min-width: 901px)');
+  let wide = $state(wideQuery.matches);
+  const rail = $derived(collapsed && wide);
+  $effect(() => {
+    const change = () => (wide = wideQuery.matches);
+    wideQuery.addEventListener('change', change);
+    return () => wideQuery.removeEventListener('change', change);
+  });
 
   const request = createApi(() => app.user?.csrf);
   const api: Api = async (path, method, data, responseFormat, signal) => {
@@ -223,16 +232,14 @@
   <div class="app" id="shell" data-collapsed={collapsed || undefined} data-nav-open={overlays.navOpen || undefined}>
     <a class="skip-link" href="#main" onclick={(e) => { e.preventDefault(); document.querySelector<HTMLElement>('main h1')?.focus(); }}>{tr('skipToContent')}</a>
     {#if overlays.navOpen}<div class="scrim" aria-hidden="true" onclick={() => (overlays.navOpen = false)}></div>{/if}
-    <aside class="sidebar" aria-label={tr('navSidebar')}>
+    <aside class="sidebar" aria-label={tr('navSidebar')} data-tip-side={rail ? 'end' : undefined}>
       <div class="brand">
         <a href={href('overview')} aria-label="ShortCircuit">
-          <Logo compact={collapsed} />
+          <Logo compact /><Logo />
         </a>
-        {#if !collapsed}
-          <button class="btn collapse-button" data-variant="ghost" data-size="sm" data-icon-only aria-label={tr('navCollapse')} use:tip={tr('navCollapse')} onclick={toggleRail}>
-            <Icon name="panel-left" />
-          </button>
-        {/if}
+        <button class="btn collapse-button" data-variant="ghost" data-size="sm" data-icon-only aria-label={rail ? tr('navExpand') : tr('navCollapse')} use:tip={rail ? tr('navExpand') : tr('navCollapse')} onclick={toggleRail}>
+          <Icon name="panel-left" />
+        </button>
       </div>
       <nav id="main-navigation" aria-label={tr('navMain')} class="nav">
         {#each NAV as group (group.label ?? 'main')}
@@ -243,8 +250,8 @@
                 class="nav-item"
                 href={href(item.page)}
                 aria-current={activePage === item.page ? 'page' : undefined}
-                aria-label={collapsed ? tr(item.label) : undefined}
-                use:tip={collapsed ? tr(item.label) : ''}
+                aria-label={rail ? tr(item.label) : undefined}
+                use:tip={rail ? tr(item.label) : ''}
               >
                 <Icon name={item.icon} />
                 <span>{tr(item.label)}</span>
@@ -271,18 +278,13 @@
             </dl>
           </a>
         {/if}
-        {#if collapsed}
-          <button class="btn collapse-button" data-variant="ghost" data-size="sm" data-icon-only aria-label={tr('navExpand')} use:tip={tr('navExpand')} onclick={toggleRail}>
-            <Icon name="panel-left" />
-          </button>
-        {/if}
         <div class="user-row">
           <span class="avatar" aria-hidden="true">{app.user.username.slice(0, 2).toUpperCase()}</span>
           <div class="user-meta"><span class="truncate">{app.user.username}</span><small>{tr('administrator')}</small></div>
-          <Menu label={tr('accountMenu')} icon="ellipsis" size="sm" align="start">
+          <Menu label={tr('accountMenu')} icon={rail ? 'user' : 'ellipsis'} size="sm" align="start">
             {#snippet children(close)}
               <a class="menu-item" role="menuitem" href={href('settings')} onclick={close}><Icon name="user" />{tr('accountSettings')}</a>
-              {#if collapsed}<button class="menu-item" role="menuitem" onclick={() => { toggleRail(); close(); }}><Icon name="panel-left" />{tr('navExpand')}</button>{/if}
+              {#if rail}<button class="menu-item" role="menuitem" onclick={() => { toggleRail(); close(); }}><Icon name="panel-left" />{tr('navExpand')}</button>{/if}
               <div class="menu-sep"></div>
               <button class="menu-item" role="menuitem" onclick={() => { close(); void signOut(); }}><Icon name="log-out" />{tr('signOut')}</button>
             {/snippet}

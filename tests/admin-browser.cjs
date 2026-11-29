@@ -636,6 +636,20 @@ async function verify() {
     await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
     const expandRail = page.getByRole('button', { name: 'Expand sidebar', exact: true });
     await expandRail.waitFor();
+    // The toggle stays at the top of the rail, centered, above the first navigation item.
+    const railBox = await page.locator('aside.sidebar').boundingBox();
+    const expandBox = await expandRail.boundingBox();
+    const firstItemBox = await page.locator('#main-navigation a').first().boundingBox();
+    assert.ok(expandBox.y + expandBox.height <= firstItemBox.y, 'The expand button sits above the navigation.');
+    assert.ok(Math.abs(expandBox.x + expandBox.width / 2 - (railBox.x + railBox.width / 2)) <= 2, 'The expand button is centered in the rail.');
+    // The drawer below 900 px keeps its labels even while the rail setting is on.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
+    assert.equal(await page.locator('#main-navigation').getByText('Settings', { exact: true }).isVisible(), true);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.querySelector('.menu-button')?.getAttribute('aria-expanded') === 'false');
+    await page.setViewportSize({ width: 1360, height: 900 });
+    await expandRail.waitFor();
     assert.equal(await page.getByRole('navigation', { name: 'Settings sections', exact: true })
       .getByText('Privacy and analytics', { exact: true }).isVisible(), true);
     await page.getByRole('button', { name: 'Account menu', exact: true }).click();

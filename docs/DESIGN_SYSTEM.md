@@ -107,7 +107,7 @@ Semantic tokens only. Components never use raw values. Both themes define the sa
 ## Layout
 
 - **Shell.**
-  - A 236 px sidebar, collapsible to a 60 px rail. Below 900 px it becomes a modal drawer, and the page behind it is inert.
+  - A 236 px sidebar, collapsible to a 60 px rail. The toggle stays at the top: beside the wordmark when expanded, under the mark in the rail. In the rail, tooltips name each icon and open beside it (`data-tip-side="end"`), and the account menu shows a user icon. Below 900 px the sidebar becomes a modal drawer with labels, whatever the rail setting, and the page behind it is inert.
   - The sidebar groups navigation into the main tasks, Configuration, and System.
   - It shows counts and the instance state.
   - A 56 px top bar holds a breadcrumb on deeper views, search (Ctrl/Cmd+K), the theme menu, and New link (shortcut N).
