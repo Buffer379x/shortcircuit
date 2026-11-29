@@ -80,6 +80,7 @@ export const en = {
   insClassBot: 'Bot',
   insClassUnknown: 'Unclassified',
   insMoreFigures: 'More figures',
+  insDetailSkipped: 'Visits without stored details since startup',
   // Health
   insHealthDescription: 'Destination checks for monitored links. Checks go out only to addresses the outbound policy allows.',
   insCheckAll: 'Check all now',
@@ -200,6 +201,7 @@ export const de: Record<keyof typeof en, string> = {
   insClassBot: 'Bot',
   insClassUnknown: 'Unbekannt',
   insMoreFigures: 'Weitere Werte',
+  insDetailSkipped: 'Besuche ohne gespeicherte Details seit dem Start',
   // Health
   insHealthDescription: 'Zielprüfungen für überwachte Links. Prüfungen gehen nur an Adressen, die die Netzwerkregeln erlauben.',
   insCheckAll: 'Alle jetzt prüfen',

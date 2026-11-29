@@ -94,6 +94,11 @@
       sampled_at: number | null; age_seconds: number | null;
     };
     container_memory: { status: 'measured' | 'unavailable'; current_bytes: number | null; limit_bytes: number | null };
+    /** Present when analytics runs. */
+    analytics_recording?: {
+      dropped: number; detail_skipped: number; detail_paused: boolean; retention_behind: boolean;
+      detail_limit_per_minute: number; detail_limit_per_day: number;
+    };
     /** Effective operational settings and their sources. */
     operations_settings?: OperationsSettings;
   }
@@ -597,6 +602,12 @@
             <dt>{tr('systemLinkCount')}</dt><dd class="num">{num(d.link_count)}</dd>
             <dt>{tr('systemAnalyticsEnabled')}</dt><dd>{d.analytics_enabled ? tr('enabled') : tr('disabled')}</dd>
             <dt>{tr('systemRawEventCount')}</dt><dd class="num">{num(d.raw_event_count)}</dd>
+            {#if d.analytics_recording}
+              {@const rec = d.analytics_recording}
+              <dt>{tr('admVisitDetails')}</dt><dd>{rec.detail_paused ? tr('admVisitDetailsPaused') : tr('admVisitDetailsStored')}</dd>
+              {#if rec.detail_skipped > 0}<dt>{tr('insDetailSkipped')}</dt><dd class="num">{num(rec.detail_skipped)}</dd>{/if}
+              <dt>{tr('admRetention')}</dt><dd>{rec.retention_behind ? tr('admRetentionBehind') : tr('admRetentionCurrent')}</dd>
+            {/if}
             <dt>{tr('systemMonitoringEnabled')}</dt><dd>{d.monitoring_enabled ? tr('enabled') : tr('disabled')}{from(d.operations_settings?.monitor_enabled)}</dd>
             {#if d.operations_settings}
               {@const ops = d.operations_settings}
