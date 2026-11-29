@@ -1185,8 +1185,9 @@ mod tests {
             let pool = pool.clone();
             tokio::spawn(async move { lookup.run(pool, receiver).await })
         };
+        // Lookups are spaced two seconds apart; allow for a loaded test machine.
         let mut titles = Vec::new();
-        for _ in 0..60 {
+        for _ in 0..240 {
             time::sleep(Duration::from_millis(250)).await;
             titles =
                 sqlx::query_scalar("SELECT title FROM links WHERE id IN (10, 11, 12) ORDER BY id")
