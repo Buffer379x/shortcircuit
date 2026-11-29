@@ -129,10 +129,10 @@ pub fn admin_router_with(
             AttemptLimiter::with_limit("sign_in", config.entry_limit)
                 .with_reserve(Reserve::VERIFICATION),
         ),
-        bootstrap_attempts: Arc::new(AttemptLimiter::per_client(
-            "setup_and_recovery",
-            config.entry_limit.per_peer(),
-        )),
+        bootstrap_attempts: Arc::new(
+            AttemptLimiter::with_limit("setup_and_recovery", config.bootstrap_limit())
+                .with_reserve(Reserve::VERIFICATION),
+        ),
         sensitive_attempts: Arc::new(AttemptLimiter::with_limit(
             "password_confirmation",
             config.sensitive_limit,

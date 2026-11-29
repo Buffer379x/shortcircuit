@@ -21,6 +21,8 @@ const HTTPS_SESSION_COOKIE: &str = "__Host-shortcircuit_session";
 const HTTP_SESSION_COOKIE: &str = "shortcircuit_session";
 const CSRF_HEADER: &str = "x-csrf-token";
 const LOGIN_PATH: &str = "/api/v1/auth/login";
+/// Failed setup and recovery attempts per minute across all clients.
+const BOOTSTRAP_CEILING: u32 = 600;
 /// Sign-in, setup, and recovery have their own budgets instead of the API budget.
 const ENTRY_PATHS: [&str; 3] = [LOGIN_PATH, "/api/v1/auth/setup", "/api/v1/auth/recover"];
 const SESSION_BUDGET_DOMAIN: &[u8] = b"shortcircuit/api-budget/session/v1\0";
@@ -89,6 +91,13 @@ impl AdminConfig {
         self.sensitive_limit = sensitive_limit;
         self.api_limit = api_limit;
         self
+    }
+
+    /// Setup and recovery: the per-client part of the sign-in budget, and a generous process
+    /// ceiling of failed attempts that bounds database work, not guessing.
+    pub(super) fn bootstrap_limit(&self) -> RateLimit {
+        let per_peer = self.entry_limit.per_peer();
+        RateLimit::new(per_peer, per_peer.max(BOOTSTRAP_CEILING)).unwrap_or(self.entry_limit)
     }
 
     pub fn with_shortcode_length(mut self, length: usize) -> Result<Self, &'static str> {
@@ -207,20 +216,42 @@ pub(super) async fn entry_access(
 ) -> Result<Response, Problem> {
     require_origin(request.headers(), &state.config)?;
     let client = state.config.proxies.client_key(&request);
-    if request.uri().path() != LOGIN_PATH {
-        // Setup and recovery tokens carry 256 random bits, so guessing gains nothing from a
-        // shared ceiling. Only the budget per client applies.
-        state.bootstrap_attempts.allow(client).map_err(rate_error)?;
-        return Ok(next.run(request).await);
+    let path = request.uri().path();
+    let bootstrap = match path {
+        LOGIN_PATH => None,
+        "/api/v1/auth/setup" => Some("setup"),
+        _ => Some("recovery"),
+    };
+    let limiter = if bootstrap.is_some() {
+        &state.bootstrap_attempts
+    } else {
+        &state.attempts
+    };
+    let attempt = limiter.begin(client).map_err(rate_error)?;
+    // Without a pending CLI token of that kind, no setup or recovery can succeed, so the
+    // request is refused without reading the body, checking the token, or auditing it.
+    if let Some(kind) = bootstrap
+        && !pending_bootstrap(&state, kind).await?
+    {
+        return Err(Problem::unauthorized());
     }
-    let attempt = state.attempts.begin(client).map_err(rate_error)?;
     let response = next.run(request).await;
-    // A successful sign-in, or one refused before verification because every password
-    // worker was busy, leaves the shared ceiling. Every other outcome stays charged.
+    // A success, or a refusal before verification because every password worker was busy,
+    // leaves the shared ceiling. Every other outcome stays charged.
     if response.status().is_success() || response.status() == StatusCode::TOO_MANY_REQUESTS {
         attempt.release();
     }
     Ok(response)
+}
+
+async fn pending_bootstrap(state: &AppState, kind: &str) -> Result<bool, Problem> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM admin_bootstrap WHERE kind = ? AND expires_at > unixepoch())",
+    )
+    .bind(kind)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| Problem::unavailable())
 }
 
 /// Marks a response whose request was charged to the budget of its session or API key.
@@ -242,9 +273,14 @@ pub(super) async fn api_limit(
         return Ok(next.run(request).await);
     }
     let client = state.config.proxies.client_key(&request);
-    if !has_credentials(request.headers(), &state.config) {
-        state.api_attempts.allow(client).map_err(rate_error)?;
-        return Ok(next.run(request).await);
+    match credentials(request.headers(), &state.config) {
+        Credentials::None | Credentials::Malformed => {
+            // Credentials that cannot be valid are refused without a lookup; they count as
+            // unauthenticated before routing.
+            state.api_attempts.allow(client).map_err(rate_error)?;
+            return Ok(next.run(request).await);
+        }
+        Credentials::WellFormed => {}
     }
     let read_only = matches!(*request.method(), Method::GET | Method::HEAD);
     let response = next.run(request).await;
@@ -265,17 +301,60 @@ pub(super) async fn api_limit(
     }
 }
 
-fn has_credentials(headers: &HeaderMap, config: &AdminConfig) -> bool {
-    headers.contains_key(header::AUTHORIZATION)
-        || headers.get_all(header::COOKIE).iter().any(|field| {
-            field.to_str().is_ok_and(|value| {
-                value.split(';').any(|item| {
-                    item.trim()
-                        .split_once('=')
-                        .is_some_and(|(name, _)| name == config.cookie_name())
-                })
-            })
-        })
+enum Credentials {
+    None,
+    Malformed,
+    WellFormed,
+}
+
+/// Classifies the credentials of a request by format only: a session cookie must be 64
+/// lowercase hexadecimal characters, and a bearer token `<id>.<64 lowercase hex>` with a
+/// canonical positive ID. A request with both or with repeated fields is malformed.
+fn credentials(headers: &HeaderMap, config: &AdminConfig) -> Credentials {
+    let mut cookies = Vec::new();
+    for field in headers.get_all(header::COOKIE) {
+        let Ok(value) = field.to_str() else {
+            return Credentials::Malformed;
+        };
+        cookies.extend(value.split(';').filter_map(|item| {
+            item.trim()
+                .split_once('=')
+                .filter(|(name, _)| *name == config.cookie_name())
+                .map(|(_, secret)| secret)
+        }));
+    }
+    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+    let bearer = authorization.next();
+    if authorization.next().is_some() {
+        return Credentials::Malformed;
+    }
+    match (cookies.as_slice(), bearer) {
+        ([], None) => Credentials::None,
+        ([secret], None) if lowercase_hex_secret(secret) => Credentials::WellFormed,
+        ([], Some(value)) if well_formed_bearer(value) => Credentials::WellFormed,
+        _ => Credentials::Malformed,
+    }
+}
+
+fn lowercase_hex_secret(secret: &str) -> bool {
+    secret.len() == 64
+        && secret
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn well_formed_bearer(value: &HeaderValue) -> bool {
+    let Some((scheme, token)) = value.to_str().ok().and_then(|value| value.split_once(' ')) else {
+        return false;
+    };
+    let Some((id, secret)) = token.split_once('.') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer")
+        && id
+            .parse::<i64>()
+            .is_ok_and(|parsed| parsed > 0 && parsed.to_string() == id)
+        && lowercase_hex_secret(secret)
 }
 
 /// Charges one request to the API budget of an authenticated session.

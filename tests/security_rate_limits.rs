@@ -12,8 +12,9 @@ use axum::{
 };
 use serde_json::{Value, json};
 use shortcircuit::{
-    AdminConfig, Auth, BootstrapKind, PublicControls, PublicHosts, RateLimit, TrustedProxies,
-    admin_router, open_database, public_router_with_controls,
+    AdminConfig, AdminServices, Analytics, Auth, BootstrapKind, Monitor, Notifier, Operations,
+    OperationsEnvironment, PublicControls, PublicHosts, RateLimit, RuntimeSettings, TitleLookup,
+    TrustedProxies, admin_router, admin_router_with, open_database, public_router_with_controls,
 };
 use sqlx::SqlitePool;
 use tower::ServiceExt;
@@ -169,7 +170,7 @@ async fn a_sign_in_flood_does_not_lock_out_the_owner_or_recovery() {
 }
 
 #[tokio::test]
-async fn setup_and_recovery_have_only_a_budget_per_client() {
+async fn setup_and_recovery_keep_a_budget_per_client() {
     let app = admin(
         AdminConfig::new(ORIGIN, 8080)
             .unwrap()
@@ -504,4 +505,205 @@ async fn an_overlong_forwarding_chain_does_not_give_a_visitor_a_second_budget() 
         .attempt("pw", &challenge, LINK_PASSWORD, proxy, None)
         .await;
     assert_eq!(direct.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn setup_and_recovery_have_a_failure_ceiling_with_a_reserve() {
+    let app = admin(AdminConfig::new(ORIGIN, 8080).unwrap()).await;
+    app.setup().await;
+    let wrong = json!({"token": "0".repeat(64), "password": RECOVERED});
+    // Without a pending token, attempts are refused without reading the body.
+    let refused = send(
+        &app.router,
+        Method::POST,
+        "/api/v1/auth/recover",
+        &[("origin", ORIGIN)],
+        Some(json!({"not": "a recovery request"})),
+        "198.51.100.1:1",
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    // 75 networks with 8 failures each fill the process ceiling of 600.
+    for client in 0..75 {
+        let peer = format!("10.{client}.0.1:1");
+        for _ in 0..8 {
+            let _ = send(
+                &app.router,
+                Method::POST,
+                "/api/v1/auth/recover",
+                &[("origin", ORIGIN)],
+                Some(wrong.clone()),
+                &peer,
+            )
+            .await;
+        }
+    }
+    let token = Auth::new(app.pool.clone())
+        .issue_bootstrap(BootstrapKind::Recovery)
+        .await
+        .unwrap();
+    // A client that failed waits; a fresh client redeems the token from the reserve.
+    let failed = send(
+        &app.router,
+        Method::POST,
+        "/api/v1/auth/recover",
+        &[("origin", ORIGIN)],
+        Some(json!({"token": token, "password": RECOVERED})),
+        "10.0.0.1:1",
+    )
+    .await;
+    assert!(limited(&failed));
+    let recovered = send(
+        &app.router,
+        Method::POST,
+        "/api/v1/auth/recover",
+        &[("origin", ORIGIN)],
+        Some(json!({"token": token, "password": RECOVERED})),
+        "203.0.113.7:1",
+    )
+    .await;
+    assert_eq!(recovered.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn malformed_credentials_count_as_unauthenticated_before_routing() {
+    let app = admin(
+        AdminConfig::new(ORIGIN, 8080)
+            .unwrap()
+            .with_access_controls(
+                TrustedProxies::default(),
+                RateLimit::PASSWORD_DEFAULT,
+                RateLimit::SENSITIVE_DEFAULT,
+                RateLimit::new(4, 4000).unwrap(),
+            ),
+    )
+    .await;
+    let cookie = app.setup().await;
+    let peer = "192.0.2.30:1";
+    let upper = format!("__Host-shortcircuit_session={}", "A".repeat(64));
+    let short = "__Host-shortcircuit_session=abc".to_owned();
+    let bearer_without_id = format!("Bearer {}", "a".repeat(64));
+    let padded_id = format!("Bearer 01.{}", "a".repeat(64));
+    let malformed: [(&str, &str); 4] = [
+        ("cookie", &upper),
+        ("cookie", &short),
+        ("authorization", &bearer_without_id),
+        ("authorization", &padded_id),
+    ];
+    for (name, value) in malformed {
+        let response = send(
+            &app.router,
+            Method::POST,
+            "/api/v1/links",
+            &[(name, value), ("origin", ORIGIN)],
+            Some(json!({"target": "https://example.test/"})),
+            peer,
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{name}: {value}"
+        );
+    }
+    // The four malformed requests used the unauthenticated budget of this address.
+    let response = send(&app.router, Method::GET, "/api/v1/links", &[], None, peer).await;
+    assert!(limited(&response));
+    let response = send(
+        &app.router,
+        Method::POST,
+        "/api/v1/links",
+        &[("authorization", &padded_id), ("origin", ORIGIN)],
+        Some(json!({"target": "https://example.test/"})),
+        peer,
+    )
+    .await;
+    assert!(limited(&response));
+    // A valid session from the same address is unaffected.
+    let response = send(
+        &app.router,
+        Method::GET,
+        "/api/v1/links",
+        &[("cookie", &cookie)],
+        None,
+        peer,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Every mutating admin API route outside sign-in, setup, and recovery requires credentials,
+/// so the pass-through for credentialed requests in the API budget cannot reach a side effect
+/// without authentication.
+#[tokio::test]
+async fn no_mutating_api_route_outside_sign_in_accepts_anonymous_requests() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("routes.db");
+    let pool = open_database(&database).await.unwrap();
+    let settings = RuntimeSettings::load(&pool, OperationsEnvironment::from_env(|_| None).unwrap())
+        .await
+        .unwrap();
+    let notifier = Notifier::new(&settings);
+    let (analytics, _writer) = Analytics::start(pool.clone()).await.unwrap();
+    let router = admin_router_with(
+        pool.clone(),
+        PublicHosts::parse("go.example").unwrap(),
+        AdminConfig::new(ORIGIN, 8080)
+            .unwrap()
+            .with_access_controls(
+                TrustedProxies::default(),
+                RateLimit::PASSWORD_DEFAULT,
+                RateLimit::SENSITIVE_DEFAULT,
+                RateLimit::new(100_000, 100_000).unwrap(),
+            ),
+        AdminServices {
+            analytics: Some(analytics),
+            operations: Some(Operations::new(database.clone()).with_settings(settings.clone())),
+            monitor: Some(Monitor::new(&settings, notifier.clone())),
+            titles: Some(TitleLookup::new(&settings)),
+            notifications: Some(notifier),
+            runtime_settings: Some(settings),
+        },
+    );
+    let specification: Value = serde_json::from_str(include_str!("../docs/openapi.json")).unwrap();
+    let entry = [
+        "/api/v1/auth/setup",
+        "/api/v1/auth/login",
+        "/api/v1/auth/recover",
+    ];
+    let mut checked = 0;
+    for (path, operations) in specification["paths"].as_object().unwrap() {
+        for method in ["post", "put", "patch", "delete"] {
+            if operations.get(method).is_none() || entry.contains(&path.as_str()) {
+                continue;
+            }
+            let concrete = path
+                .split('/')
+                .map(|segment| {
+                    if segment.starts_with('{') {
+                        "1"
+                    } else {
+                        segment
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let response = send(
+                &router,
+                method.to_uppercase().parse().unwrap(),
+                &concrete,
+                &[("origin", ORIGIN)],
+                Some(json!({})),
+                "192.0.2.40:1",
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} answers without credentials"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 30, "{checked} routes checked");
 }

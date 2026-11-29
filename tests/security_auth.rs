@@ -522,6 +522,11 @@ async fn link_target_changes_and_history_purges_are_audited_without_destinations
 async fn refused_sign_in_setup_and_recovery_attempts_are_audited_in_aggregate() {
     let app = App::start().await;
     app.setup().await;
+    // A pending recovery token, so a wrong one is checked and audited.
+    app.auth
+        .issue_bootstrap(BootstrapKind::Recovery)
+        .await
+        .unwrap();
     let before = app.audit().await.len();
     for _ in 0..3 {
         let response = app
@@ -539,19 +544,22 @@ async fn refused_sign_in_setup_and_recovery_attempts_are_audited_in_aggregate() 
         )
         .await;
     assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
-    for (path, input) in [
-        (
+    // Without a pending token of its kind, a setup or recovery attempt is refused before any
+    // token check and is not audited. With one pending, a wrong token is audited.
+    let response = app
+        .anonymous(
             "/api/v1/auth/setup",
             json!({"token": "0".repeat(64), "username": "x", "password": PASSWORD}),
-        ),
-        (
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = app
+        .anonymous(
             "/api/v1/auth/recover",
             json!({"token": "0".repeat(64), "password": PASSWORD}),
-        ),
-    ] {
-        let response = app.anonymous(path, input).await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
-    }
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let added: Vec<_> = app.audit().await.split_off(before);
     let mut login_attempts = 0;
     for (action, actor, outcome, object, details) in &added {
@@ -571,7 +579,7 @@ async fn refused_sign_in_setup_and_recovery_attempts_are_audited_in_aggregate() 
         }
     }
     let actions: Vec<&str> = added.iter().map(|entry| entry.0.as_str()).collect();
-    assert!(actions.contains(&"account_setup") && actions.contains(&"account_recovery"));
+    assert!(!actions.contains(&"account_setup") && actions.contains(&"account_recovery"));
     // Four refused sign-ins, in one entry unless a minute boundary passed in between.
     assert!(
         (1..=2).contains(&actions.iter().filter(|action| **action == "login").count()),

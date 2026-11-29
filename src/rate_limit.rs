@@ -17,14 +17,18 @@ const MAX_TRUSTED_PROXIES: usize = 64;
 const MAX_FORWARDED_ADDRESSES: usize = 32;
 /// The longest textual IP address, with some room for surrounding spaces.
 const MAX_FORWARDED_ENTRY: usize = 64;
-/// Client keys tracked per window and limiter. Further keys share the one unattributable
-/// budget, so a map holds at most one more entry.
+/// Client keys tracked per window and limiter. Further addresses share a budget per reserve
+/// network (IPv4 /24, IPv6 /48), so the collateral of a flood stays inside the flooding
+/// networks.
 const MAX_TRACKED_CLIENTS: usize = 16_384;
+/// Network keys tracked per window and limiter after the client keys. Further clients share
+/// the one unattributable budget, so a map holds at most one more entry.
+const MAX_TRACKED_NETWORKS: usize = 4_096;
 /// Scopes, such as protected links, tracked per window and limiter. Further scopes are refused
 /// until the window ends.
 const MAX_TRACKED_SCOPES: usize = 4_096;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TrustedProxies(Vec<Network>);
 
 #[derive(Clone, Debug)]
@@ -34,6 +38,9 @@ pub(crate) enum Network {
 }
 
 impl TrustedProxies {
+    /// No trusted proxies.
+    pub const NONE: Self = Self(Vec::new());
+
     /// Accepts a comma-separated list of IP addresses and CIDR networks.
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         if value.trim().is_empty() {
@@ -95,15 +102,17 @@ impl TrustedProxies {
         if values.next().is_some() {
             return ClientKey::Unattributable;
         }
-        let Ok(value) = field.to_str() else {
-            return ClientKey::Unattributable;
-        };
-        for (index, value) in value.rsplit(',').enumerate() {
-            let value = value.trim();
+        // Read raw bytes: only the entries walked must be valid, so bytes a client put in
+        // front of the proxy's entries cannot make the chain unattributable.
+        for (index, value) in field.as_bytes().rsplit(|byte| *byte == b',').enumerate() {
+            let value = value.trim_ascii();
             if index == MAX_FORWARDED_ADDRESSES || value.len() > MAX_FORWARDED_ENTRY {
                 return ClientKey::Unattributable;
             }
-            let Ok(candidate) = value.parse::<IpAddr>() else {
+            let Some(candidate) = std::str::from_utf8(value)
+                .ok()
+                .and_then(|value| value.parse::<IpAddr>().ok())
+            else {
                 return ClientKey::Unattributable;
             };
             let candidate = candidate.to_canonical();
@@ -115,7 +124,7 @@ impl TrustedProxies {
         ClientKey::address(address)
     }
 
-    fn contains(&self, candidate: IpAddr) -> bool {
+    pub(crate) fn contains(&self, candidate: IpAddr) -> bool {
         self.0.iter().any(|network| network.contains(candidate))
     }
 }
@@ -133,7 +142,7 @@ const PROXY_ERROR: &str =
     "TRUSTED_PROXIES must contain IP addresses or CIDR networks with nonzero prefixes";
 
 /// IPv6 clients usually control a whole /64, so they share one budget per /64 prefix.
-fn budget_key(peer: IpAddr) -> IpAddr {
+pub(crate) fn budget_key(peer: IpAddr) -> IpAddr {
     match peer.to_canonical() {
         IpAddr::V6(address) => IpAddr::V6(std::net::Ipv6Addr::from(
             u128::from(address) & (u128::MAX << 64),
@@ -161,6 +170,8 @@ pub(crate) enum ClientKey {
     Session(u128),
     /// An authenticated API key, by its ID.
     ApiKey(i64),
+    /// All clients of one reserve network, used once the limiter tracks too many client keys.
+    Network(IpAddr),
     /// Requests that cannot be attributed to one client. They share one budget and never
     /// receive a reserve.
     Unattributable,
@@ -169,6 +180,28 @@ pub(crate) enum ClientKey {
 impl ClientKey {
     pub(crate) fn address(address: IpAddr) -> Self {
         Self::Address(budget_key(address))
+    }
+
+    /// The key to use in a map that already holds `tracked` other keys.
+    fn bounded(self, tracked: usize) -> Self {
+        if tracked < MAX_TRACKED_CLIENTS {
+            return self;
+        }
+        match self {
+            _ if tracked >= MAX_TRACKED_CLIENTS + MAX_TRACKED_NETWORKS => Self::Unattributable,
+            Self::Address(address) => Self::Network(reserve_network(address)),
+            Self::Network(_) => self,
+            _ => Self::Unattributable,
+        }
+    }
+
+    /// The reserve network of an attributable client.
+    fn network(self) -> Option<IpAddr> {
+        match self {
+            Self::Address(address) => Some(reserve_network(address)),
+            Self::Network(network) => Some(network),
+            _ => None,
+        }
     }
 }
 
@@ -430,10 +463,7 @@ impl Ceiling {
         if self.charged < limit.global {
             return Some(Charge::Ceiling);
         }
-        let ClientKey::Address(address) = key else {
-            return None;
-        };
-        let network = reserve_network(address);
+        let network = key.network()?;
         (usage.charged < reserve.per_key
             && self.reserved < limit.global
             && self.networks.get(&network).copied().unwrap_or(0) < reserve.per_network)
@@ -466,6 +496,35 @@ impl Ceiling {
     }
 }
 
+/// The key a client uses in a map, falling back to coarser keys once the map is full.
+fn bounded_key(clients: &HashMap<ClientKey, Usage>, key: ClientKey) -> ClientKey {
+    let mut key = key;
+    while !clients.contains_key(&key) {
+        let coarser = key.bounded(clients.len());
+        if coarser == key {
+            break;
+        }
+        key = coarser;
+    }
+    key
+}
+
+fn bounded_scope_key(
+    clients: &HashMap<(i64, ClientKey), Usage>,
+    scope: i64,
+    key: ClientKey,
+) -> ClientKey {
+    let mut key = key;
+    while !clients.contains_key(&(scope, key)) {
+        let coarser = key.bounded(clients.len());
+        if coarser == key {
+            break;
+        }
+        key = coarser;
+    }
+    key
+}
+
 impl AttemptLimiter {
     pub(crate) fn with_limit(name: &'static str, limit: RateLimit) -> Self {
         Self {
@@ -486,6 +545,7 @@ impl AttemptLimiter {
     }
 
     /// Only a budget per client key, without a shared ceiling.
+    #[cfg(test)]
     pub(crate) fn per_client(name: &'static str, per_peer: u32) -> Self {
         Self::with_limit(
             name,
@@ -548,12 +608,7 @@ impl AttemptLimiter {
             window.reported = 0;
         }
         let window = &mut *window;
-        let key = if window.clients.contains_key(&key) || window.clients.len() < MAX_TRACKED_CLIENTS
-        {
-            key
-        } else {
-            ClientKey::Unattributable
-        };
+        let key = bounded_key(&window.clients, key);
         let empty = Usage::default();
         let usage = window.clients.get(&key).unwrap_or(&empty);
         if usage.attempts >= self.limit.per_peer {
@@ -577,13 +632,7 @@ impl AttemptLimiter {
                 {
                     return Err(self.exhausted(window, Exhausted::ScopeCeiling));
                 }
-                let scope_key = if window.scope_clients.contains_key(&(scope, key))
-                    || window.scope_clients.len() < MAX_TRACKED_CLIENTS
-                {
-                    key
-                } else {
-                    ClientKey::Unattributable
-                };
+                let scope_key = bounded_scope_key(&window.scope_clients, scope, key);
                 let usage = window
                     .scope_clients
                     .get(&(scope, scope_key))
@@ -762,6 +811,19 @@ mod tests {
             proxies.client_key(&request("192.0.2.4:8080", "")),
             ClientKey::Unattributable
         );
+        // Bytes before the entries the proxy appended do not matter.
+        let mut prefixed = request("192.0.2.4:8080", "x");
+        prefixed.headers_mut().insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"\xff\xfe junk, 198.51.100.1").unwrap(),
+        );
+        assert_eq!(proxies.client_key(&prefixed), key("198.51.100.1"));
+        let mut walked = request("192.0.2.4:8080", "x");
+        walked.headers_mut().insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"198.51.100.1, \xff").unwrap(),
+        );
+        assert_eq!(proxies.client_key(&walked), ClientKey::Unattributable);
         assert!(TrustedProxies::parse("0.0.0.0/0").is_err());
         assert!(TrustedProxies::parse("192.0.2.4,").is_err());
     }
@@ -1053,12 +1115,34 @@ mod tests {
         // Successful attempts from many clients stop adding keys at the tracking bound and
         // then share the unattributable budget.
         let plain = AttemptLimiter::per_client("test", 1);
-        for index in 0..(MAX_TRACKED_CLIENTS as u32 + 10) {
+        for index in 0..MAX_TRACKED_CLIENTS as u32 {
             let _ = plain.allow(ClientKey::address(IpAddr::V4(Ipv4Addr::from(index))));
         }
+        // Further clients share a budget per /24 network, so one flooding network does not
+        // lock out clients elsewhere.
+        assert_eq!(plain.allow(key("198.51.100.1")), Ok(()));
+        assert_eq!(plain.allow(key("198.51.100.2")), LIMITED);
+        assert_eq!(plain.allow(key("203.0.113.1")), Ok(()));
+        // Clients already tracked keep their own budget.
+        assert_eq!(
+            plain.allow(ClientKey::address(IpAddr::V4(Ipv4Addr::from(7)))),
+            LIMITED
+        );
+        for index in 0..(MAX_TRACKED_NETWORKS as u32 + 10) {
+            let _ = plain.allow(ClientKey::address(IpAddr::V4(Ipv4Addr::from(
+                0xc000_0000 + (index << 8),
+            ))));
+        }
         let window = plain.window.lock().unwrap();
-        assert_eq!(window.clients.len(), MAX_TRACKED_CLIENTS + 1);
+        assert_eq!(
+            window.clients.len(),
+            MAX_TRACKED_CLIENTS + MAX_TRACKED_NETWORKS + 1
+        );
         assert_eq!(window.clients[&ClientKey::Unattributable].attempts, 1);
+        assert_eq!(
+            window.clients[&ClientKey::Network("198.51.100.0".parse().unwrap())].attempts,
+            1
+        );
         drop(window);
         // Without a scope limit, scoped calls apply only the client and process budgets.
         let unscoped = AttemptLimiter::with_limit("test", RateLimit::new(1, 2).unwrap());
