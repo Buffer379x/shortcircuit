@@ -5,9 +5,6 @@
   min-height: 100dvh;
 }
 
-.app[data-collapsed] {
-  grid-template-columns: var(--sidebar-collapsed) minmax(0, 1fr);
-}
 
 /* Sidebar */
 .sidebar {
@@ -188,46 +185,60 @@
   font-size: var(--text-xs);
 }
 
-/* Collapsed rail. Scoped to the sidebar so page navigation that reuses .nav-item keeps its labels. */
-.app[data-collapsed] .sidebar {
-  padding-inline: 10px;
-}
-
-.app[data-collapsed] .sidebar .nav-item {
-  justify-content: center;
-  padding: 0;
-}
-
-.app[data-collapsed] .sidebar .nav-item > span,
-.app[data-collapsed] .sidebar .nav-label,
-.app[data-collapsed] .sidebar .instance,
-.app[data-collapsed] .sidebar .user-meta,
-.app[data-collapsed] .sidebar .brand img {
+/* Collapsed rail. It applies only while the sidebar is a column: the drawer below 900 px always
+ * shows labels. Scoped to the sidebar so page navigation that reuses .nav-item keeps its labels. */
+.sidebar .brand .logo-mark {
   display: none;
 }
 
-.app[data-collapsed] .sidebar .nav-item::before {
-  left: -10px;
-}
+@media (min-width: 901px) {
+  .app[data-collapsed] {
+    grid-template-columns: var(--sidebar-collapsed) minmax(0, 1fr);
+  }
 
-.app[data-collapsed] .sidebar .brand {
-  justify-content: center;
-  padding: 0;
-}
+  .app[data-collapsed] .sidebar {
+    padding-inline: 10px;
+  }
 
-.app[data-collapsed] .sidebar-foot .collapse-button {
-  justify-self: center;
-}
+  .app[data-collapsed] .sidebar .nav-item {
+    justify-content: center;
+    padding: 0;
+  }
 
-.app[data-collapsed] .sidebar .user-row {
-  justify-content: center;
-  padding: 4px 0;
-}
+  .app[data-collapsed] .sidebar .nav-item > span,
+  .app[data-collapsed] .sidebar .nav-label,
+  .app[data-collapsed] .sidebar .instance,
+  .app[data-collapsed] .sidebar .avatar,
+  .app[data-collapsed] .sidebar .user-meta,
+  .app[data-collapsed] .sidebar .brand .logo {
+    display: none;
+  }
 
-.app[data-collapsed] .sidebar .nav-label + .nav-item,
-.app[data-collapsed] .sidebar .nav-group + .nav-group {
-  border-top: 1px solid var(--border-subtle);
-  padding-top: var(--space-2);
+  .app[data-collapsed] .sidebar .brand .logo-mark {
+    display: block;
+  }
+
+  .app[data-collapsed] .sidebar .nav-item::before {
+    left: -10px;
+  }
+
+  /* The toggle keeps its place at the top: beside the wordmark when expanded, under the mark when collapsed. */
+  .app[data-collapsed] .sidebar .brand {
+    flex-direction: column;
+    justify-content: center;
+    height: auto;
+    padding: 0;
+  }
+
+  .app[data-collapsed] .sidebar .user-row {
+    justify-content: center;
+    padding: 4px 0;
+  }
+
+  .app[data-collapsed] .sidebar .nav-group + .nav-group {
+    border-top: 1px solid var(--border-subtle);
+    padding-top: var(--space-2);
+  }
 }
 
 /* Main column */
@@ -354,8 +365,7 @@
 }
 
 @media (max-width: 900px) {
-  .app,
-  .app[data-collapsed] {
+  .app {
     grid-template-columns: minmax(0, 1fr);
   }
   .sidebar {
@@ -374,9 +384,6 @@
     transform: none;
     visibility: visible;
     transition: transform var(--duration-slow) var(--ease-out);
-  }
-  .app[data-collapsed] .sidebar * {
-    display: revert;
   }
   .collapse-button {
     display: none !important;
