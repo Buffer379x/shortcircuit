@@ -10,10 +10,11 @@ use std::{
 };
 
 use shortcircuit::{
-    AdminConfig, AdminServices, Analytics, Auth, BackupSchedule, BootstrapKind, Monitor, Notifier,
-    Operations, OperationsEnvironment, PublicControls, PublicHosts, RateLimit, RuntimeSettings,
-    TitleLookup, TrustedProxies, admin_router_with, apply_pending_restore, create_snapshot,
-    data_lock, open_database_with_timeout, public_router_with_controls, restore_snapshot,
+    AdminConfig, AdminServices, Analytics, Auth, BackupSchedule, BootstrapKind, ListenerLimits,
+    Monitor, Notifier, Operations, OperationsEnvironment, PublicControls, PublicHosts, RateLimit,
+    RuntimeSettings, TitleLookup, TrustedProxies, admin_router_with, apply_pending_restore,
+    create_snapshot, data_lock, open_database_with_timeout, public_router_with_controls,
+    raise_open_file_limit, restore_snapshot, serve_listener,
 };
 use tokio::{net::TcpListener, sync::watch, time};
 use tracing_subscriber::EnvFilter;
@@ -121,6 +122,7 @@ fn rate_limit(variable: &str) -> Result<Option<RateLimit>, AppError> {
 }
 
 async fn serve() -> Result<(), AppError> {
+    raise_open_file_limit();
     let database_busy_timeout = busy_timeout()?;
     // Container values for operational settings are start values. Settings > Operations can
     // override each one; they are validated here, before any migration runs.
@@ -230,7 +232,7 @@ async fn serve() -> Result<(), AppError> {
         database.with_file_name("backups"),
         receiver.clone(),
     )));
-    let public = axum::serve(
+    let public = serve_listener(
         public_socket,
         public_router_with_controls(
             pool.clone(),
@@ -238,11 +240,11 @@ async fn serve() -> Result<(), AppError> {
             public_port,
             Some(analytics.clone()),
             public_controls,
-        )
-        .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(wait_for_stop(receiver.clone()));
-    let admin = axum::serve(
+        ),
+        ListenerLimits::PUBLIC,
+        wait_for_stop(receiver.clone()),
+    );
+    let admin = serve_listener(
         admin_socket,
         admin_router_with(
             pool.clone(),
@@ -256,10 +258,10 @@ async fn serve() -> Result<(), AppError> {
                 notifications: Some(notifier),
                 runtime_settings: Some(settings),
             },
-        )
-        .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(wait_for_stop(receiver));
+        ),
+        ListenerLimits::ADMIN,
+        wait_for_stop(receiver),
+    );
     let stop_deadline = async move {
         if signal_to_stop().await.is_err() {
             tracing::warn!("could not listen for shutdown signals");
@@ -268,7 +270,7 @@ async fn serve() -> Result<(), AppError> {
         time::sleep(SHUTDOWN_GRACE).await;
     };
     let result = tokio::select! {
-        result = async { tokio::try_join!(async { public.await }, async { admin.await }) } => result.map(|_| ()),
+        result = async { tokio::try_join!(public, admin) } => result.map(|_| ()),
         () = stop_deadline => {
             tracing::warn!("HTTP shutdown deadline reached");
             Ok(())
