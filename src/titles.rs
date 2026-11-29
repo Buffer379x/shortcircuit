@@ -5,15 +5,29 @@
 //! result is applied only while the link still has an empty title and the same host and
 //! destination as when the lookup was requested.
 //!
+//! Each pass runs on its own task, so a panic ends only that pass. Before fetching, the worker
+//! records the link IDs and revisions of the pass in a small file next to the database. A pass
+//! that ended abnormally, by a panic or because the process was killed, leaves that record, and
+//! the next pass marks those fetches `failed` with `protocol` instead of fetching them again. An
+//! ordinary shutdown removes the record, so its fetches stay pending.
+//!
 //! While preview images are on as well, the same worker reads the page head from the same
 //! response and fetches the page's preview image (see `previews`). One page request serves both
 //! the title and the preview. Links with access protection are never fetched.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    fmt::Write as _,
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::{
+    io::AsyncReadExt,
     sync::{Notify, watch},
     time,
 };
@@ -35,6 +49,10 @@ const RETRY_AFTER_SECONDS: i64 = 24 * 60 * 60;
 const BATCH_LIMIT: i64 = 50;
 const SPACING: Duration = Duration::from_secs(2);
 const IDLE_WAIT: Duration = Duration::from_secs(300);
+/// Suffix of the in-flight record next to the database file.
+const IN_FLIGHT_SUFFIX: &str = ".title-job";
+/// The record holds at most two short lines.
+const MAX_IN_FLIGHT_BYTES: u64 = 256;
 
 #[derive(Clone)]
 pub struct TitleLookup(Arc<Service>);
@@ -239,12 +257,29 @@ impl TitleLookup {
                 }
                 continue;
             }
-            let processed = tokio::select! {
-                result = self.run_once(&pool) => result.unwrap_or_else(|_| {
+            let pass = {
+                let lookup = self.clone();
+                let pool = pool.clone();
+                contained(async move { lookup.run_once(&pool).await }, &mut stop).await
+            };
+            let processed = match pass {
+                Pass::Done(processed) => processed,
+                Pass::Failed => {
                     tracing::warn!("title lookup job failed");
                     false
-                }),
-                _ = stop.changed() => return,
+                }
+                // The in-flight record stays, so the next pass marks this fetch failed.
+                Pass::Panicked => {
+                    tracing::error!("title lookup job ended abnormally");
+                    true
+                }
+                Pass::Stopped => {
+                    // Stopping is not a failure of the fetch, which stays pending.
+                    if let Some(record) = InFlight::for_pool(&pool) {
+                        let _ = record.clear().await;
+                    }
+                    return;
+                }
             };
             let wait = if processed { SPACING } else { IDLE_WAIT };
             tokio::select! {
@@ -263,6 +298,25 @@ impl TitleLookup {
         if !self.enabled() {
             return Ok(false);
         }
+        let record = InFlight::for_pool(pool);
+        if let Some(record) = &record {
+            record.recover(pool).await?;
+        }
+        let result = self.process(pool, record.as_ref()).await;
+        // A pass that returned, even with an error, did not end abnormally.
+        if let Some(record) = &record
+            && let Err(error) = record.clear().await
+        {
+            return Err(result.err().unwrap_or(sqlx::Error::Io(error)));
+        }
+        result
+    }
+
+    async fn process(
+        &self,
+        pool: &SqlitePool,
+        record: Option<&InFlight>,
+    ) -> Result<bool, sqlx::Error> {
         sqlx::query(
             "UPDATE link_title_lookups SET status = 'failed', failure = 'expired',
                  completed_at = unixepoch()
@@ -293,6 +347,12 @@ impl TitleLookup {
             (None, Some(preview)) => preview.target.clone(),
             (None, None) => return Ok(false),
         };
+        if let Some(record) = record {
+            record
+                .write(title.as_ref(), preview.as_ref())
+                .await
+                .map_err(sqlx::Error::Io)?;
+        }
         let policy = destinations::load(pool).await?;
         let (title_outcome, preview_outcome) = if !policy.permits(&target) {
             (
@@ -327,6 +387,142 @@ impl TitleLookup {
             previews::finish(pool, job, outcome).await?;
         }
         Ok(true)
+    }
+}
+
+/// How one worker pass ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Pass {
+    Done(bool),
+    Failed,
+    Panicked,
+    Stopped,
+}
+
+/// Runs one pass on its own task, so a panic ends the pass and not the worker. A stop request
+/// cancels the pass and waits until it has ended.
+async fn contained(
+    pass: impl Future<Output = Result<bool, sqlx::Error>> + Send + 'static,
+    stop: &mut watch::Receiver<bool>,
+) -> Pass {
+    let mut task = tokio::spawn(pass);
+    tokio::select! {
+        result = &mut task => match result {
+            Ok(Ok(processed)) => Pass::Done(processed),
+            Ok(Err(_)) => Pass::Failed,
+            Err(_) => Pass::Panicked,
+        },
+        _ = stop.changed() => {
+            task.abort();
+            match task.await {
+                Err(error) if error.is_panic() => Pass::Panicked,
+                _ => Pass::Stopped,
+            }
+        }
+    }
+}
+
+/// The record of the fetch in progress, next to the database file. It holds only link IDs and
+/// lookup revisions.
+struct InFlight {
+    path: PathBuf,
+}
+
+impl InFlight {
+    /// The record for the database of `pool`, or `None` for an in-memory database.
+    fn for_pool(pool: &SqlitePool) -> Option<Self> {
+        let options = pool.connect_options();
+        let database = options.get_filename();
+        if database == Path::new(":memory:") {
+            return None;
+        }
+        let mut name = database.file_name()?.to_os_string();
+        name.push(IN_FLIGHT_SUFFIX);
+        Some(Self {
+            path: database.with_file_name(name),
+        })
+    }
+
+    async fn write(
+        &self,
+        title: Option<&Pending>,
+        preview: Option<&previews::Job>,
+    ) -> io::Result<()> {
+        let mut text = String::new();
+        if let Some(title) = title {
+            let _ = writeln!(text, "title {} {}", title.link_id, title.revision);
+        }
+        if let Some(preview) = preview {
+            let _ = writeln!(text, "preview {} {}", preview.link_id, preview.revision);
+        }
+        tokio::fs::write(&self.path, text).await
+    }
+
+    async fn clear(&self) -> io::Result<()> {
+        match tokio::fs::remove_file(&self.path).await {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    async fn read(&self) -> io::Result<Option<String>> {
+        let file = match tokio::fs::File::open(&self.path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_IN_FLIGHT_BYTES)
+            .read_to_end(&mut bytes)
+            .await?;
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// Marks the fetches of a pass that ended abnormally as failed, then removes the record.
+    /// A fetch that was requested again since then has a new revision and stays pending.
+    async fn recover(&self, pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+        let Some(text) = self.read().await.map_err(sqlx::Error::Io)? else {
+            return Ok(0);
+        };
+        let mut marked = 0;
+        for line in text.lines() {
+            let mut fields = line.split(' ');
+            let (Some(kind), Some(Ok(link_id)), Some(revision), None) = (
+                fields.next(),
+                fields.next().map(str::parse::<i64>),
+                fields.next(),
+                fields.next(),
+            ) else {
+                continue;
+            };
+            let query = match kind {
+                "title" => {
+                    "UPDATE link_title_lookups SET status = 'failed', failure = 'protocol',
+                         completed_at = unixepoch()
+                     WHERE link_id = ? AND revision = ? AND status = 'pending'"
+                }
+                "preview" => {
+                    "UPDATE link_previews SET status = 'failed', failure = 'protocol',
+                         fetched_at = unixepoch()
+                     WHERE link_id = ? AND revision = ? AND status = 'pending'"
+                }
+                _ => continue,
+            };
+            marked += sqlx::query(query)
+                .bind(link_id)
+                .bind(revision)
+                .execute(pool)
+                .await?
+                .rows_affected();
+        }
+        if marked > 0 {
+            tracing::warn!(
+                count = marked,
+                "marked fetches of an interrupted title lookup as failed"
+            );
+        }
+        self.clear().await.map_err(sqlx::Error::Io)?;
+        Ok(marked)
     }
 }
 
@@ -848,6 +1044,167 @@ mod tests {
             .unwrap();
         lookup.request_preview(&pool, 11).await.unwrap();
         assert_eq!(previews::discard_pending(&pool).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_panics_or_is_stopped_ends_without_ending_the_worker() {
+        let (_sender, mut stop) = watch::channel(false);
+        assert_eq!(
+            contained(async { Ok(true) }, &mut stop).await,
+            Pass::Done(true)
+        );
+        assert_eq!(
+            contained(async { Err(sqlx::Error::PoolClosed) }, &mut stop).await,
+            Pass::Failed
+        );
+        assert_eq!(
+            contained(async { panic!("synthetic pass failure") }, &mut stop).await,
+            Pass::Panicked
+        );
+        let (sender, mut stop) = watch::channel(false);
+        let pass = contained(std::future::pending(), &mut stop);
+        sender.send_replace(true);
+        assert_eq!(pass.await, Pass::Stopped);
+    }
+
+    #[tokio::test]
+    async fn fetches_of_an_interrupted_pass_are_marked_failed_instead_of_refetched() {
+        let (_directory, pool) = database().await;
+        sqlx::query(
+            "INSERT INTO links (id, host, slug, target, title) VALUES
+                (5, 'go.example', 'later', 'https://203.0.113.7/later', '')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let lookup = TitleLookup::new(&settings(true, false));
+        lookup.request(&pool, 1, "Operator").await.unwrap();
+        let interrupted = revision(&pool, 1).await.unwrap();
+        let preview = previews::claim(&pool, 1).await.unwrap().unwrap();
+        let record = InFlight::for_pool(&pool).unwrap();
+        assert!(
+            record
+                .path
+                .to_string_lossy()
+                .ends_with("titles.db.title-job")
+        );
+        // What a pass leaves behind when it panics or the process is killed during the fetch.
+        record
+            .write(Some(&pending(1, &interrupted)), Some(&preview))
+            .await
+            .unwrap();
+        lookup.request(&pool, 5, "Operator").await.unwrap();
+
+        // The next pass marks the interrupted fetches failed and continues with the next lookup.
+        assert!(lookup.run_once(&pool).await.unwrap());
+        let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT link_id, status, failure FROM link_title_lookups ORDER BY link_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (1, "failed".to_owned(), Some("protocol".to_owned())),
+                (5, "failed".to_owned(), Some("blocked".to_owned())),
+            ]
+        );
+        let preview_state: (String, Option<String>) =
+            sqlx::query_as("SELECT status, failure FROM link_previews WHERE link_id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            preview_state,
+            ("failed".to_owned(), Some("protocol".to_owned()))
+        );
+        assert!(!record.path.exists());
+        assert!(!lookup.run_once(&pool).await.unwrap());
+
+        // A record of an older revision leaves a newer request pending, and garbage is ignored.
+        lookup.request(&pool, 1, "Operator").await.unwrap();
+        tokio::fs::write(
+            &record.path,
+            format!("title 1 {interrupted}\npreview x y\nunknown 1 2\n"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(record.recover(&pool).await.unwrap(), 0);
+        assert!(!record.path.exists());
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM link_title_lookups WHERE link_id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "pending");
+    }
+
+    #[tokio::test]
+    async fn the_worker_survives_a_hostile_title_and_applies_later_lookups() {
+        use crate::previews::test_server::{self, Route};
+        let server = test_server::start(vec![
+            (
+                "/hostile",
+                Route::ok(
+                    "text/html",
+                    "<head><title>&aaaaaaaaaa\u{20ac}</title>\
+                     <meta property=\"og:image\" content=\"&aaaaaaaaaa\u{20ac}\"></head>",
+                ),
+            ),
+            (
+                "/latin1",
+                Route::ok(
+                    "text/html; charset=iso-8859-1",
+                    &b"<title>&abcdefghij\xe9\xe9</title>"[..],
+                ),
+            ),
+            ("/healthy", Route::ok("text/html", "<title>Healthy</title>")),
+        ])
+        .await;
+        let (_directory, pool) = database().await;
+        sqlx::query(
+            "INSERT INTO links (id, host, slug, target, title) VALUES
+                (10, 'go.example', 'hostile', ?, ''), (11, 'go.example', 'latin', ?, ''),
+                (12, 'go.example', 'healthy', ?, '')",
+        )
+        .bind(server.url("/hostile"))
+        .bind(server.url("/latin1"))
+        .bind(server.url("/healthy"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let lookup =
+            TitleLookup::with_fetcher(&settings(true, true), Fetcher::with_test_port(server.port));
+        for id in [10, 11, 12] {
+            lookup.request(&pool, id, "Operator").await.unwrap();
+        }
+        let (stop, receiver) = watch::channel(false);
+        let worker = {
+            let lookup = lookup.clone();
+            let pool = pool.clone();
+            tokio::spawn(async move { lookup.run(pool, receiver).await })
+        };
+        let mut titles = Vec::new();
+        for _ in 0..60 {
+            time::sleep(Duration::from_millis(250)).await;
+            titles =
+                sqlx::query_scalar("SELECT title FROM links WHERE id IN (10, 11, 12) ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            if titles.iter().all(|title: &String| !title.is_empty()) {
+                break;
+            }
+        }
+        assert!(!worker.is_finished());
+        stop.send_replace(true);
+        worker.await.unwrap();
+        assert_eq!(
+            titles,
+            ["&aaaaaaaaaa\u{20ac}", "&abcdefghij\u{e9}\u{e9}", "Healthy"]
+        );
+        assert!(!InFlight::for_pool(&pool).unwrap().path.exists());
     }
 
     #[tokio::test]
