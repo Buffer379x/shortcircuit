@@ -18,6 +18,12 @@ GitHub Actions runs the core test suite on pull requests and on `main`. The desi
 - Test backup and restore with low disk space, corrupted content, incompatible versions, concurrent operations, and process termination. Verify recovery to the previous database generation.
 - Run the artifact on the target system and verify the non-root user, separate listeners, health checks, restart, and stop. Check signatures or digests and the SBOM for stable artifacts. Review dependencies and licenses with `cargo audit` and `cargo deny` or equivalent tools.
 
+## Security regression tests
+
+The `tests/security_*.rs` files keep the behavior that the 1.0 security review established: `security_listener.rs` (head timeout, connection caps per listener), `security_rate_limits.rs` (failure-only ceilings, reserves, split API budgets, forwarded-for attribution), `security_auth.rs` (step-up authentication for keys, key revocation on credential resets, discarding a staged restore, audit retention and aggregation, notifications that cannot be suppressed later), `security_analytics.rs` (detail budget, daily counts for misses, low-storage pause, retention backlog), and `security_restore.rs` (schema objects refused before reading, time budget, integrity check on a private copy, outgoing integrations cleared). Run them with the rest of `cargo test`. Changes to host routing, authentication, outgoing requests, restore, import, or rate limits extend the matching file.
+
+Before each release, also run `cargo deny --locked check advisories bans licenses sources`, `npm audit --prefix frontend`, Trivy on the published digest, and a secret scan of the history, and record every unfixed finding with a decision.
+
 ## UI and Release Report
 
 Test core workflows in Dark, Light, and System themes, in English and German, at all seven target resolutions. Cover keyboard input, focus, form errors, loading and empty states, and races. Measure contrast and manually review WCAG 2.2 AA conformance with at least one screen reader and Mobile Safari. Check asset requests and common browsers. Scan real QR PNG and SVG output at different sizes and on different backgrounds. [WCAG 2.2](https://www.w3.org/TR/WCAG22/)

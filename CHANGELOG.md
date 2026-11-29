@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+Security hardening for 1.0. Schema version 30. The first start writes a verified pre-upgrade snapshot and migrates schema 29 to 30.
+
+**Upgrade notes**
+
+- Creating an API key needs the current password, in the interface and in `POST /api/v1/keys` (`current_password`). New keys expire after 90 days unless another date is chosen, and after at most 366 days, also when rotated. Existing keys, including keys that never expire, keep working; the Keys page marks keys without an expiry.
+- Changing the password revokes all API keys unless **Keep API keys** is checked (`keep_keys: true`). Account recovery always revokes them. Setup, a password change, and recovery discard a restore that is staged for the next restart. Each revocation and discard is audited.
+- Narrowing the notification events so that `security` events stop, or turning notifications off, needs the current password, like changing the webhook.
+- Unmatched requests and requests for a domain root without a fallback are counted only per day and no longer appear in the visit list; their totals are unchanged. Stored visit details are limited to 600 per minute and 200,000 per day and pause while storage is low; the visits beyond that are still counted (`detail_skipped` in the analytics summary and export). Retention now works through an expired backlog instead of deleting at most 32,768 rows an hour.
+- Both listeners close a connection that does not send a complete request head within 10 seconds, including idle keep-alive connections, and refuse request heads over 64 KiB with `431`. The public listener accepts at most 2,048 connections and the admin listener at most 256 at a time, so the admin interface stays reachable during a flood. Request bodies on the admin listener must arrive within 30 seconds; backup uploads keep their own 30-minute limit. The process raises its open-file limit at startup.
+- Restoring a snapshot clears a saved webhook URL and Authorization header and the saved health check, title lookup, and preview image switches. A snapshot with views, virtual tables, or other objects that ShortCircuit never creates, or with index, uniqueness, or CHECK violations, is refused when it is uploaded, within a time limit, instead of failing at the next restart. Browser validation needs space for one more copy of the snapshot.
+
+**Changes**
+
+- Shared sign-in and protected-link ceilings count only failed attempts, and a client without failures keeps a reserve when the ceiling is full, so a few attackers can no longer lock out the correct password everywhere. Setup and recovery tokens have only a budget per client. The admin API charges authenticated requests per session or key after authentication, separately from unauthenticated requests. A forwarded-for chain that cannot be attributed shares one budget without a reserve. Each exhausted budget logs one warning per window.
+- Refused sign-in, setup, and recovery attempts are recorded in the audit log, aggregated per action and minute, without username or address. Changes of a link's destination and purges of its history are audited. Security-relevant audit entries are kept for 90 days even when more than 1,000 newer entries follow, and the `security` notification is queued with the audit entry, so a later settings change cannot suppress it. The audit API adds the actor `anonymous` and `details.count`.
+- Background jobs restart after a panic with a growing delay and raise a `job_failed` notification at most once per job and day. Panics are written to the JSON log.
+- A page title or a preview attribute with a multibyte character close to `&` no longer stops title lookup and preview images, and a lookup pass that ended abnormally marks its links failed instead of fetching them again after a restart. A 4-byte icon file no longer triggers an internal error.
+- `TRUSTED_PROXIES` with a network range logs a warning at startup. The Unraid template and guides ask for the proxy's exact address, describe a dedicated network for the proxy and ShortCircuit, an HSTS step for Nginx Proxy Manager, and optional resource limits, and link the template of the documented version.
+- Releases are published only in the `release` environment and carry a build provenance attestation: verify an image with `gh attestation verify oci://ghcr.io/buffer379x/shortcircuit@<digest> --repo Buffer379x/shortcircuit`. `SECURITY.md` names the private reporting channel.
+- API v1, additive: `current_password` and the 366-day limit for `POST /api/v1/keys`, `keep_keys` for `POST /api/v1/auth/password`, `detail_skipped` in the analytics summary and export, and `analytics_recording` in `GET /api/v1/system`. [API](docs/API.md) · [Security](docs/SECURITY.md) · [Threat model](docs/THREAT_MODEL.md)
+
 ## 0.9.0-preview.3
 
 - The sidebar toggle keeps its place at the top: beside the wordmark when expanded, centered under the mark in the collapsed rail. In the rail, tooltips open beside each icon instead of covering the one above, and the account menu shows a user icon and fits the rail. Below 900 px the navigation drawer always shows labels, also when the sidebar was collapsed on a wider screen.

@@ -9,4 +9,14 @@
 - Keep visit limits transactional. Bound analytics and background work separately. Give security, data integrity, and reliability priority over performance improvements.
 - Keep changes and commits focused. Version the schema and API. Run the relevant [tests](docs/TESTING.md) and report actual results. Use synthetic local test data and keep credentials, tokens, and personal data out of source, logs, and artifacts.
 - Update the [threat model](docs/THREAT_MODEL.md) and [security guide](docs/SECURITY.md) when trust boundaries change. Add regression coverage for changes to host routing, auth, outgoing requests, restore, and import.
+- Security rules:
+  - Add a public-listener route, an admin route, or an outbound request only with a written review of who can reach it, which credential and scope it needs, its limits, and its tests.
+  - Enforce authentication, scope, and host restriction on the server through the `access::*` middleware for every admin route; never rely on the interface hiding a control.
+  - Make server-side network requests only through `src/outbound.rs`. Add no other client, proxy, redirect policy, or address-policy exception. Internal targets go only through an explicitly configured connector.
+  - Write no custom cryptography; use the token, digest, Argon2id, and HMAC helpers in `src/auth.rs` and `src/confirmation.rs`.
+  - Bound everything untrusted input can grow: bodies, headers, connections, queues, retries, stored rows, decoded images, parsed text. Slice untrusted strings only at verified character boundaries.
+  - Keep secrets, tokens, passwords, full destination URLs, query strings, and visitor addresses out of logs, audit details, notifications, errors, and artifacts.
+  - Treat restore files, imports, fetched pages, and images as hostile: validate structure and content before use, and leave the live database unchanged until activation.
+  - Require the current password for actions that create lasting access or weaken detection, such as new API keys, notification targets and event selections, backups, and restores.
+  - Keep the `tests/security_*.rs` suites green and extend them with every security-relevant change. Grant the container no extra privileges, mounts, capabilities, or networks.
 - Develop source in the public GitHub repository. Release artifacts, paid resources, license changes, and production infrastructure changes each require explicit approval.
