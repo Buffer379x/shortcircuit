@@ -17,6 +17,6 @@
   - Bound everything untrusted input can grow: bodies, headers, connections, queues, retries, stored rows, decoded images, parsed text. Slice untrusted strings only at verified character boundaries.
   - Keep secrets, tokens, passwords, full destination URLs, query strings, and visitor addresses out of logs, audit details, notifications, errors, and artifacts.
   - Treat restore files, imports, fetched pages, and images as hostile: validate structure and content before use, and leave the live database unchanged until activation.
-  - Require the current password for actions that create lasting access or weaken detection, such as new API keys, notification targets and event selections, backups, and restores.
+  - Require the current password for actions that create long-lived credentials, export or restore data, change where notifications go, or stop security notifications.
   - Keep the `tests/security_*.rs` suites green and extend them with every security-relevant change. Grant the container no extra privileges, mounts, capabilities, or networks.
 - Develop source in the public GitHub repository. Release artifacts, paid resources, license changes, and production infrastructure changes each require explicit approval.
