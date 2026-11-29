@@ -564,8 +564,10 @@
                             "enum": [
                               "admin",
                               "system",
-                              "api_key"
-                            ]
+                              "api_key",
+                              "anonymous"
+                            ],
+                            "description": "anonymous marks refused sign-in, setup, and recovery attempts, which name no user."
                           },
                           "actor_id": {
                             "type": [
@@ -593,7 +595,7 @@
                           },
                           "details": {
                             "type": "object",
-                            "description": "Non-secret details for some actions. domain_delete records host, links, target, count, and environment. Omitted when the entry has none."
+                            "description": "Non-secret details for some actions. domain_delete records host, links, target, count, and environment. A refused entry that aggregates repeated attempts of the same action and actor within one UTC minute has count, the number of attempts. Omitted when the entry has none."
                           }
                         },
                         "required": [

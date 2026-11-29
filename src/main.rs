@@ -154,10 +154,11 @@ async fn serve() -> Result<(), AppError> {
     let database = database_path();
     let (_lock, restore_applied) = apply_pending_restore(&database).await?;
     let pool = open_database_with_timeout(&database, database_busy_timeout).await?;
+    // Load the settings first: they decide whether the restore entry queues a notification.
+    let settings = RuntimeSettings::load(&pool, operations_environment).await?;
     if let Some(applied) = restore_applied {
         Operations::record_startup_restore(&pool, applied).await;
     }
-    let settings = RuntimeSettings::load(&pool, operations_environment).await?;
     // Each job reads the effective settings and idles while its feature is off.
     let notifier = Notifier::new(&settings);
     let titles = TitleLookup::new(&settings);

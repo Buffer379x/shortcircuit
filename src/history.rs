@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, SqliteConnection, SqlitePool};
 
 use crate::{
+    admin::admin_security::{AuditAction, AuditActor, AuditOutcome, record_audit},
     destinations,
     input::{link_tags, link_title, plain_description, valid_target},
     redirect::{self, Policy, PolicyError},
@@ -76,6 +77,10 @@ impl From<&Link> for Metadata {
 }
 
 impl Metadata {
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+
     fn into_update(self) -> Result<LinkUpdate, RestoreError> {
         if !valid_target(&self.target) {
             return Err(RestoreError::Invalid("invalid_target"));
@@ -268,10 +273,13 @@ pub(crate) async fn read(
     }))
 }
 
+/// Deletes a link's history and records the purge, with the actor and the link only, in the
+/// administrative audit log.
 pub(crate) async fn purge(
     pool: &SqlitePool,
     hosts: &[String],
     link_id: i64,
+    actor: &Actor,
 ) -> Result<bool, sqlx::Error> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut query = QueryBuilder::new("SELECT EXISTS(SELECT 1 FROM links WHERE id = ");
@@ -289,6 +297,14 @@ pub(crate) async fn purge(
         .bind(link_id)
         .execute(&mut *transaction)
         .await?;
+    record_audit(
+        &mut transaction,
+        AuditAction::LinkHistoryPurge,
+        AuditActor::from(actor),
+        Some(link_id),
+        AuditOutcome::Success,
+    )
+    .await?;
     transaction.commit().await?;
     Ok(true)
 }

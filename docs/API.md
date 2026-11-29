@@ -224,9 +224,9 @@ Relative image URLs resolve against the final page URL after redirects; only `ht
 | `backup_failed` | A scheduled backup could not be created or verified | `source` |
 | `job_failed` | The analytics queue dropped events, or a background job (`sampler`, `monitor`, `notifications`, `titles`, `backups`) stopped unexpectedly and was restarted, at most once per job and UTC day | `job`; `dropped_events` for `analytics` |
 | `storage_low` | Free space on the data volume is below the diagnostics threshold, at most once per UTC day | `available_bytes`, `low_threshold_bytes` |
-| `security` | A recovery, password change, key change, restore step, destination policy change, or operations settings change, or any rejected or failed audited action except sign-in | `audit_id`, `action`, `outcome` |
+| `security` | A recovery, password change, key change, restore step, destination policy change, operations settings change, public page change, or link history purge, or any rejected or failed audited action except sign-in | `audit_id`, `action`, `outcome` |
 
-Every delivery also contains `version` (1), a stable string `id`, `event`, and `occurred_at` in UTC Unix seconds. History from before notifications were first activated, or before a restore, is not sent.
+Every delivery also contains `version` (1), a stable string `id`, `event`, and `occurred_at` in UTC Unix seconds. History from before notifications were first activated, or before a restore, is not sent. A `security` notification is queued in the same transaction as its audit entry, using the event selection in force at that moment, so a later change of the selection cannot withdraw it. Refused attempts that the audit log aggregates (see below) queue one notification per aggregated entry.
 
 ### Operations settings
 

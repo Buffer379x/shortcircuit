@@ -14,6 +14,7 @@ use sqlx::{
 };
 
 use crate::{
+    admin::admin_security::{AuditAction, AuditActor, AuditOutcome, record_audit},
     history::{self, Action, Actor, Metadata, Snapshot},
     protection::{self, ProtectionDraft},
 };
@@ -441,6 +442,7 @@ pub(crate) async fn write_link_in(
             .await?;
         link.tags = insert_tags(connection, id, link.tags).await?;
     }
+    let target_changed = previous.target() != link.target;
     history::record(
         connection,
         id,
@@ -449,6 +451,17 @@ pub(crate) async fn write_link_in(
         Some(Snapshot::Metadata(previous)),
     )
     .await?;
+    // The audit log names only the actor and the link, never a destination.
+    if target_changed {
+        record_audit(
+            connection,
+            AuditAction::LinkTargetChange,
+            AuditActor::from(actor),
+            Some(id),
+            AuditOutcome::Success,
+        )
+        .await?;
+    }
     Ok(link)
 }
 

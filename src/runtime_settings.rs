@@ -613,9 +613,17 @@ const SELECT_SAVED: &str = "SELECT monitor_enabled, monitor_interval_hours, moni
 
 impl RuntimeSettings {
     /// Reads the saved values and publishes the effective settings.
+    /// It also records whether audit entries queue security notifications, because container
+    /// values can change between starts.
     pub async fn load(pool: &SqlitePool, env: OperationsEnvironment) -> Result<Self, sqlx::Error> {
         let saved: Saved = sqlx::query_as(SELECT_SAVED).fetch_one(pool).await?;
-        Ok(Self::with_saved(env, &saved))
+        let settings = Self::with_saved(env, &saved);
+        notifications::set_security_events(
+            pool,
+            notifications::sends_security(settings.current().notifications.as_deref()),
+        )
+        .await?;
+        Ok(settings)
     }
 
     fn with_saved(env: OperationsEnvironment, saved: &Saved) -> Self {
@@ -742,6 +750,11 @@ impl RuntimeSettings {
         {
             reschedule_sooner(&mut transaction, intervals).await?;
         }
+        // The change itself is reported while either the previous or the new settings send
+        // security notifications, so turning them off is announced and a new target is told.
+        let sends_before = notifications::sends_security(previous.notifications.as_deref());
+        let sends_after = notifications::sends_security(effective.notifications.as_deref());
+        notifications::set_security_events(&mut *transaction, sends_before || sends_after).await?;
         record_audit_details(
             &mut transaction,
             AuditAction::OperationsSettingsUpdate,
@@ -751,6 +764,7 @@ impl RuntimeSettings {
             Some(&serde_json::json!({ "changed": changed })),
         )
         .await?;
+        notifications::set_security_events(&mut *transaction, sends_after).await?;
         transaction.commit().await?;
         self.0.current.send_replace(Arc::new(effective));
         Ok(())

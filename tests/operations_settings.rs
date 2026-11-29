@@ -392,6 +392,15 @@ async fn the_notification_target_needs_a_password_and_is_never_returned() {
                 .starts_with("operations_settings")
         })
         .collect();
+    // Refused changes in the same minute share one entry that counts them.
+    let (refused, entries): (Vec<&Value>, Vec<&Value>) = entries.into_iter().partition(|item| {
+        item["action"] == "operations_settings_update" && item["outcome"] == "rejected"
+    });
+    let attempts: i64 = refused
+        .iter()
+        .map(|item| item["details"]["count"].as_i64().unwrap_or(1))
+        .sum();
+    assert_eq!(attempts, 2);
     let outcomes: Vec<(&str, &str)> = entries
         .iter()
         .map(|item| {
@@ -405,15 +414,13 @@ async fn the_notification_target_needs_a_password_and_is_never_returned() {
         outcomes,
         [
             ("operations_settings_update", "success"),
-            ("operations_settings_update", "rejected"),
             ("operations_settings_update", "success"),
             ("operations_settings_authorize", "success"),
             ("operations_settings_authorize", "rejected"),
-            ("operations_settings_update", "rejected"),
         ]
     );
     assert_eq!(
-        entries[2]["details"]["changed"],
+        entries[1]["details"]["changed"],
         json!(["notification_webhook_url", "notification_authorization"])
     );
 

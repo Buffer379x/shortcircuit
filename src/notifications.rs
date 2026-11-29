@@ -85,25 +85,6 @@ impl EventKind {
     }
 }
 
-/// Audit actions that produce a security notification on success. Any rejected or failed
-/// audited action also produces one, except for sign-in attempts, which rate limits cover.
-const SECURITY_ACTIONS: &[&str] = &[
-    "recovery_token_issued",
-    "account_recovery",
-    "password_change",
-    "key_create",
-    "key_rotate",
-    "key_revoke",
-    "restore_stage",
-    "restore_cancel",
-    "restore_apply",
-    "destination_policy_update",
-    "operations_settings_update",
-    "public_pages_update",
-    "public_pages_reset",
-    "public_pages_import",
-];
-
 /// The notification handle. It reads the effective settings on every use, so a changed target,
 /// event selection, or deactivation in Settings > Operations applies without a restart.
 #[derive(Clone)]
@@ -599,50 +580,7 @@ impl Notifier {
             )
             .await?;
         }
-        self.detect_security(pool, &config).await
-    }
-
-    async fn detect_security(
-        &self,
-        pool: &SqlitePool,
-        config: &NotificationConfig,
-    ) -> Result<(), sqlx::Error> {
-        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let cursor: i64 = sqlx::query_scalar("SELECT audit_cursor FROM notification_state")
-            .fetch_one(&mut *transaction)
-            .await?;
-        let rows = sqlx::query_as::<_, (i64, i64, String, String)>(
-            "SELECT id, created_at, action, outcome FROM admin_audit
-             WHERE id > ? ORDER BY id LIMIT ?",
-        )
-        .bind(cursor)
-        .bind(SCAN_LIMIT)
-        .fetch_all(&mut *transaction)
-        .await?;
-        let Some(last) = rows.last().map(|row| row.0) else {
-            return transaction.commit().await;
-        };
-        if config.wants(EventKind::Security) {
-            for (id, created_at, action, outcome) in &rows {
-                let notable = (outcome == "success" && SECURITY_ACTIONS.contains(&action.as_str()))
-                    || (outcome != "success" && action != "login");
-                if notable {
-                    insert(
-                        &mut *transaction,
-                        "security",
-                        &format!("security:{id}"),
-                        Some(*created_at),
-                        &json!({"audit_id": id, "action": action, "outcome": outcome}),
-                    )
-                    .await?;
-                }
-            }
-        }
-        sqlx::query("UPDATE notification_state SET audit_cursor = ?")
-            .bind(last)
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await
+        Ok(())
     }
 
     /// Sends due rows. Failures back off exponentially and stop after `MAX_ATTEMPTS`.
@@ -768,6 +706,7 @@ async fn start(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 
 /// Called once after a restore: pending deliveries are discarded and only later events are
 /// generated, so the restored timeline does not resend notifications from before the restore.
+/// Security notifications stay off until the next start reads the effective settings.
 /// A new epoch keeps delivery IDs unique although restored database IDs can repeat.
 pub(crate) async fn after_restore<'e>(
     executor: impl Executor<'e, Database = Sqlite>,
@@ -777,7 +716,7 @@ pub(crate) async fn after_restore<'e>(
              WHERE status = 'pending';
          UPDATE notification_state SET not_before = unixepoch(),
              audit_cursor = (SELECT coalesce(max(id), 0) FROM admin_audit),
-             epoch = lower(hex(randomblob(16)));",
+             epoch = lower(hex(randomblob(16))), security_events = 0;",
     )
     .execute(executor)
     .await?;
@@ -799,6 +738,26 @@ pub(crate) async fn target_changed(
     .execute(connection)
     .await?;
     Ok(())
+}
+
+/// Sets whether audit entries queue security notifications. The schema queues the notification of
+/// a security-relevant audit entry in the statement that writes it, while this flag is set, so a
+/// later change of the event selection cannot suppress it. Settings call this at startup and in
+/// the transaction of every change, before and after the change's own audit entry.
+pub(crate) async fn set_security_events<'e>(
+    executor: impl Executor<'e, Database = Sqlite>,
+    enabled: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE notification_state SET security_events = ?")
+        .bind(enabled)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
+/// Whether an effective configuration sends security notifications.
+pub(crate) fn sends_security(config: Option<&NotificationConfig>) -> bool {
+    config.is_some_and(|config| config.wants(EventKind::Security))
 }
 
 pub(crate) fn parse_milestones(list: &str) -> Result<Vec<i64>, String> {
@@ -1022,6 +981,10 @@ mod tests {
         .await
         .unwrap();
         start(&pool).await.unwrap();
+        // Settings set this flag from the effective configuration, which selects security.
+        set_security_events(&pool, sends_security(notifier.config().as_deref()))
+            .await
+            .unwrap();
         sqlx::raw_sql(
             "UPDATE notification_state SET not_before = unixepoch() - 7200;
              INSERT INTO links (id, host, slug, target) VALUES

@@ -466,5 +466,78 @@ class LinkSchemaTests(unittest.TestCase):
         self.assertEqual(db.execute("SELECT count(*) FROM link_previews").fetchone(), (0,))
 
 
+    def test_audit_retention_keeps_entries_aggregates_refusals_and_queues_notifications(self):
+        # Schema 31: earlier actions and details carry forward; refused entries are aggregated
+        # per minute; security entries outlive the 1,000-row trim for 90 days; notifications
+        # are queued with the entry while the flag is set.
+        retention = MIGRATION.with_name("0031_audit_retention.sql")
+        self.assertTrue(retention.is_file(), "expected a versioned audit retention migration")
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        for migration in sorted(MIGRATION.parent.glob("*.sql")):
+            if migration < retention:
+                db.executescript(migration.read_text())
+        previous = db.execute("SELECT sql FROM sqlite_schema WHERE name = 'admin_audit'").fetchone()[0]
+        accepted = [item.strip().strip("'") for item in previous.split("action IN (", 1)[1].split(")", 1)[0].split(",")]
+        for action in accepted:
+            db.execute("INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES (?, 'admin', 1, 'success')", (action,))
+        db.execute(
+            "INSERT INTO admin_audit (action, actor, actor_id, outcome, details) "
+            "VALUES ('domain_delete', 'admin', 1, 'success', '{\"host\":\"old.example\"}')"
+        )
+        before = db.execute("SELECT * FROM admin_audit ORDER BY id").fetchall()
+        db.executescript(retention.read_text())
+        self.assertEqual(db.execute("SELECT * FROM admin_audit ORDER BY id").fetchall(), before)
+        for action in accepted + ["link_target_change", "link_history_purge"]:
+            db.execute("INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES (?, 'admin', 1, 'success')", (action,))
+        self.assertGreater(db.execute("SELECT min(id) FROM admin_audit WHERE id > ?", (len(before),)).fetchone()[0], len(before))
+        db.execute("INSERT INTO admin_audit (action, actor, outcome) VALUES ('login', 'anonymous', 'rejected')")
+        for statement in [
+            "INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES ('login', 'anonymous', 1, 'rejected')",
+            "INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES ('link_purge', 'admin', 1, 'success')",
+        ]:
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
+                db.execute(statement)
+        # Refused entries in one minute become one entry with a count.
+        db.execute("DELETE FROM admin_audit")
+        for _ in range(5):
+            db.execute(
+                "INSERT INTO admin_audit (created_at, action, actor, actor_id, outcome) "
+                "VALUES (6000, 'key_rotate', 'admin', 1, 'rejected')"
+            )
+        db.execute(
+            "INSERT INTO admin_audit (created_at, action, actor, actor_id, outcome) "
+            "VALUES (6060, 'key_rotate', 'admin', 1, 'rejected')"
+        )
+        self.assertEqual(
+            db.execute("SELECT created_at, json_extract(details, '$.count') FROM admin_audit ORDER BY id").fetchall(),
+            [(6000, 5), (6060, None)],
+        )
+        # Security entries younger than 90 days are not trimmed; others keep the 1,000-row cap.
+        db.execute("DELETE FROM admin_audit")
+        db.execute("INSERT INTO admin_audit (action, actor, actor_id, object_id, outcome) VALUES ('key_create', 'admin', 1, 3, 'success')")
+        db.execute("INSERT INTO admin_audit (created_at, action, actor, actor_id, outcome) VALUES (1, 'key_create', 'admin', 1, 'success')")
+        for _ in range(1100):
+            db.execute("INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES ('monitoring_update', 'admin', 1, 'success')")
+        self.assertEqual(
+            db.execute("SELECT count(*) FILTER (WHERE action = 'key_create'), count(*) FROM admin_audit").fetchone(),
+            (1, 1001),
+        )
+        # Notifications are queued only while the flag is set, in the inserting statement.
+        self.assertEqual(db.execute("SELECT count(*) FROM notification_outbox").fetchone(), (0,))
+        db.execute("UPDATE notification_state SET security_events = 1")
+        db.execute("INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES ('key_create', 'admin', 1, 'success')")
+        db.execute("INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES ('monitoring_update', 'admin', 1, 'success')")
+        db.execute("INSERT INTO admin_audit (action, actor, outcome) VALUES ('login', 'anonymous', 'rejected')")
+        db.execute("INSERT INTO admin_audit (action, actor, outcome) VALUES ('account_recovery', 'anonymous', 'rejected')")
+        db.execute("INSERT INTO admin_audit (action, actor, outcome) VALUES ('account_recovery', 'anonymous', 'rejected')")
+        self.assertEqual(
+            db.execute("SELECT event, json_extract(payload, '$.action'), json_extract(payload, '$.outcome') FROM notification_outbox ORDER BY id").fetchall(),
+            [("security", "key_create", "success"), ("security", "account_recovery", "rejected")],
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("UPDATE notification_state SET security_events = 2")
+
+
 if __name__ == "__main__":
     unittest.main()

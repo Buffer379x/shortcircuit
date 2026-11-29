@@ -39,6 +39,8 @@ pub(crate) enum AuditAction {
     PublicPagesUpdate,
     PublicPagesReset,
     PublicPagesImport,
+    LinkTargetChange,
+    LinkHistoryPurge,
 }
 
 impl AuditAction {
@@ -68,6 +70,8 @@ impl AuditAction {
             Self::PublicPagesUpdate => "public_pages_update",
             Self::PublicPagesReset => "public_pages_reset",
             Self::PublicPagesImport => "public_pages_import",
+            Self::LinkTargetChange => "link_target_change",
+            Self::LinkHistoryPurge => "link_history_purge",
         }
     }
 }
@@ -76,6 +80,18 @@ impl AuditAction {
 pub(crate) enum AuditActor {
     Admin,
     System,
+    ApiKey(i64),
+    /// A client that has not signed in, such as a refused sign-in, setup, or recovery attempt.
+    Anonymous,
+}
+
+impl From<&crate::history::Actor> for AuditActor {
+    fn from(actor: &crate::history::Actor) -> Self {
+        match actor {
+            crate::history::Actor::Admin(_) => Self::Admin,
+            crate::history::Actor::ApiKey(id) => Self::ApiKey(*id),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +123,10 @@ pub(crate) async fn record_audit(
 
 /// Records an audit entry with a small JSON object of non-secret details, such as a host name
 /// and counts. The schema bounds the object to 1,024 bytes.
+///
+/// The schema aggregates refused entries: another refused entry for the same action and actor
+/// in the same minute increments `details.count` of the first one instead of adding a row. It
+/// also queues the security notification of the entry in the same statement.
 pub(crate) async fn record_audit_details(
     connection: &mut SqliteConnection,
     action: AuditAction,
@@ -118,6 +138,8 @@ pub(crate) async fn record_audit_details(
     let (actor, actor_id) = match actor {
         AuditActor::Admin => ("admin", Some(1_i64)),
         AuditActor::System => ("system", None),
+        AuditActor::ApiKey(id) => ("api_key", Some(id)),
+        AuditActor::Anonymous => ("anonymous", None),
     };
     // Entries without details name only the columns that every schema since 17 has, so
     // code that runs against an older schema, such as an upgrade test, keeps working.
@@ -312,6 +334,8 @@ mod tests {
             PublicPagesUpdate,
             PublicPagesReset,
             PublicPagesImport,
+            LinkTargetChange,
+            LinkHistoryPurge,
         ];
         for action in &listed {
             match action {
@@ -338,7 +362,9 @@ mod tests {
                 | OperationsSettingsUpdate
                 | PublicPagesUpdate
                 | PublicPagesReset
-                | PublicPagesImport => {}
+                | PublicPagesImport
+                | LinkTargetChange
+                | LinkHistoryPurge => {}
             }
         }
         listed
@@ -388,5 +414,86 @@ mod tests {
             .await;
             assert!(rejected.is_err(), "{invalid}");
         }
+    }
+    #[tokio::test]
+    async fn refused_entries_are_aggregated_and_security_entries_outlive_the_trim() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::open_database(&directory.path().join("audit.sqlite"))
+            .await
+            .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        record_audit(
+            &mut connection,
+            AuditAction::KeyCreate,
+            AuditActor::Admin,
+            Some(7),
+            AuditOutcome::Success,
+        )
+        .await
+        .unwrap();
+        // One fixed time keeps the burst in one window.
+        let minute: i64 = sqlx::query_scalar("SELECT unixepoch() / 60 * 60")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        for _ in 0..1500 {
+            sqlx::query(
+                "INSERT INTO admin_audit (created_at, action, actor, actor_id, outcome)
+                 VALUES (?, 'operations_settings_update', 'admin', 1, 'rejected')",
+            )
+            .bind(minute)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        }
+        let refused: Vec<(i64,)> = sqlx::query_as(
+            "SELECT json_extract(details, '$.count') FROM admin_audit WHERE outcome = 'rejected'",
+        )
+        .fetch_all(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(refused, [(1500,)]);
+        // Unprotected entries are trimmed to 1,000; the key creation stays.
+        for _ in 0..1200 {
+            record_audit(
+                &mut connection,
+                AuditAction::MonitoringUpdate,
+                AuditActor::Admin,
+                None,
+                AuditOutcome::Success,
+            )
+            .await
+            .unwrap();
+        }
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE action = 'key_create'),
+                    count(*) FILTER (WHERE action <> 'key_create') FROM admin_audit",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert_eq!(counts, (1, 1000));
+        // After 90 days a security entry counts toward the 1,000 entries again.
+        sqlx::query(
+            "UPDATE admin_audit SET created_at = unixepoch() - 91 * 86400 WHERE action = 'key_create'",
+        )
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        record_audit(
+            &mut connection,
+            AuditAction::MonitoringUpdate,
+            AuditActor::Admin,
+            None,
+            AuditOutcome::Success,
+        )
+        .await
+        .unwrap();
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM admin_audit WHERE action = 'key_create'")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        assert_eq!(left, 0);
     }
 }

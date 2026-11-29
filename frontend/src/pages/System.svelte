@@ -443,24 +443,25 @@
     restore_authorize: 'auditRestoreAuthorize', restore_validate: 'auditRestoreValidate',
     restore_stage: 'auditRestoreStage', restore_cancel: 'auditRestoreCancel', restore_apply: 'auditRestoreApply',
     monitoring_update: 'auditMonitoringUpdate', destination_policy_update: 'auditDestinationPolicy',
-    domain_delete: 'domDeleted',
+    domain_delete: 'domDeleted', link_target_change: 'auditLinkTarget', link_history_purge: 'auditLinkHistoryPurge',
   };
   const auditGroups = {
     account: ['setup_token_issued', 'recovery_token_issued', 'account_setup', 'login', 'account_recovery', 'password_change'],
     keys: ['key_create', 'key_rotate', 'key_revoke'],
     backups: ['backup_authorize', 'backup_download', 'restore_authorize', 'restore_validate', 'restore_stage', 'restore_cancel', 'restore_apply'],
     settings: ['monitoring_update', 'destination_policy_update', 'domain_delete'],
+    links: ['link_target_change', 'link_history_purge'],
   } as const;
   type AuditGroup = keyof typeof auditGroups;
   const auditGroupLabels: Record<AuditGroup, keyof Messages> = {
-    account: 'admAuditAccount', keys: 'apiKeys', backups: 'admAuditBackups', settings: 'admAuditSettings',
+    account: 'admAuditAccount', keys: 'apiKeys', backups: 'admAuditBackups', settings: 'admAuditSettings', links: 'navLinks',
   };
   interface AuditItem {
-    id: number; created_at: number; action: string; actor: 'admin' | 'system' | 'api_key';
+    id: number; created_at: number; action: string; actor: 'admin' | 'system' | 'api_key' | 'anonymous';
     object_id: number | null; outcome: 'success' | 'rejected' | 'failed';
-    details?: { host?: string };
+    details?: { host?: string; count?: number };
   }
-  const actorLabels: Record<AuditItem['actor'], keyof Messages> = { admin: 'auditAdmin', system: 'auditSystem', api_key: 'apiKeys' };
+  const actorLabels: Record<AuditItem['actor'], keyof Messages> = { admin: 'auditAdmin', system: 'auditSystem', api_key: 'apiKeys', anonymous: 'auditAnonymous' };
   const outcomeStates: Record<AuditItem['outcome'], [StateView['tone'], IconName, keyof Messages]> = {
     success: ['success', 'check', 'auditSuccess'], rejected: ['warning', 'ban', 'auditRejected'], failed: ['error', 'circle-x', 'auditFailed'],
   };
@@ -863,7 +864,7 @@
                   {@const [tone, icon, label] = outcomeStates[item.outcome] ?? ['muted', 'circle-dot', 'unknown']}
                   <tr>
                     <td class="muted nowrap"><time datetime={new Date(item.created_at * 1000).toISOString()}>{stamp(item.created_at)}</time></td>
-                    <td><b class="strong">{auditActions[item.action] ? tr(auditActions[item.action]) : item.action}</b></td>
+                    <td><b class="strong">{auditActions[item.action] ? tr(auditActions[item.action]) : item.action}</b>{#if item.details?.count} <span class="muted">{tr('auditAttempts', { count: num(item.details.count) })}</span>{/if}</td>
                     <td>{actorLabels[item.actor] ? tr(actorLabels[item.actor]) : item.actor}</td>
                     <td class="secondary mono">{item.details?.host ?? (item.object_id === null ? '—' : `#${item.object_id}`)}</td>
                     <td><Badge state={view(tone, icon, tr(label))} /></td>

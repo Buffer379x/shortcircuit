@@ -603,7 +603,7 @@ async fn purge_history(
     }
     let id = resource_id(id)?;
     let hosts = access.allowed_hosts(&state, false).await?;
-    if !history::purge(&state.pool, &hosts, id)
+    if !history::purge(&state.pool, &hosts, id, &access.actor)
         .await
         .map_err(|_| Problem::unavailable())?
     {

@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::{
+    admin::admin_security::{AuditAction, AuditActor, AuditOutcome, audit_event},
     analytics::Analytics,
     auth::{Auth, AuthError, IssuedSession, KeyMeta, Session},
     domains,
@@ -307,10 +308,15 @@ async fn setup(
     body: Result<Json<Setup>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let input = json_payload(body)?;
-    let issued = state
-        .auth
-        .setup(&input.token, &input.username, &input.password)
-        .await?;
+    let issued = refused_attempt(
+        &state,
+        AuditAction::AccountSetup,
+        state
+            .auth
+            .setup(&input.token, &input.username, &input.password)
+            .await,
+    )
+    .await?;
     Ok(session_response(&state.config, issued, StatusCode::CREATED))
 }
 
@@ -326,7 +332,12 @@ async fn login(
     body: Result<Json<Login>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let input = json_payload(body)?;
-    let issued = state.auth.login(&input.username, &input.password).await?;
+    let issued = refused_attempt(
+        &state,
+        AuditAction::Login,
+        state.auth.login(&input.username, &input.password).await,
+    )
+    .await?;
     Ok(session_response(&state.config, issued, StatusCode::OK))
 }
 
@@ -342,8 +353,36 @@ async fn recover(
     body: Result<Json<Recovery>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let input = json_payload(body)?;
-    let issued = state.auth.recover(&input.token, &input.password).await?;
+    let issued = refused_attempt(
+        &state,
+        AuditAction::AccountRecovery,
+        state.auth.recover(&input.token, &input.password).await,
+    )
+    .await?;
     Ok(session_response(&state.config, issued, StatusCode::OK))
+}
+
+/// Records a refused sign-in, setup, or recovery attempt without the username or the client
+/// address. The schema aggregates repeated attempts into one entry per action and minute.
+async fn refused_attempt<T>(
+    state: &AppState,
+    action: AuditAction,
+    result: Result<T, AuthError>,
+) -> Result<T, AuthError> {
+    if matches!(result, Err(AuthError::Unauthorized))
+        && audit_event(
+            &state.pool,
+            action,
+            AuditActor::Anonymous,
+            None,
+            AuditOutcome::Rejected,
+        )
+        .await
+        .is_err()
+    {
+        tracing::warn!("could not record a refused sign-in attempt");
+    }
+    result
 }
 
 async fn logout(
