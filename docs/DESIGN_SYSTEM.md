@@ -135,6 +135,7 @@ The table lists every shared component in `ui.css` or `lib/`. Pages compose them
 | Status | `Badge` with the central mapping in `lib/status.ts`: every state has a tone, an icon, and text. Normal states (Active, Reachable) render quietly. `HealthIcon` for dense tables. |
 | Tag | `TagChip`, `TagInput` (a combobox with suggestions and create). |
 | Short link | `ShortUrl`: the mono host truncates first, and `/slug` stays whole. `CopyButton` confirms in place and with a toast. |
+| Link target | `safeHref` in `lib/url.ts` for every `href` that is not a route of the interface, such as a destination or a short URL: anything but an absolute HTTP or HTTPS URL renders without `href`. |
 | Panel | `.panel`, `.panel-head` / `.panel-title` / `.panel-body` / `.panel-foot`. `.setting` rows for settings, with `.setting-source` for a value's source badge and reset action. `.savebar` is the sticky unsaved-changes bar with Discard and Save. `.facts` for key and value lists. |
 | Table | `.table` in `.table-wrap`. Rows are 52 px, or 40 px compact. Sticky header. `.th-sort` with `aria-sort`. Numbers right-aligned. One opener plus a `Menu` per row, with destructive items last. Container-query tiers hide columns, then turn rows into cards. |
 | Tabs | `.tabs` / `.tab` with `role="tab"` and arrow keys, or `aria-current` for route tabs. A fade shows where they overflow. |

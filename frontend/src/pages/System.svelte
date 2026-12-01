@@ -58,6 +58,7 @@
     snapshot_schema_unsupported: 'rstSchemaUnsupported',
     snapshot_migrations_mismatch: 'rstMigrationsMismatch',
     snapshot_upgrade_failed: 'rstUpgradeFailed',
+    snapshot_invalid_content: 'rstInvalidContent',
     no_pending_restore: 'systemNoPendingRestore',
     snapshot_too_large: 'systemSnapshotTooLarge',
     insufficient_storage: 'systemInsufficientStorage',

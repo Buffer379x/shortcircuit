@@ -7101,7 +7101,7 @@
             }
           }
         },
-        "description": "Consumes a fresh restore grant. A staged snapshot is activated during the next controlled startup. Snapshots from schema 6 up to the current schema are accepted; an older one is upgraded to `target_schema_version` during that startup, and validation tests the upgrade on a temporary copy first. Refusals return `422` with `snapshot_schema_newer`, `snapshot_schema_unsupported`, `snapshot_migrations_mismatch`, `snapshot_upgrade_failed`, or `invalid_snapshot`.",
+        "description": "Consumes a fresh restore grant. A staged snapshot is activated during the next controlled startup. Snapshots from schema 6 up to the current schema are accepted; an older one is upgraded to `target_schema_version` during that startup, and validation tests the upgrade on a temporary copy first. Refusals return `422` with `snapshot_schema_newer`, `snapshot_schema_unsupported`, `snapshot_migrations_mismatch`, `snapshot_upgrade_failed`, `snapshot_invalid_content` (a row holds a value that no write accepts), or `invalid_snapshot`.",
         "parameters": [
           {
             "in": "header",

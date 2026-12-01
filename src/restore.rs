@@ -19,6 +19,7 @@ use sqlx::{
 };
 
 use crate::backup::MAX_SNAPSHOT_BYTES;
+mod content;
 mod pending;
 
 pub use pending::apply_pending_restore;
@@ -451,6 +452,8 @@ async fn restore_with(
         None
     };
     scrub_snapshot(&staged.incoming).await?;
+    // The rows of the copy that will become the live database get the write rules last.
+    check_content(&staged.incoming).await?;
     checkpoint_live(&database).await?;
 
     let previous = regular_metadata(&database)?;
@@ -993,6 +996,22 @@ async fn upgrade_snapshot(
     .await;
     upgraded.close().await?;
     result.map_err(|error| budget.explain(error))
+}
+
+/// Applies the write rules to the rows of a private copy at the current schema. See `content`.
+async fn check_content(path: &Path) -> Result<(), RestoreError> {
+    let budget = Budget::for_file(path)?;
+    let mut snapshot = budget.connect(&private_check(path)).await?;
+    let result = content::check(&mut snapshot).await;
+    snapshot.close().await?;
+    result.map_err(|error| budget.explain(error))
+}
+
+/// Whether a restore was refused because a row holds a value that no write path accepts.
+pub(crate) fn content_refused(error: &(dyn Error + Send + Sync + 'static)) -> bool {
+    error
+        .downcast_ref::<Refusal>()
+        .is_some_and(|refusal| content::REFUSALS.contains(refusal))
 }
 
 async fn scrub_snapshot(path: &Path) -> Result<(), RestoreError> {
@@ -1569,6 +1588,102 @@ mod tests {
         );
         assert_eq!(fs::read(&live).unwrap(), original);
         drop((likewise, lock));
+    }
+
+    #[tokio::test]
+    async fn row_content_that_no_write_accepts_is_refused_at_upload_and_restore() {
+        let directory = tempfile::tempdir().unwrap();
+        let live = directory.path().join("data").join("live.sqlite");
+        database(&live, "original").await.close().await;
+        let source = database(&directory.path().join("source.sqlite"), "restored").await;
+        sqlx::raw_sql(
+            "INSERT INTO domains (host, origin, root_target) VALUES
+                ('go.example', 'https://go.example', 'https://example.test/home');
+             INSERT INTO link_redirect_policies (link_id, status, forward_query, forward_path, rules)
+                 VALUES (1, 302, 0, 0, '[{\"target\":\"https://example.test/rule\",\"conditions\":[]}]');
+             INSERT INTO link_protection (link_id, password_hash) VALUES
+                 (1, '$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');",
+        )
+        .execute(&source)
+        .await
+        .unwrap();
+        let clean = crate::backup::create_snapshot(&source, &directory.path().join("backups"))
+            .await
+            .unwrap();
+        source.close().await;
+        let costly = "$argon2id$v=19$m=4194304,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA\
+                      $AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let cases = [
+            (
+                "UPDATE links SET target = 'javascript:alert(1)//https://example.test/'".to_owned(),
+                "invalid_destination",
+            ),
+            (
+                "UPDATE links SET host = 'GO.example'".to_owned(),
+                "invalid_destination",
+            ),
+            (
+                "UPDATE link_redirect_policies SET rules =
+                     '[{\"target\":\"data:text/html,x\",\"conditions\":[]}]'"
+                    .to_owned(),
+                "invalid_destination",
+            ),
+            (
+                "UPDATE domains SET root_target = 'javascript:void(0)'".to_owned(),
+                "invalid_destination",
+            ),
+            (
+                "UPDATE domains SET origin = 'https://attacker.example'".to_owned(),
+                "invalid_origin",
+            ),
+            (
+                "INSERT INTO link_history (link_id, actor_kind, actor_label, action, previous)
+                 VALUES (1, 'admin', 'Owner', 'metadata',
+                         json_object('kind', 'metadata', 'value', hex(zeroblob(600000))))"
+                    .to_owned(),
+                "oversized_content",
+            ),
+            (
+                format!("UPDATE link_protection SET password_hash = '{costly}'"),
+                "password_cost",
+            ),
+            (
+                format!(
+                    "INSERT INTO admin_accounts (username, password_hash) VALUES ('owner', '{costly}')"
+                ),
+                "password_cost",
+            ),
+        ];
+        let before = fs::read(&live).unwrap();
+        for (index, (tamper, code)) in cases.iter().enumerate() {
+            let snapshot = directory.path().join(format!("tampered-{index}.sqlite"));
+            fs::copy(&clean, &snapshot).unwrap();
+            let mut connection =
+                SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&snapshot))
+                    .await
+                    .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(tamper.clone()))
+                .execute(&mut connection)
+                .await
+                .unwrap();
+            connection.close().await.unwrap();
+
+            // A browser upload runs the same check and is refused before anything is staged.
+            // Each validation rebuilds the reference schema, so two cases cover that path.
+            if index == 0 || index == cases.len() - 1 {
+                let pending = PendingUpload::reserve(&live).unwrap();
+                fs::copy(&snapshot, pending.path()).unwrap();
+                let refused = pending.validate().await.err().expect(code);
+                assert_eq!(reason_code(refused.as_ref()), *code, "{tamper}");
+                assert!(content_refused(refused.as_ref()));
+            }
+            // The offline restore refuses the same rows and leaves the live database alone.
+            let refused = restore_snapshot(&live, &snapshot).await.unwrap_err();
+            assert_eq!(reason_code(refused.as_ref()), *code, "{tamper}");
+            assert_eq!(fs::read(&live).unwrap(), before);
+        }
+        restore_snapshot(&live, &clean).await.unwrap();
+        assert_eq!(link_slug(&live).await, "restored");
     }
 
     #[tokio::test]

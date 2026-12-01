@@ -112,6 +112,8 @@ impl PendingUpload {
                 // Prove the upgrade on the same private copy.
                 upgrade_snapshot(&trial, schema_version, &schemas).await?;
             }
+            // Refuse row content that the restart would refuse, before anything is staged.
+            check_content(&trial).await?;
             Ok::<_, RestoreError>((schema_version, created_at))
         }
         .await;

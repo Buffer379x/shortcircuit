@@ -309,3 +309,33 @@ async fn a_browser_upload_with_a_check_violation_is_refused_before_staging() {
     drop(lock);
     assert_eq!(outcome, None);
 }
+
+#[tokio::test]
+async fn restored_rows_must_pass_the_write_rules() {
+    let work = tempfile::tempdir().unwrap();
+    let live = live_database(work.path()).await;
+    let snapshot = snapshot(work.path()).await;
+    let before = std::fs::read(&live).unwrap();
+    tamper(
+        &snapshot,
+        "UPDATE links SET target = 'javascript:alert(document.domain)//https://example.test/'
+             WHERE slug = 'dupA0001';",
+    )
+    .await;
+    let refused = restore_snapshot(&live, &snapshot).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("would not accept"),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read(&live).unwrap(), before);
+
+    let snapshot = self::snapshot(&work.path().join("second")).await;
+    tamper(
+        &snapshot,
+        "INSERT INTO domains (host, origin) VALUES ('go.example', 'https://attacker.example');",
+    )
+    .await;
+    let refused = restore_snapshot(&live, &snapshot).await.unwrap_err();
+    assert!(refused.to_string().contains("origin"), "{refused}");
+    assert_eq!(std::fs::read(&live).unwrap(), before);
+}

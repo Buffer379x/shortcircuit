@@ -655,6 +655,9 @@ impl Auth {
         self.password_work(move || {
             let hash = PasswordHash::new(&stored).map_err(|_| AuthError::Unavailable)?;
             let parameters = Params::try_from(&hash).map_err(|_| AuthError::Unavailable)?;
+            if !within_cost_ceiling(&parameters) {
+                return Err(AuthError::Unavailable);
+            }
             let argon2 = Argon2::default();
             argon2
                 .verify_password(password.as_bytes(), &hash)
@@ -898,6 +901,28 @@ fn session_credentials(username: String, token: &str) -> Session {
     }
 }
 
+/// The highest Argon2 cost a stored hash may ask for: four times the parameters this release
+/// hashes with. Hashes only come from this code, but a restored snapshot can carry any string,
+/// and verifying a hash with a huge memory cost would allocate that much per password attempt.
+const MAX_HASH_M_COST: u32 = 4 * Params::DEFAULT_M_COST;
+const MAX_HASH_T_COST: u32 = 4 * Params::DEFAULT_T_COST;
+const MAX_HASH_P_COST: u32 = 4;
+
+fn within_cost_ceiling(parameters: &Params) -> bool {
+    parameters.m_cost() <= MAX_HASH_M_COST
+        && parameters.t_cost() <= MAX_HASH_T_COST
+        && parameters.p_cost() <= MAX_HASH_P_COST
+}
+
+/// Whether a stored password hash asks for more Argon2 cost than verification accepts. A string
+/// that is not an Argon2 hash is not reported: verification refuses it without any work.
+pub(crate) fn excessive_hash_cost(stored: &str) -> bool {
+    PasswordHash::new(stored)
+        .ok()
+        .and_then(|hash| Params::try_from(&hash).ok())
+        .is_some_and(|parameters| !within_cost_ceiling(&parameters))
+}
+
 fn make_password_hash(password: &str) -> Result<String, AuthError> {
     let mut salt = [0; 16];
     getrandom::fill(&mut salt).map_err(|_| AuthError::Unavailable)?;
@@ -1080,6 +1105,45 @@ mod tests {
         assert!(auth.session(&changed.token).await.is_ok());
         auth.logout(&changed.token).await.unwrap();
         assert!(auth.session(&changed.token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stored_hashes_above_the_cost_ceiling_are_never_computed() {
+        let (_directory, auth) = database().await;
+        account(&auth).await;
+        // A crafted hash only encodes its parameters; verifying would recompute with them.
+        let crafted = |parameters: &str| {
+            format!(
+                "$argon2id$v=19${parameters}$AAAAAAAAAAAAAAAAAAAAAA\
+                 $AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            )
+        };
+        let hash = crafted("m=4194304,t=2,p=1");
+        for over in [
+            hash.clone(),
+            crafted(&format!("m={},t=2,p=1", MAX_HASH_M_COST + 8)),
+            crafted("m=19456,t=9,p=1"),
+            crafted("m=19456,t=2,p=5"),
+        ] {
+            assert!(excessive_hash_cost(&over), "{over}");
+        }
+        assert!(!excessive_hash_cost(&crafted(&format!(
+            "m={MAX_HASH_M_COST},t=8,p=4"
+        ))));
+        assert!(!excessive_hash_cost(DUMMY_PASSWORD_HASH));
+        assert!(!excessive_hash_cost("$argon2id$not-a-hash"));
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            auth.verify_password(PASSWORD, &hash, false).await,
+            Err(AuthError::Unavailable)
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        sqlx::query("UPDATE admin_accounts SET password_hash = ?")
+            .bind(&hash)
+            .execute(&auth.pool)
+            .await
+            .unwrap();
+        assert!(auth.login("operator", PASSWORD).await.is_err());
     }
 
     #[tokio::test]

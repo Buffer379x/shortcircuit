@@ -32,8 +32,8 @@ use crate::{
     backup::{BackupStatus, MAX_SNAPSHOT_BYTES, StagedSnapshot, backup_health, verified_snapshot},
     resources::storage_full,
     restore::{
-        PendingUpload, RestoreStatus, SchemaRefusal, cancel_pending_restore, restore_status,
-        upload_allowance,
+        PendingUpload, RestoreStatus, SchemaRefusal, cancel_pending_restore, content_refused,
+        restore_status, upload_allowance,
     },
     runtime_settings::{RuntimeSettings, View},
 };
@@ -737,6 +737,9 @@ async fn cancel(
 }
 
 fn snapshot_problem(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Problem {
+    if content_refused(error) {
+        return Problem::invalid("snapshot_invalid_content");
+    }
     Problem::invalid(match error.downcast_ref::<SchemaRefusal>() {
         Some(SchemaRefusal::Newer { .. }) => "snapshot_schema_newer",
         Some(SchemaRefusal::Older { .. }) => "snapshot_schema_unsupported",
