@@ -421,9 +421,16 @@ async fn logout(
     Extension(token): Extension<access::BrowserToken>,
 ) -> Result<Response, Problem> {
     state.auth.logout(&token.0).await?;
+    // Cached responses, such as preview images, do not outlive the session in this browser.
     Ok((
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, state.config.cookie("", 0))],
+        [
+            (header::SET_COOKIE, state.config.cookie("", 0)),
+            (
+                header::HeaderName::from_static("clear-site-data"),
+                HeaderValue::from_static("\"cache\""),
+            ),
+        ],
     )
         .into_response())
 }

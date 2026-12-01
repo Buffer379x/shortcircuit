@@ -852,12 +852,20 @@
         ],
         "responses": {
           "204": {
-            "description": "The current session was revoked and its cookie expired.",
+            "description": "The current session was revoked and its cookie expired. Clear-Site-Data asks the browser to drop cached responses.",
             "headers": {
               "Set-Cookie": {
                 "description": "Expires the browser session cookie with Max-Age=0.",
                 "schema": {
                   "type": "string"
+                }
+              },
+              "Clear-Site-Data": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "\"cache\""
+                  ]
                 }
               }
             }

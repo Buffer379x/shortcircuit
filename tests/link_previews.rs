@@ -276,7 +276,7 @@ async fn the_image_endpoint_serves_stored_thumbnails_with_safe_headers() {
     assert_eq!(response.status(), StatusCode::OK);
     let headers = response.headers().clone();
     assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
-    assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=3600");
+    assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=300");
     assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
     let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();

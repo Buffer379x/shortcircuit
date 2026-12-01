@@ -355,7 +355,9 @@ async fn read_preview(
     Ok((
         [
             (header::CONTENT_TYPE, "image/jpeg"),
-            (header::CACHE_CONTROL, "private, max-age=3600"),
+            // Short enough that a shared browser does not keep thumbnails long after a session
+            // ended without a logout; logout also clears the cache.
+            (header::CACHE_CONTROL, "private, max-age=300"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (
                 header::HeaderName::from_static("cross-origin-resource-policy"),

@@ -1537,3 +1537,20 @@ async fn the_backup_download_is_a_form_post_and_the_get_route_stays() {
         .await;
     assert_eq!(get.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn logout_clears_the_browser_cache() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let logout = app
+        .call(&owner, Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert_eq!(logout.headers()["clear-site-data"], "\"cache\"");
+    assert_eq!(
+        app.call(&owner, Method::GET, "/api/v1/keys", None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
