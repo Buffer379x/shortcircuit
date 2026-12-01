@@ -110,9 +110,11 @@ async fn admin_creation_requires_a_key_and_public_cannot_create() {
         10
     );
 
+    // The public listener has no API: the path is an unknown slug, which answers 404 on POST
+    // exactly like an inactive link.
     let response = redirect(&app.public, "POST", "/api/v1/links", "go.example").await;
-    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(response.headers()[header::ALLOW], "GET, HEAD");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(!response.headers().contains_key(header::ALLOW));
     assert_eq!(
         redirect(&app.admin, "GET", "/api/v1/links", "go.example")
             .await

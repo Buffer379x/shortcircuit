@@ -322,31 +322,30 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
             let pages = state.pages.current(&state.pool).await;
             return action.page(lookup.language, false, Some(&pages));
         }
-    } else if post {
-        return match result.outcome {
-            // A blocked link answers with the missing-link page. Other paths without a
-            // protected link answer 405, so a POST can still tell an inactive slug apart.
-            Outcome::Blocked => {
-                missing(
-                    &state,
-                    &host,
-                    &domain.origin,
-                    domain.root_target.as_deref(),
-                    &parts.method,
-                    language,
-                )
-                .await
-            }
-            _ => method_not_allowed(),
-        };
+    } else if post && matches!(result.outcome, Outcome::Redirect { .. }) {
+        return method_not_allowed();
     }
+    let redirected = matches!(result.outcome, Outcome::Redirect { .. });
     let (kind, mut response) = match result.outcome {
         Outcome::Redirect { target, status } => (Kind::Redirect, respond(&target, status)),
-        Outcome::Missing => {
-            let Ok(missing_target) =
-                permitted_fallback(&state, domain.missing_target.as_deref()).await
-            else {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        // An inactive link (disabled, outside its window, used up, consumed, or refused by
+        // policy) answers exactly like a missing path on every method, including the
+        // missing-path fallback, so a response never reveals that the slug exists. A POST
+        // gets the missing-link page without a fallback. Analytics still tell them apart.
+        outcome @ (Outcome::Missing | Outcome::Blocked) => {
+            let kind = if outcome == Outcome::Blocked {
+                Kind::Blocked
+            } else {
+                Kind::Missing
+            };
+            let missing_target = if post {
+                None
+            } else {
+                let Ok(target) = permitted_fallback(&state, domain.missing_target.as_deref()).await
+                else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                target
             };
             let response = match fallback(&host, uri.path(), missing_target) {
                 Some(response) => response,
@@ -362,23 +361,13 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
                     .await
                 }
             };
-            (Kind::Missing, response)
+            (kind, response)
         }
-        Outcome::Blocked => (
-            Kind::Blocked,
-            missing(
-                &state,
-                &host,
-                &domain.origin,
-                domain.root_target.as_deref(),
-                &parts.method,
-                language,
-            )
-            .await,
-        ),
         Outcome::Challenge(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    if response.status().is_redirection()
+    // Only the link's own redirect carries its indexing preference; a fallback for an
+    // inactive link must look like the fallback for a missing path.
+    if redirected
         && result
             .subject
             .as_ref()
