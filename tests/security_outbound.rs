@@ -199,7 +199,7 @@ async fn health_checks_refuse_denied_networks_before_connecting() {
 }
 
 #[test]
-fn the_deny_list_is_checked_at_startup() {
+fn the_deny_list_and_connector_ranges_are_checked_at_startup() {
     for invalid in ["93.184.216.0/33", "not-a-network", "0.0.0.0/0"] {
         let error = environment(&[("OUTBOUND_DENY_NETWORKS", invalid)])
             .err()
@@ -209,6 +209,33 @@ fn the_deny_list_is_checked_at_startup() {
     let many = vec!["198.51.7.1"; 65].join(",");
     assert!(environment(&[("OUTBOUND_DENY_NETWORKS", many.as_str())]).is_err());
     assert!(environment(&[("OUTBOUND_DENY_NETWORKS", "")]).is_ok());
+
+    for networks in [
+        "8.0.0.0/8",
+        "93.184.216.0/24",
+        "255.0.0.0/8",
+        "0.1.0.0/16",
+        "2001:db8::/32",
+        "10.0.0.0/8,2606:4700::/32",
+    ] {
+        let error = environment(&[
+            ("NOTIFICATION_CONNECTOR_ORIGIN", "https://hooks.lan"),
+            ("NOTIFICATION_CONNECTOR_NETWORKS", networks),
+        ])
+        .err()
+        .unwrap_or_else(|| panic!("{networks} accepted"));
+        assert!(error.contains("192.168.0.0/16"), "{error}");
+    }
+    for networks in ["10.20.0.0/16", "172.16.0.0/12,100.64.0.0/10", "fd00:1::/32"] {
+        assert!(
+            environment(&[
+                ("NOTIFICATION_CONNECTOR_ORIGIN", "https://hooks.lan"),
+                ("NOTIFICATION_CONNECTOR_NETWORKS", networks),
+            ])
+            .is_ok(),
+            "{networks}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -52,6 +52,16 @@ const PER_DESTINATION: usize = 2;
 /// refused as `busy` while every slot is taken.
 const MAX_LOOKUPS: usize = 4;
 const MAX_DENY_NETWORKS: usize = 64;
+/// The connector may only pin ranges inside RFC 1918, RFC 6598 (shared address space), and
+/// unique local IPv6 addresses.
+const CONNECTOR_RANGES: [&str; 5] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "fc00::/7",
+];
+
 /// The shared outbound client. Clones share the permits, the per-destination limit, the lookup
 /// pool, and the deny list.
 #[derive(Clone)]
@@ -1058,8 +1068,8 @@ impl Connector {
         }
         let host = url.host_str().ok_or(invalid_origin)?.to_owned();
         let port = url.port_or_known_default().ok_or(invalid_origin)?;
-        let invalid_networks =
-            "NOTIFICATION_CONNECTOR_NETWORKS must list 1 to 16 private CIDR networks";
+        let invalid_networks = "NOTIFICATION_CONNECTOR_NETWORKS must list 1 to 16 private CIDR \
+             networks inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, or fc00::/7";
         let networks = networks
             .split(',')
             .map(str::trim)
@@ -1075,7 +1085,7 @@ impl Connector {
                 IpAddr::V4(_) => prefix < 8,
                 IpAddr::V6(_) => prefix < 16,
             };
-            if broad || never_connector(base) {
+            if broad || never_connector(base) || !private_range(network) {
                 return Err(invalid_networks);
             }
         }
@@ -1120,6 +1130,15 @@ impl Connector {
         let ip = ip.to_canonical();
         !never_connector(ip) && self.networks.iter().any(|network| network.contains(ip))
     }
+}
+
+/// Whether a network lies entirely inside one of the private `CONNECTOR_RANGES`.
+fn private_range(network: &Network) -> bool {
+    let (base, prefix) = network.base();
+    CONNECTOR_RANGES.iter().any(|range| {
+        let range = Network::parse(range, "").expect("valid connector range");
+        range.contains(base) && prefix >= range.base().1
+    })
 }
 
 /// Loopback, link-local, unspecified, and multicast addresses are never connector targets.
@@ -1608,6 +1627,41 @@ mod tests {
                 .as_str(),
             "https://example.test/?a=1"
         );
+    }
+
+    #[test]
+    fn connector_networks_must_lie_in_private_ranges() {
+        for networks in [
+            "8.0.0.0/8",
+            "255.0.0.0/8",
+            "0.1.0.0/16",
+            "2001:db8::/32",
+            "2606:4700::/32",
+            "10.0.0.0/8, 93.184.216.0/24",
+            "172.32.0.0/16",
+            "192.169.0.0/16",
+            "100.128.0.0/16",
+            "fe00::/16",
+        ] {
+            let error = Connector::new("https://hooks.lan", networks, None)
+                .err()
+                .unwrap_or_else(|| panic!("{networks} accepted"));
+            assert!(error.contains("fc00::/7"), "{error}");
+        }
+        for networks in [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.1.0/24",
+            "100.64.0.0/10",
+            "fd12:3456::/32",
+            "::ffff:10.0.0.0/104",
+            "10.1.2.3",
+        ] {
+            assert!(
+                Connector::new("https://hooks.lan", networks, None).is_ok(),
+                "{networks}"
+            );
+        }
     }
 
     fn networks(values: &[&str]) -> Vec<Network> {
