@@ -197,7 +197,36 @@ jobs:
           gh attestation verify "oci://${IMAGE%:*}@$DIGEST" --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yaml"
 
-  # The scanner runs without any write permission. The release job only downloads its output.
+  # Gates the release and the `latest` tag on the image that was actually pushed, not the CI
+  # candidate build. Findings without a fixed package version do not block: they are reviewed
+  # from the core workflow's report. The scanner runs without permissions or the Actions cache.
+  scan:
+    needs: [publish, public-pull]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      IMAGE: ${{ needs.publish.outputs.image }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - name: Name the published image by digest
+        id: pinned
+        run: printf 'ref=%s@%s\n' "${IMAGE%:*}" "$DIGEST" >> "$GITHUB_OUTPUT"
+      - name: Refuse fixed high and critical findings in the published digest
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.pinned.outputs.ref }}
+          version: v0.76.2
+          cache: 'false'
+          scanners: vuln
+          exit-code: '1'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+
+  # The scanner runs without any write permission or the Actions cache, so another workflow's
+  # cache entry cannot replace the scanner or its database. The release job only downloads its
+  # output.
   sbom:
     needs: [publish, public-pull]
     runs-on: ubuntu-latest
@@ -216,6 +245,7 @@ jobs:
           scan-type: image
           image-ref: ${{ steps.pinned.outputs.ref }}
           version: v0.76.2
+          cache: 'false'
           format: cyclonedx
           output: shortcircuit-sbom.cdx.json
       - name: Copy the frontend SBOM from the image
@@ -237,7 +267,7 @@ jobs:
           retention-days: 30
 
   release:
-    needs: [publish, public-pull, sbom]
+    needs: [publish, public-pull, scan, sbom]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
