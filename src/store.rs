@@ -141,6 +141,7 @@ pub async fn open_database_with_timeout(
         .into());
     }
     prepare_file(path)?;
+    busy::note_busy_timeout(busy_timeout);
 
     let opts = SqliteConnectOptions::new()
         .filename(path)

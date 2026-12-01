@@ -15,7 +15,7 @@ use tokio::{
     time::{self, Instant},
 };
 
-use crate::auth::AuthError;
+use crate::{auth::AuthError, store::busy::Budget};
 
 use super::{AppState, KeyCreated, Problem, access::BrowserToken, json_payload, resource_id};
 
@@ -174,8 +174,6 @@ pub(crate) async fn record_audit_details(
 /// without this they would all contend for that row.
 static AUDIT_WRITER: Mutex<()> = Mutex::const_new(());
 
-/// How long one standalone audit entry may take, including its wait for the writer and retries.
-const AUDIT_DEADLINE: Duration = Duration::from_secs(5);
 /// Attempts per entry while the database reports itself busy or locked.
 const AUDIT_ATTEMPTS: u32 = 4;
 /// The pause before the first retry; it doubles for each further retry.
@@ -183,23 +181,25 @@ const AUDIT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy)]
 struct AuditTiming {
-    deadline: Duration,
+    /// The total wait of the entry; `None` uses the bound of `store::busy`.
+    budget: Option<Budget>,
     attempts: u32,
     retry_delay: Duration,
 }
 
 impl AuditTiming {
     const DEFAULT: Self = Self {
-        deadline: AUDIT_DEADLINE,
+        budget: None,
         attempts: AUDIT_ATTEMPTS,
         retry_delay: AUDIT_RETRY_DELAY,
     };
 }
 
 /// Records an audit entry in its own statement. The entry waits for the one audit writer of the
-/// process and is retried a few times while the database is busy or locked, within
-/// [`AUDIT_DEADLINE`]. Any other error, or a database still busy at the deadline, is returned,
-/// so callers keep refusing the action.
+/// process and a connection, and is retried a few times while the database is busy or locked.
+/// All of it, including the busy timeout of each attempt, stays within the total wait of
+/// [`crate::store::busy`]: about 3 s with the default busy timeout. Any other error, or a
+/// database still busy once no attempt fits, is returned, so callers keep refusing the action.
 pub(crate) async fn audit_event(
     pool: &SqlitePool,
     action: AuditAction,
@@ -228,23 +228,28 @@ async fn write_audit(
     object_id: Option<i64>,
     outcome: AuditOutcome,
 ) -> Result<(), sqlx::Error> {
-    let deadline = Instant::now() + timing.deadline;
-    let _turn = time::timeout_at(deadline, writer.lock())
+    let budget = timing.budget.unwrap_or_else(Budget::start);
+    let _turn = time::timeout_at(budget.turn_deadline(), writer.lock())
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)?;
     let mut delay = timing.retry_delay;
     let mut attempt = 1;
+    let mut longest = Duration::ZERO;
     loop {
+        let started = Instant::now();
         let result = async {
-            let mut connection = pool.acquire().await?;
+            let mut connection = time::timeout_at(budget.turn_deadline(), pool.acquire())
+                .await
+                .map_err(|_| sqlx::Error::PoolTimedOut)??;
             record_audit(&mut connection, action, actor, object_id, outcome).await
         }
         .await;
+        longest = longest.max(started.elapsed());
         match result {
             Err(error)
                 if attempt < timing.attempts
                     && is_contention(&error)
-                    && Instant::now() + delay < deadline =>
+                    && budget.fits(delay, longest) =>
             {
                 time::sleep(delay).await;
                 delay = delay.saturating_mul(2);
@@ -629,10 +634,17 @@ mod tests {
         for _ in 0..8 {
             let (pool, writer) = (pool.clone(), writer.clone());
             requests.spawn(async move {
+                let timing = AuditTiming {
+                    budget: Some(Budget::new(
+                        crate::store::busy::MAX_WAIT,
+                        Duration::from_millis(20),
+                    )),
+                    ..AuditTiming::DEFAULT
+                };
                 write_audit(
                     &pool,
                     &writer,
-                    AuditTiming::DEFAULT,
+                    timing,
                     AuditAction::OperationsSettingsUpdate,
                     AuditActor::Admin,
                     None,
@@ -655,7 +667,10 @@ mod tests {
             .await
             .unwrap();
         let timing = AuditTiming {
-            deadline: Duration::from_millis(300),
+            budget: Some(Budget::new(
+                Duration::from_millis(300),
+                Duration::from_millis(20),
+            )),
             ..AuditTiming::DEFAULT
         };
         let started = Instant::now();
@@ -674,6 +689,33 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         sqlx::query("ROLLBACK").execute(&mut *holder).await.unwrap();
         assert_eq!(rejected_count(&pool).await, 0);
+
+        // Each attempt waits the whole busy timeout, and the entry still gives up within its
+        // total wait, counting the wait for the writer.
+        let (_directory, pool, mut holder) = contended_database(Duration::from_millis(400)).await;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let total = Duration::from_secs(1);
+        let timing = AuditTiming {
+            budget: Some(Budget::new(total, Duration::from_millis(400))),
+            ..AuditTiming::DEFAULT
+        };
+        let started = Instant::now();
+        let result = write_audit(
+            &pool,
+            &Mutex::new(()),
+            timing,
+            AuditAction::OperationsSettingsUpdate,
+            AuditActor::Admin,
+            None,
+            AuditOutcome::Rejected,
+        )
+        .await;
+        assert!(result.as_ref().is_err_and(is_contention), "{result:?}");
+        assert!(started.elapsed() <= total, "{:?}", started.elapsed());
+        sqlx::query("ROLLBACK").execute(&mut *holder).await.unwrap();
 
         // An error other than contention is not retried.
         sqlx::query("DROP TABLE admin_audit")
