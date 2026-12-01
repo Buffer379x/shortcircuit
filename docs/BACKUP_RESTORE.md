@@ -47,9 +47,9 @@ The browser upload runs all checks, and for an older backup the upgrade, on a te
 
 ## Rolling back an upgrade
 
-An older image cannot open a volume that a newer image migrated, and it refuses backups from the newer schema. Changing **Repository** back to the old image is therefore not a rollback after a schema change. This applies to 0.9.0, which adds migrations after schema 24, so 0.8 images refuse its volume and its backups.
+An older image cannot open a volume that a newer image migrated, and it refuses backups from the newer schema. Changing **Repository** back to the old image is therefore not a rollback after a schema change. This applies to 1.0.0, which adds migration 30, so 0.9.0 previews (schema 29) and 0.8 images (schema 24) refuse its volume and its backups.
 
-Roll back with the pre-upgrade snapshot instead. The first start of 0.9.0 writes a schema 24 snapshot to `/data/backups/pre-upgrade`. Copy it, or the backup you downloaded before the upgrade, and restore it with the 0.8 image into a separate data volume. Then start the 0.8 image on that volume and verify it. Links, analytics, and settings changed after the upgrade exist only in the upgraded volume, so keep that volume until the cause is understood. [Release verification](RELEASE_VERIFICATION.md#rollback)
+Roll back with the pre-upgrade snapshot instead. The first start of 1.0.0 writes a snapshot of the previous schema to `/data/backups/pre-upgrade`. Copy it, or the backup you downloaded before the upgrade, and restore it with the previous image into a separate data volume. Then start the previous image on that volume and verify it. Links, analytics, and settings changed after the upgrade exist only in the upgraded volume, so keep that volume until the cause is understood. [Release verification](RELEASE_VERIFICATION.md#rollback)
 
 Restore and temporary files share the data volume. The image sets `SQLITE_TMPDIR=/data/tmp`, because the root filesystem is read-only and SQLite needs a writable directory for sorts, multi-row writes, and `VACUUM`. Keep free space of at least three times the database size. The diagnostics page warns below that.
 

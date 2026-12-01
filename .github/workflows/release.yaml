@@ -30,7 +30,7 @@ jobs:
       contents: read
     env:
       RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
-      VERSION: 0.9.0-preview.3
+      VERSION: 1.0.0
     outputs:
       version: ${{ steps.version.outputs.version }}
       image: ${{ steps.version.outputs.image }}
@@ -39,14 +39,14 @@ jobs:
         with:
           ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
-      - name: Select the preview version from the template
+      - name: Select the release version from the template
         id: version
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           image=$(python3 -c 'from xml.etree import ElementTree; print(ElementTree.parse("unraid/shortcircuit.xml").findtext("Repository"))')
           if [[ "$image" != "ghcr.io/buffer379x/shortcircuit:$VERSION" ]]; then
-            echo "The Unraid template does not match the approved preview image." >&2
+            echo "The Unraid template does not match the approved image." >&2
             exit 1
           fi
           if gh api --silent "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" 2> "$RUNNER_TEMP/release-check"; then
@@ -74,7 +74,7 @@ jobs:
       RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
       VERSION: ${{ needs.plan.outputs.version }}
       IMAGE: ${{ needs.plan.outputs.image }}
-      # The published 0.8.0-preview.3 image: the schema 24 to 29 upgrade path. CI covers the upgrade from 0.9.0-preview.2.
+      # The published 0.8.0-preview.3 image: the schema 24 to 30 upgrade path. CI covers the upgrade from 0.9.0-preview.3.
       PREVIOUS_IMAGE: ghcr.io/buffer379x/shortcircuit@sha256:5e023edc6245ef520b1e42bab8de6b275a53343a2ca0d30f77622b7caa58395d
     outputs:
       version: ${{ needs.plan.outputs.version }}
@@ -251,13 +251,17 @@ jobs:
         with:
           name: release-sbom
           path: ${{ runner.temp }}/release-sbom
-      - name: Publish the GitHub prerelease and Unraid template
+      - name: Publish the GitHub release and Unraid template
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           notes="$RUNNER_TEMP/release-notes.md"
           {
-            printf 'Development preview for Unraid Docker Manager on linux/amd64.\n\n'
+            if [[ "$VERSION" == *-* ]]; then
+              printf 'Development preview for Unraid Docker Manager on linux/amd64.\n\n'
+            else
+              printf 'Release for Unraid Docker Manager on linux/amd64.\n\n'
+            fi
             printf -- '- Image `%s`\n- Digest `%s@%s`\n' "$IMAGE" "${IMAGE%:*}" "$DIGEST"
             printf -- '- Verify: `gh attestation verify oci://%s@%s --repo %s`\n' "${IMAGE%:*}" "$DIGEST" "$GITHUB_REPOSITORY"
             printf '\n## Changes\n'
@@ -269,8 +273,15 @@ jobs:
           grep -Fx "${IMAGE%:*}@$DIGEST" "$sboms/image-digest.txt"
           test -s "$sboms/shortcircuit-sbom.cdx.json"
           test -s "$sboms/frontend-sbom.cdx.json"
+          # A version with a SemVer prerelease suffix is published as a prerelease; any other
+          # version becomes the latest release.
+          if [[ "$VERSION" == *-* ]]; then
+            channel=(--prerelease --latest=false)
+          else
+            channel=(--latest)
+          fi
           gh release create "v$VERSION" "$RUNNER_TEMP/my-shortcircuit.xml" \
             "$sboms/image-digest.txt" "$sboms/shortcircuit-sbom.cdx.json" \
             "$sboms/frontend-sbom.cdx.json" \
-            --target "$RELEASE_SHA" --prerelease --latest=false \
+            --target "$RELEASE_SHA" "${channel[@]}" \
             --title "ShortCircuit $VERSION" --notes-file "$notes"

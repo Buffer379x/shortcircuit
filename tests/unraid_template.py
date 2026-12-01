@@ -24,7 +24,7 @@ class UnraidTemplate(unittest.TestCase):
         self.assertEqual(template.findtext("Network"), "bridge")
         self.assertEqual(template.findtext("Privileged"), "false")
         version = (ROOT / "Dockerfile").read_text().split('org.opencontainers.image.version="')[1].split('"')[0]
-        self.assertRegex(version, r"^\d+\.\d+\.\d+-preview\.[1-9][0-9]*$")
+        self.assertRegex(version, r"^\d+\.\d+\.\d+(-(preview|rc)\.[1-9][0-9]*)?$")
         self.assertEqual(template.findtext("Repository"), f"ghcr.io/buffer379x/shortcircuit:{version}")
         self.assertEqual(tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"], version)
         self.assertEqual(json.loads((ROOT / "frontend" / "package.json").read_text())["version"], version)
