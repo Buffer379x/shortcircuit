@@ -689,7 +689,8 @@ async fn new_and_rotated_keys_have_a_bounded_lifetime_and_older_keys_keep_workin
     let app = App::start().await;
     let owner = app.setup().await;
     let now = app.now().await;
-    // Without an expiry, a key expires after 90 days.
+    // Without an expiry, a key expires after 90 days, counted from the moment of the request.
+    let before = app.now().await;
     let default = body(
         app.create_key(
             &owner,
@@ -698,9 +699,10 @@ async fn new_and_rotated_keys_have_a_bounded_lifetime_and_older_keys_keep_workin
         .await,
     )
     .await;
+    let after = app.now().await;
     let expires = default["key"]["expires_at"].as_i64().unwrap();
     assert!(
-        (now + 90 * DAY..=now + 90 * DAY + 5).contains(&expires),
+        (before + 90 * DAY..=after + 90 * DAY).contains(&expires),
         "{expires}"
     );
     for (expires_at, status) in [
@@ -742,6 +744,7 @@ async fn new_and_rotated_keys_have_a_bounded_lifetime_and_older_keys_keep_workin
             .any(|key| key["id"] == legacy.key.id && key["expires_at"].is_null())
     );
     // Rotating it gives the replacement the maximum lifetime.
+    let before = app.now().await;
     let rotated = app
         .call(
             &owner,
@@ -751,10 +754,11 @@ async fn new_and_rotated_keys_have_a_bounded_lifetime_and_older_keys_keep_workin
         )
         .await;
     assert_eq!(rotated.status(), StatusCode::CREATED);
+    let after = app.now().await;
     let rotated = body(rotated).await;
     let expires = rotated["key"]["expires_at"].as_i64().unwrap();
     assert!(
-        (now + 366 * DAY..=now + 366 * DAY + 5).contains(&expires),
+        (before + 366 * DAY..=after + 366 * DAY).contains(&expires),
         "{expires}"
     );
 }
