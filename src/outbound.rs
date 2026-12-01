@@ -57,6 +57,9 @@ const MAX_LOOKUPS: usize = 4;
 /// pool, but they cannot keep a notification from being sent.
 const DELIVERY_RESERVE: usize = 1;
 const MAX_DENY_NETWORKS: usize = 64;
+/// How often the networks of the container's own interfaces and gateways are read again, so a
+/// network attached while the process runs is refused soon after.
+const LOCAL_REFRESH: Duration = Duration::from_secs(60);
 /// The connector may only pin ranges inside RFC 1918, RFC 6598 (shared address space), and
 /// unique local IPv6 addresses.
 const CONNECTOR_RANGES: [&str; 5] = [
@@ -509,6 +512,7 @@ impl Fetcher {
     /// A client restricted to validated public addresses on port 80 or 443.
     async fn pinned_client(&self, url: &Url, lane: Lane) -> Result<Client, Failure> {
         let port = url.port_or_known_default().ok_or(Failure::Blocked)?;
+        self.0.deny.refresh().await;
         let builder = base_builder();
         let literal = match url.host().ok_or(Failure::Blocked)? {
             Host::Ipv4(ip) => IpAddr::V4(ip),
@@ -636,37 +640,200 @@ impl Reach {
 
 /// Networks that outgoing requests never reach, on top of the built-in public address policy:
 /// the operator's `OUTBOUND_DENY_NETWORKS` and the networks of the container's own interfaces
-/// and its default gateways.
+/// and its default gateways. Clones share the local networks and their refresh.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DenyList {
     configured: Vec<Network>,
-    local: Vec<Network>,
+    local: Arc<LocalNetworks>,
+}
+
+/// Reads the local networks, or `None` when they cannot be read.
+type LocalSource = dyn Fn() -> Option<Vec<Network>> + Send + Sync;
+
+/// The automatically denied networks, read again at most once per `interval` before an outgoing
+/// request. One request does the read on a blocking thread while the others use the current
+/// list, and a read that fails or finds no network keeps the last known list.
+struct LocalNetworks {
+    /// The list, when it was last read, and whether that read failed.
+    current: Mutex<(Arc<Vec<Network>>, Instant, bool)>,
+    refreshing: std::sync::atomic::AtomicBool,
+    interval: Duration,
+    source: Option<Arc<LocalSource>>,
+}
+
+impl Default for LocalNetworks {
+    fn default() -> Self {
+        Self::fixed(Vec::new())
+    }
+}
+
+impl std::fmt::Debug for LocalNetworks {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_list()
+            .entries(self.networks().iter())
+            .finish()
+    }
+}
+
+impl LocalNetworks {
+    /// A list that never changes.
+    fn fixed(networks: Vec<Network>) -> Self {
+        Self {
+            current: Mutex::new((Arc::new(networks), Instant::now(), false)),
+            refreshing: std::sync::atomic::AtomicBool::new(false),
+            interval: LOCAL_REFRESH,
+            source: None,
+        }
+    }
+
+    fn refreshed(networks: Vec<Network>, interval: Duration, source: Arc<LocalSource>) -> Self {
+        Self {
+            interval,
+            source: Some(source),
+            ..Self::fixed(networks)
+        }
+    }
+
+    fn networks(&self) -> Arc<Vec<Network>> {
+        Arc::clone(
+            &self
+                .current
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .0,
+        )
+    }
+
+    /// Reads the networks again if the interval has passed and no other request is reading them.
+    async fn refresh(&self) {
+        use std::sync::atomic::Ordering;
+        let Some(source) = &self.source else {
+            return;
+        };
+        let due = self
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .elapsed()
+            >= self.interval;
+        if !due || self.refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Cleared also when the request is cancelled during the read.
+        struct Reading<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Reading<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reading = Reading(&self.refreshing);
+        let source = Arc::clone(source);
+        let read = tokio::task::spawn_blocking(move || source())
+            .await
+            .ok()
+            .flatten();
+        self.apply(read);
+    }
+
+    fn apply(&self, read: Option<Vec<Network>>) {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        current.1 = Instant::now();
+        match read {
+            Some(networks) if !networks.is_empty() => {
+                if describe_networks(&networks) != describe_networks(&current.0) {
+                    tracing::info!(
+                        local = %describe_networks(&networks),
+                        "the local networks that outbound requests deny changed"
+                    );
+                }
+                current.0 = Arc::new(networks);
+                current.2 = false;
+            }
+            // Logged once until a read succeeds again.
+            _ if !current.2 => {
+                current.2 = true;
+                tracing::warn!("could not read the local networks; keeping the last known list");
+            }
+            _ => {}
+        }
+    }
 }
 
 impl DenyList {
+    /// A deny list whose local networks never change, for unit tests.
+    #[cfg(test)]
     pub(crate) fn new(configured: Vec<Network>, local: Vec<Network>) -> Self {
-        Self { configured, local }
+        Self {
+            configured,
+            local: Arc::new(LocalNetworks::fixed(local)),
+        }
     }
 
-    /// Parses `OUTBOUND_DENY_NETWORKS` and adds the local networks of this system.
+    /// A deny list whose local networks come from `source`, read again every `interval`.
+    fn refreshed(
+        configured: Vec<Network>,
+        local: Vec<Network>,
+        interval: Duration,
+        source: Arc<LocalSource>,
+    ) -> Self {
+        Self {
+            configured,
+            local: Arc::new(LocalNetworks::refreshed(local, interval, source)),
+        }
+    }
+
+    /// Brings the local networks up to date when they are due to be read again.
+    async fn refresh(&self) {
+        self.local.refresh().await;
+    }
+
+    /// Parses `OUTBOUND_DENY_NETWORKS` and adds the local networks of this system, which are
+    /// read again every `LOCAL_REFRESH`. The log lists the automatically denied networks, so an
+    /// operator can see why a destination in a network of the host is refused; they are
+    /// interface and gateway prefixes, not secrets.
     pub(crate) fn from_env(value: Option<&str>) -> Result<Self, String> {
         let configured = parse_deny_networks(value.unwrap_or_default())?;
         let local = local_networks();
         tracing::info!(
             configured = configured.len(),
-            local = local.len(),
+            local = %describe_networks(&local),
             "outbound requests deny the configured and local networks"
         );
-        Ok(Self::new(configured, local))
+        Ok(Self::refreshed(
+            configured,
+            local,
+            LOCAL_REFRESH,
+            Arc::new(read_local_networks),
+        ))
     }
 
     fn denies(&self, ip: IpAddr) -> bool {
-        self.denies_configured(ip) || self.local.iter().any(|network| network.contains(ip))
+        self.denies_configured(ip)
+            || self
+                .local
+                .networks()
+                .iter()
+                .any(|network| network.contains(ip))
     }
 
     fn denies_configured(&self, ip: IpAddr) -> bool {
         self.configured.iter().any(|network| network.contains(ip))
     }
+}
+
+/// Networks in CIDR notation, separated by commas, each once and in order.
+fn describe_networks(networks: &[Network]) -> String {
+    let mut listed: Vec<String> = Vec::with_capacity(networks.len());
+    for network in networks {
+        let (address, prefix) = network.base();
+        let entry = format!("{address}/{prefix}");
+        if !listed.contains(&entry) {
+            listed.push(entry);
+        }
+    }
+    listed.join(", ")
 }
 
 fn parse_deny_networks(value: &str) -> Result<Vec<Network>, String> {
@@ -688,10 +855,35 @@ fn parse_deny_networks(value: &str) -> Result<Vec<Network>, String> {
 /// container sees only its own network namespace. Unreadable files add nothing.
 fn local_networks() -> Vec<Network> {
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-    let mut networks = ipv4_routes(&read("/proc/net/route"));
-    networks.extend(ipv4_addresses(&read("/proc/net/fib_trie")));
-    networks.extend(ipv6_addresses(&read("/proc/net/if_inet6")));
-    networks.extend(ipv6_gateways(&read("/proc/net/ipv6_route")));
+    parse_local_networks(
+        &read("/proc/net/route"),
+        &read("/proc/net/fib_trie"),
+        &read("/proc/net/if_inet6"),
+        &read("/proc/net/ipv6_route"),
+    )
+}
+
+/// The local networks for a refresh, or `None` if a file that exists cannot be read. The IPv6
+/// files are missing without IPv6, which is not a failure.
+fn read_local_networks() -> Option<Vec<Network>> {
+    let read = |path: &str, optional: bool| match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if optional && error.kind() == io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    };
+    Some(parse_local_networks(
+        &read("/proc/net/route", false)?,
+        &read("/proc/net/fib_trie", false)?,
+        &read("/proc/net/if_inet6", true)?,
+        &read("/proc/net/ipv6_route", true)?,
+    ))
+}
+
+fn parse_local_networks(route: &str, trie: &str, inet6: &str, route6: &str) -> Vec<Network> {
+    let mut networks = ipv4_routes(route);
+    networks.extend(ipv4_addresses(trie));
+    networks.extend(ipv6_addresses(inet6));
+    networks.extend(ipv6_gateways(route6));
     networks
 }
 
@@ -2203,6 +2395,91 @@ mod tests {
         assert_eq!(gateways, [("2001:db9:1:2::1".parse().unwrap(), 128)]);
         // The live system adds only well-formed networks; reading it never fails.
         let _ = local_networks();
+    }
+
+    #[tokio::test]
+    async fn local_networks_are_read_again_and_a_failed_read_keeps_the_last_list() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let answers: Arc<Mutex<Vec<Option<Vec<Network>>>>> = Arc::new(Mutex::new(vec![
+            Some(networks(&["198.51.7.0/24"])),
+            None,
+            Some(Vec::new()),
+            Some(networks(&["203.0.114.0/24"])),
+        ]));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let source = {
+            let (answers, reads) = (answers.clone(), reads.clone());
+            move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                answers.lock().unwrap().remove(0)
+            }
+        };
+        let deny = DenyList::refreshed(
+            Vec::new(),
+            networks(&["172.17.0.0/16"]),
+            Duration::ZERO,
+            Arc::new(source),
+        );
+        let fetcher = Fetcher::with_resolver(deny.clone(), answering(&["198.51.7.9:80"]));
+        let attached: IpAddr = "198.51.7.9".parse().unwrap();
+        assert!(!deny.denies(attached));
+        // A network attached after startup is refused after the next read, which every clone of
+        // the list shares.
+        assert_eq!(
+            fetcher.probe("http://site.example/", None).await.err(),
+            Some(Failure::Blocked)
+        );
+        assert!(deny.denies(attached));
+        assert!(!deny.denies("172.17.0.5".parse().unwrap()));
+        // A failed read and a read without any network keep the last known list.
+        deny.refresh().await;
+        deny.refresh().await;
+        assert!(deny.denies(attached));
+        deny.refresh().await;
+        assert!(!deny.denies(attached));
+        assert!(deny.denies("203.0.114.5".parse().unwrap()));
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+
+        // Within the interval nothing is read again, however many requests check it.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = {
+            let reads = reads.clone();
+            move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Some(networks(&["198.51.7.0/24"]))
+            }
+        };
+        let deny = DenyList::refreshed(
+            Vec::new(),
+            networks(&["172.17.0.0/16"]),
+            LOCAL_REFRESH,
+            Arc::new(counted),
+        );
+        for _ in 0..10 {
+            deny.refresh().await;
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        deny.local.current.lock().unwrap().1 -= LOCAL_REFRESH;
+        tokio::join!(deny.refresh(), deny.refresh());
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(deny.denies(attached));
+        // The live system's files can be read for a refresh.
+        let _ = read_local_networks();
+    }
+
+    #[test]
+    fn the_startup_log_lists_the_denied_local_networks() {
+        let local = networks(&[
+            "172.17.0.0/16",
+            "172.17.0.1/32",
+            "172.17.0.0/16",
+            "2001:db9:1:2::/64",
+        ]);
+        assert_eq!(
+            describe_networks(&local),
+            "172.17.0.0/16, 172.17.0.1/32, 2001:db9:1:2::/64"
+        );
+        assert_eq!(describe_networks(&[]), "");
     }
 
     #[test]
