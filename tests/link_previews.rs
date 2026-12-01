@@ -437,3 +437,77 @@ async fn refreshing_queues_a_new_fetch_only_while_previews_are_on() {
     assert_eq!(body(response).await["preview"], Value::Null);
     assert_eq!(app.preview_status(1).await.as_deref(), Some("pending"));
 }
+
+#[tokio::test]
+async fn destinations_set_by_api_keys_wait_for_a_browser_session_before_any_fetch() {
+    let app = App::start(&[
+        ("TITLE_LOOKUP_ENABLED", "true"),
+        ("PREVIEW_IMAGES_ENABLED", "true"),
+    ])
+    .await;
+    let held = |id: i64| {
+        let pool = app.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM link_preview_holds WHERE link_id = ?)",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let writer = app.key(&["write"], None).await;
+    let headers = [("authorization", writer.as_str()), ("origin", ORIGIN)];
+    let response = send(
+        &app.admin,
+        Method::POST,
+        "/api/v1/links",
+        &headers,
+        Some(
+            json!({"host": "go.example", "slug": "from-key", "target": "https://example.test/key"}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created = body(response).await["id"].as_i64().unwrap();
+    assert!(held(created).await);
+    assert_eq!(app.preview_status(created).await, None);
+
+    // A key that changes a destination holds that link and drops its queued fetch.
+    let response = send(
+        &app.admin,
+        Method::PATCH,
+        "/api/v1/links/1",
+        &headers,
+        Some(json!({"target": "https://example.test/changed"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(held(1).await);
+    assert_eq!(app.preview_status(1).await, None);
+
+    // A browser session releases the hold by refreshing or by changing the destination.
+    let response = app
+        .call(
+            Method::POST,
+            &format!("/api/v1/links/{created}/preview/refresh"),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(!held(created).await);
+    assert_eq!(
+        app.preview_status(created).await.as_deref(),
+        Some("pending")
+    );
+    let response = app
+        .call(
+            Method::PATCH,
+            "/api/v1/links/1",
+            Some(json!({"target": "https://example.test/article"})),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!held(1).await);
+}

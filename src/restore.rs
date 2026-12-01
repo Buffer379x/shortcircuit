@@ -1197,7 +1197,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let migrator = crate::store::migrator();
         let mut schemas = Schemas::new(directory.path(), migrator).await.unwrap();
-        for version in MIN_RESTORE_SCHEMA..=current_version() {
+        // Every embedded schema version. Versions need not be contiguous.
+        let versions: Vec<i64> = migrator
+            .iter()
+            .map(|migration| migration.version)
+            .filter(|version| *version >= MIN_RESTORE_SCHEMA)
+            .collect();
+        assert_eq!(versions.last().copied(), Some(current_version()));
+        for version in versions {
             let snapshot = snapshot_at(directory.path(), version, "restored").await;
             let original = fs::read(&snapshot).unwrap();
             let (found, created_at) = validate_snapshot(&snapshot, &mut schemas).await.unwrap();

@@ -436,6 +436,7 @@ mod tests {
                 tags: Vec::new(),
             },
             None,
+            &Actor::Admin("test".to_owned()),
         )
         .await
         .unwrap()

@@ -193,7 +193,7 @@ async fn create_link(
     };
     if let Some(slug) = input.slug {
         draft.slug = slug;
-        let link = store::insert_link(&state.pool, &draft, protection.as_ref())
+        let link = store::insert_link(&state.pool, &draft, protection.as_ref(), &access.actor)
             .await
             .map_err(|_| Problem::unavailable())?
             .ok_or(Problem(StatusCode::CONFLICT, "slug_in_use"))?;
@@ -201,9 +201,10 @@ async fn create_link(
     }
     for _ in 0..MAX_CODE_ATTEMPTS {
         draft.slug = random_slug(state.app.config.shortcode_length)?;
-        if let Some(link) = store::insert_link(&state.pool, &draft, protection.as_ref())
-            .await
-            .map_err(|_| Problem::unavailable())?
+        if let Some(link) =
+            store::insert_link(&state.pool, &draft, protection.as_ref(), &access.actor)
+                .await
+                .map_err(|_| Problem::unavailable())?
         {
             return Ok((StatusCode::CREATED, Json(link)));
         }

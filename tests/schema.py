@@ -465,6 +465,31 @@ class LinkSchemaTests(unittest.TestCase):
         db.execute("DELETE FROM links WHERE id = 2")
         self.assertEqual(db.execute("SELECT count(*) FROM link_previews").fetchone(), (0,))
 
+    def test_preview_holds_keep_existing_links_and_follow_the_link(self):
+        # Schema 34: holds start empty, so existing links keep automatic previews; one row per link.
+        holds = MIGRATION.with_name("0034_link_preview_holds.sql")
+        self.assertTrue(holds.is_file(), "expected a versioned preview hold migration")
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("PRAGMA foreign_keys = ON")
+        for migration in sorted(MIGRATION.parent.glob("*.sql")):
+            if migration < holds:
+                db.executescript(migration.read_text())
+        self.insert(db, "go.example", "one")
+        self.insert(db, "go.example", "two")
+        db.executescript(holds.read_text())
+        self.assertEqual(db.execute("SELECT count(*) FROM link_preview_holds").fetchone(), (0,))
+        db.execute("INSERT INTO link_preview_holds (link_id) VALUES (1)")
+        for statement in [
+            "INSERT INTO link_preview_holds (link_id) VALUES (1)",
+            "INSERT INTO link_preview_holds (link_id) VALUES (9)",
+            "INSERT INTO link_preview_holds (link_id) VALUES ('one')",
+        ]:
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
+                db.execute(statement)
+        db.execute("DELETE FROM links WHERE id = 1")
+        self.assertEqual(db.execute("SELECT count(*) FROM link_preview_holds").fetchone(), (0,))
+
 
     def audit_retention_database(self):
         retention = MIGRATION.with_name("0030_audit_retention.sql")
