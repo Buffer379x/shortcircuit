@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
+    fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -146,6 +147,38 @@ fn peer(request: &Request) -> IpAddr {
 
 const PROXY_ERROR: &str =
     "TRUSTED_PROXIES must contain IP addresses or CIDR networks with nonzero prefixes";
+
+/// Charges requests that never reach the router, because the HTTP parser refused their head, to
+/// an unauthenticated budget, as malformed credentials are. A trusted proxy is never charged
+/// itself: its forwarding header was not read, so such requests share the unattributable budget.
+#[derive(Clone)]
+pub struct MalformedRequests {
+    limiter: Arc<AttemptLimiter>,
+    proxies: TrustedProxies,
+}
+
+impl MalformedRequests {
+    pub(crate) fn new(limiter: Arc<AttemptLimiter>, proxies: TrustedProxies) -> Self {
+        Self { limiter, proxies }
+    }
+
+    pub(crate) fn charge(&self, peer: IpAddr) {
+        let address = peer.to_canonical();
+        let key = if self.proxies.contains(address) {
+            ClientKey::Unattributable
+        } else {
+            ClientKey::address(address)
+        };
+        // The response is already the parser's `400`; the charge only counts.
+        let _ = self.limiter.allow(key);
+    }
+}
+
+impl fmt::Debug for MalformedRequests {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MalformedRequests")
+    }
+}
 
 /// IPv6 clients usually control a whole /64, so they share one budget per /64 prefix.
 pub(crate) fn budget_key(peer: IpAddr) -> IpAddr {

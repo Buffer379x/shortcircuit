@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
@@ -12,7 +14,9 @@ use crate::{
     confirmation::{Notice, notice},
     history::Actor,
     input::{normalize_host, request_host_port},
-    rate_limit::{ClientKey, RateLimit, TrustedProxies},
+    rate_limit::{
+        AttemptLimiter, ClientKey, MalformedRequests, RateLimit, Reserve, TrustedProxies,
+    },
 };
 
 use super::{AppState, Problem};
@@ -46,6 +50,15 @@ pub struct AdminConfig {
     pub(super) entry_limit: RateLimit,
     pub(super) sensitive_limit: RateLimit,
     pub(super) api_limit: RateLimit,
+    /// The budget of admin API requests without valid credentials. The listener also charges
+    /// request heads that the HTTP parser refuses to it.
+    pub(super) unauthenticated: Arc<AttemptLimiter>,
+}
+
+fn unauthenticated_budget(limit: RateLimit) -> Arc<AttemptLimiter> {
+    Arc::new(
+        AttemptLimiter::with_limit("api_unauthenticated", limit).with_reserve(Reserve::REQUESTS),
+    )
 }
 
 impl AdminConfig {
@@ -88,6 +101,7 @@ impl AdminConfig {
             entry_limit: RateLimit::PASSWORD_DEFAULT,
             sensitive_limit: RateLimit::SENSITIVE_DEFAULT,
             api_limit: RateLimit::ADMIN_DEFAULT,
+            unauthenticated: unauthenticated_budget(RateLimit::ADMIN_DEFAULT),
         })
     }
 
@@ -102,7 +116,14 @@ impl AdminConfig {
         self.entry_limit = entry_limit;
         self.sensitive_limit = sensitive_limit;
         self.api_limit = api_limit;
+        self.unauthenticated = unauthenticated_budget(api_limit);
         self
+    }
+
+    /// The charge for request heads that the admin listener's HTTP parser refuses. They count
+    /// toward the unauthenticated API budget of their client, like malformed credentials.
+    pub fn malformed_requests(&self) -> MalformedRequests {
+        MalformedRequests::new(self.unauthenticated.clone(), self.proxies.clone())
     }
 
     /// Setup and recovery: the per-client part of the sign-in budget, and a generous process

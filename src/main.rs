@@ -238,6 +238,8 @@ async fn serve() -> Result<(), AppError> {
         Err(env::VarError::NotPresent) => config,
         Err(error) => return Err(error.into()),
     };
+    // Request heads the HTTP parser refuses count toward the unauthenticated admin budget.
+    let admin_limits = admin_limits.with_malformed_requests(config.malformed_requests());
 
     let admin_socket = TcpListener::bind(admin_addr).await?;
     tracing::info!(

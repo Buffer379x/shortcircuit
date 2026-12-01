@@ -12,9 +12,10 @@ use axum::{
 };
 use serde_json::{Value, json};
 use shortcircuit::{
-    AdminConfig, AdminServices, Analytics, Auth, BootstrapKind, Monitor, Notifier, Operations,
-    OperationsEnvironment, PublicControls, PublicHosts, RateLimit, RuntimeSettings, TitleLookup,
-    TrustedProxies, admin_router, admin_router_with, open_database, public_router_with_controls,
+    AdminConfig, AdminServices, Analytics, Auth, BootstrapKind, ListenerLimits, Monitor, Notifier,
+    Operations, OperationsEnvironment, PublicControls, PublicHosts, RateLimit, RuntimeSettings,
+    TitleLookup, TrustedProxies, admin_router, admin_router_with, open_database,
+    public_router_with_controls, serve_listener,
 };
 use sqlx::SqlitePool;
 use tower::ServiceExt;
@@ -749,4 +750,54 @@ async fn neighbors_cannot_use_up_the_reserve_of_a_known_client() {
         app.login(PASSWORD, owner).await,
         StatusCode::TOO_MANY_REQUESTS
     );
+}
+
+#[tokio::test]
+async fn request_heads_the_parser_refuses_count_as_unauthenticated() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let directory = tempfile::tempdir().unwrap();
+    let pool = open_database(&directory.path().join("parser.db"))
+        .await
+        .unwrap();
+    let config = AdminConfig::new(ORIGIN, 8080)
+        .unwrap()
+        .with_access_controls(
+            TrustedProxies::NONE,
+            RateLimit::PASSWORD_DEFAULT,
+            RateLimit::SENSITIVE_DEFAULT,
+            RateLimit::new(3, 100).unwrap(),
+        );
+    let limits = ListenerLimits::new("admin", std::time::Duration::from_secs(5), 16)
+        .unwrap()
+        .with_malformed_requests(config.malformed_requests());
+    let router = admin_router(pool, PublicHosts::parse("go.example").unwrap(), config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(serve_listener(listener, router, limits, async move {
+        let _ = stopped.wait_for(|stopped| *stopped).await;
+    }));
+    let exchange = |head: &'static [u8]| async move {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(head).await.unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut response),
+        )
+        .await;
+        String::from_utf8_lossy(&response).into_owned()
+    };
+    const CONTROL: &[u8] =
+        b"GET /api/v1/auth/session HTTP/1.1\r\nHost: admin.example\r\nCookie: a\x01b\r\nConnection: close\r\n\r\n";
+    const PLAIN: &[u8] =
+        b"GET /api/v1/auth/session HTTP/1.1\r\nHost: admin.example\r\nConnection: close\r\n\r\n";
+    // The parser answers `400` itself, before any route; each one still counts.
+    for _ in 0..3 {
+        assert!(exchange(CONTROL).await.starts_with("HTTP/1.1 400"));
+    }
+    let limited = exchange(PLAIN).await;
+    assert!(limited.starts_with("HTTP/1.1 429"), "{limited}");
+    stop.send_replace(true);
+    server.await.unwrap().unwrap();
 }

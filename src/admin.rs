@@ -138,10 +138,7 @@ pub fn admin_router_with(
             "password_confirmation",
             config.sensitive_limit,
         )),
-        api_attempts: Arc::new(
-            AttemptLimiter::with_limit("api_unauthenticated", config.api_limit)
-                .with_reserve(Reserve::REQUESTS),
-        ),
+        api_attempts: config.unauthenticated.clone(),
         api_credentials: Arc::new(AttemptLimiter::with_limit(
             "api_authenticated",
             config.api_limit,

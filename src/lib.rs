@@ -44,7 +44,7 @@ pub use http::{
 pub use input::PublicHosts;
 pub use monitor::Monitor;
 pub use notifications::Notifier;
-pub use rate_limit::{RateLimit, TrustedProxies};
+pub use rate_limit::{MalformedRequests, RateLimit, TrustedProxies};
 pub use restore::{apply_pending_restore, data_lock, restore_snapshot};
 pub use runtime_settings::{OperationsEnvironment, RuntimeSettings};
 pub use server::{
