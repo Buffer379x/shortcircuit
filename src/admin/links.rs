@@ -192,6 +192,9 @@ async fn create_link(
         None => None,
     };
     if let Some(slug) = input.slug {
+        if domains::destination_loops(&draft.host, &slug, false, &draft.target) {
+            return Err(redirect_loop());
+        }
         draft.slug = slug;
         let link = store::insert_link(&state.pool, &draft, protection.as_ref(), &access.actor)
             .await
@@ -201,6 +204,9 @@ async fn create_link(
     }
     for _ in 0..MAX_CODE_ATTEMPTS {
         draft.slug = random_slug(state.app.config.shortcode_length)?;
+        if domains::destination_loops(&draft.host, &draft.slug, false, &draft.target) {
+            continue;
+        }
         if let Some(link) =
             store::insert_link(&state.pool, &draft, protection.as_ref(), &access.actor)
                 .await
@@ -235,6 +241,11 @@ pub(super) async fn require_permitted<'a>(
 
 fn forbidden() -> Problem {
     Problem(StatusCode::FORBIDDEN, "insufficient_scope")
+}
+
+/// A destination that would redirect back to the same short link.
+fn redirect_loop() -> Problem {
+    Problem::invalid("redirect_loop")
 }
 
 fn title(value: String) -> Result<String, Problem> {
@@ -399,16 +410,22 @@ async fn update_link(
         // Read within the caller's host scope, so a host-bound key learns nothing about
         // links on other hosts. An invisible link is reported as not found.
         let hosts = access.allowed_hosts(&state, false).await?;
-        let mut query =
-            sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT target FROM links WHERE id = ");
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT links.target, links.host, links.slug, COALESCE(policy.forward_path, 0)
+             FROM links LEFT JOIN link_redirect_policies AS policy ON policy.link_id = links.id
+             WHERE links.id = ",
+        );
         query.push_bind(id);
         store::push_host_scope(&mut query, &hosts);
-        let current: String = query
-            .build_query_scalar()
+        let (current, host, slug, forward_path): (String, String, String, bool) = query
+            .build_query_as()
             .fetch_optional(&state.pool)
             .await
             .map_err(|_| Problem::unavailable())?
             .ok_or(Problem(StatusCode::NOT_FOUND, "not_found"))?;
+        if domains::destination_loops(&host, &slug, forward_path, target) {
+            return Err(redirect_loop());
+        }
         let unchanged = [current.as_str()];
         require_permitted(&state.pool, [target], &unchanged).await?;
     }

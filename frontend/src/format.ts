@@ -42,6 +42,7 @@ const problemMessages = new Map<string, Message>([
   ['invalid_redirect_rule', 'invalidRedirectRule'],
   ['invalid_target', 'invalidTarget'],
   ['destination_not_allowed', 'destinationNotAllowed'],
+  ['redirect_loop', 'redirectLoop'],
   ['invalid_destination_rule', 'invalidDestinationRule'],
   ['duplicate_destination_rule', 'duplicateDestinationRule'],
   ['too_many_destination_rules', 'tooManyDestinationRules'],

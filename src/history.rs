@@ -347,6 +347,11 @@ pub(crate) async fn restore(
                     .bind(link_id)
                     .fetch_optional(&mut *transaction)
                     .await?;
+            if let Some(target) = update.target.as_deref()
+                && redirect::target_loops(&mut transaction, link_id, target).await?
+            {
+                return Err(RestoreError::Invalid("redirect_loop"));
+            }
             let unchanged: Vec<&str> = current.as_deref().into_iter().collect();
             if destinations::check_writes(&mut *transaction, update.target.as_deref(), &unchanged)
                 .await?

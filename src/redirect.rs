@@ -4,6 +4,7 @@ use url::form_urlencoded;
 
 use crate::{
     destinations::{self, Guard},
+    domains,
     history::{self, Action, Actor, Snapshot},
     input::{valid_slug, valid_target},
     store::push_host_scope,
@@ -355,6 +356,17 @@ pub(crate) async fn replace_policy_in(
     let Some(previous) = read_policy(&mut *connection, hosts, id).await? else {
         return Ok(None);
     };
+    let (host, slug, target): (String, String, String) =
+        sqlx::query_as("SELECT host, slug, target FROM links WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *connection)
+            .await?;
+    if std::iter::once(target.as_str())
+        .chain(policy.rules.iter().map(|rule| rule.target.as_str()))
+        .any(|target| domains::destination_loops(&host, &slug, policy.forward_path, target))
+    {
+        return Err(PolicyError::Invalid("redirect_loop"));
+    }
     policy.noindex = policy.noindex.or(previous.policy.noindex);
     let saved: Vec<&str> = previous
         .policy
@@ -422,6 +434,26 @@ pub(crate) async fn replace_policy_in(
     Ok(Some(PolicyDetails {
         policy,
         visits_used: previous.visits_used,
+    }))
+}
+
+/// Whether `target` as the destination of link `id` would redirect back to the same link,
+/// given the link's saved extra-path forwarding.
+pub(crate) async fn target_loops(
+    connection: &mut SqliteConnection,
+    id: i64,
+    target: &str,
+) -> Result<bool, sqlx::Error> {
+    let link: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT links.host, links.slug, COALESCE(policy.forward_path, 0) FROM links
+         LEFT JOIN link_redirect_policies AS policy ON policy.link_id = links.id
+         WHERE links.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(connection)
+    .await?;
+    Ok(link.is_some_and(|(host, slug, forward_path)| {
+        domains::destination_loops(&host, &slug, forward_path, target)
     }))
 }
 

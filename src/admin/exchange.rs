@@ -361,6 +361,22 @@ async fn apply_import(
     let outcomes = compare_existing(&mut transaction, &input.items)
         .await
         .map_err(|_| Problem::unavailable())?;
+    // A new link may not redirect back to itself. Existing links are never changed here.
+    if let Some(row) = input
+        .items
+        .iter()
+        .zip(&outcomes)
+        .position(|(item, outcome)| {
+            *outcome == ImportOutcome::Create
+                && domains::destination_loops(&item.host, &item.slug, false, &item.target)
+        })
+    {
+        return Err(RowProblem::at(
+            Problem::invalid("redirect_loop"),
+            row + 1,
+            Some("target"),
+        ));
+    }
     // The policy check stops at the first refused destination, which is the last one yielded.
     let checked = std::sync::atomic::AtomicUsize::new(0);
     let created = input

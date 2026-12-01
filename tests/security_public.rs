@@ -333,3 +333,114 @@ async fn previews_of_other_links_behave_as_before() {
     .unwrap();
     assert!(!consumed);
 }
+
+#[tokio::test]
+async fn destinations_cannot_redirect_back_to_their_own_link() {
+    let app = App::start().await;
+    let refused = |status: StatusCode, value: &Value| {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+        assert_eq!(value["code"], "redirect_loop", "{value}");
+    };
+    for target in [
+        "https://go.example/loop",
+        "http://GO.EXAMPLE.:8443/loop?x=1#again",
+        "https://go.example/a/../loop",
+    ] {
+        let (status, value) = app
+            .api(
+                Method::POST,
+                "/api/v1/links",
+                json!({"host": "go.example", "slug": "loop", "target": target}),
+            )
+            .await;
+        refused(status, &value);
+    }
+    // The same path on another host, or a deeper path without forwarding, is a different link.
+    let id = app
+        .link("loop", "https://alt.example/loop", json!({}))
+        .await;
+    app.link("deeper", "https://go.example/deeper/page", json!({}))
+        .await;
+
+    let (status, value) = app
+        .api(
+            Method::PATCH,
+            &format!("/api/v1/links/{id}"),
+            json!({"target": "https://go.example/loop"}),
+        )
+        .await;
+    refused(status, &value);
+
+    let policy = format!("/api/v1/links/{id}/policy");
+    let (status, value) = app
+        .api(
+            Method::PATCH,
+            &policy,
+            json!({"status": 302, "rules": [{"target": "https://go.example/loop",
+                   "conditions": [{"type": "device", "value": "mobile"}]}]}),
+        )
+        .await;
+    refused(status, &value);
+    let docs = app
+        .link("docs", "https://go.example/docs/start", json!({}))
+        .await;
+    let (status, value) = app
+        .api(
+            Method::PATCH,
+            &format!("/api/v1/links/{docs}/policy"),
+            json!({"status": 302, "forward_path": true, "rules": []}),
+        )
+        .await;
+    refused(status, &value);
+
+    let (status, value) = app
+        .api(
+            Method::POST,
+            "/api/v1/exchange/links",
+            json!({"version": 1, "preview": true, "items": [
+                {"host": "go.example", "slug": "fresh", "target": "https://example.test/",
+                 "title": "", "description": "", "tags": [], "enabled": true,
+                 "analytics_enabled": true},
+                {"host": "go.example", "slug": "self", "target": "https://go.example/self",
+                 "title": "", "description": "", "tags": [], "enabled": true,
+                 "analytics_enabled": true}]}),
+        )
+        .await;
+    refused(status, &value);
+    assert_eq!(value["row"], 2);
+    assert_eq!(value["field"], "target");
+
+    // A history revision that names the link itself cannot be restored either.
+    let (status, value) = app
+        .api(
+            Method::PATCH,
+            &format!("/api/v1/links/{id}"),
+            json!({"target": "https://example.test/next"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let revision: i64 = sqlx::query_scalar(
+        "UPDATE link_history SET previous = json_set(previous, '$.value.target',
+             'https://go.example/loop')
+         WHERE link_id = ? AND action = 'metadata' RETURNING id",
+    )
+    .bind(id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let (status, value) = app
+        .api(
+            Method::POST,
+            &format!("/api/v1/links/{id}/history/{revision}/restore"),
+            json!({}),
+        )
+        .await;
+    refused(status, &value);
+
+    let unchanged: String = sqlx::query_scalar("SELECT target FROM links WHERE id = ?")
+        .bind(id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(unchanged, "https://example.test/next");
+}

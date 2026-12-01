@@ -2283,7 +2283,7 @@
             }
           },
           "422": {
-            "description": "The exchange document is invalid, references an inactive host, or contains a destination the destination policy refuses (destination_not_allowed). row and field locate the first failing item.",
+            "description": "The exchange document is invalid, references an inactive host, or contains a destination the destination policy refuses (destination_not_allowed). row and field locate the first failing item. A new link whose destination leads back to itself returns redirect_loop.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2303,7 +2303,7 @@
             }
           }
         },
-        "description": "Validate the entire page against active domains. Apply rechecks conflicts and inserts atomically. Existing links are never overwritten. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed.",
+        "description": "Validate the entire page against active domains. Apply rechecks conflicts and inserts atomically. Existing links are never overwritten. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop.",
         "parameters": [
           {
             "name": "Origin",
@@ -2486,7 +2486,7 @@
             }
           },
           "422": {
-            "description": "The exchange document is invalid, references an inactive host, or contains a destination the destination policy refuses (destination_not_allowed). row and field locate the first failing item.",
+            "description": "The exchange document is invalid, references an inactive host, or contains a destination the destination policy refuses (destination_not_allowed). row and field locate the first failing item. A new link whose destination leads back to itself returns redirect_loop.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2506,7 +2506,7 @@
             }
           }
         },
-        "description": "Preview writes no links. Apply rechecks conflicts and inserts the whole page atomically. Existing links are never overwritten. The original eight columns and an optional final description column are supported. Omitting all mapping parameters preserves native CSV behavior. Mapped CSV requires slug_column, target_column and exactly one host selection. Source column positions must be distinct. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed.",
+        "description": "Preview writes no links. Apply rechecks conflicts and inserts the whole page atomically. Existing links are never overwritten. The original eight columns and an optional final description column are supported. Omitting all mapping parameters preserves native CSV behavior. Mapped CSV requires slug_column, target_column and exactly one host selection. Source column positions must be distinct. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop.",
         "parameters": [
           {
             "name": "preview",
@@ -3269,7 +3269,7 @@
             }
           }
         },
-        "description": "Omit the host to use the first active host visible to the caller. Omit the slug to generate one. Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed.",
+        "description": "Omit the host to use the first active host visible to the caller. Omit the slug to generate one. Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop.",
         "parameters": [
           {
             "name": "Origin",
@@ -3990,7 +3990,7 @@
             }
           }
         },
-        "description": "A link's host and slug are fixed. Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed.",
+        "description": "A link's host and slug are fixed. Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop.",
         "parameters": [
           {
             "name": "Origin",
@@ -4325,7 +4325,7 @@
             }
           }
         },
-        "description": "Restores one category. Protection, visit counters, and the public link identity stay intact. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed."
+        "description": "Restores one category. Protection, visit counters, and the public link identity stay intact. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop."
       }
     },
     "/api/v1/links/{id}/organization": {
@@ -4636,7 +4636,7 @@
             }
           }
         },
-        "description": "Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed.",
+        "description": "Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop.",
         "parameters": [
           {
             "name": "Origin",
