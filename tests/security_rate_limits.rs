@@ -25,6 +25,25 @@ const PASSWORD: &str = "synthetic-owner-password";
 const RECOVERED: &str = "synthetic-recovered-password";
 const LINK_PASSWORD: &str = "synthetic-link-password";
 
+/// The limiters use fixed 60 s windows, and these tests verify Argon2 hashes dozens of times
+/// each. Run one at a time, so that host load from the others cannot stretch a test past its
+/// window.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A valid Argon2id hash with the lowest cost, for tests that verify many passwords within one
+/// window. The limiters count attempts and do not depend on the hash cost.
+fn cheap_hash(password: &str) -> String {
+    use argon2::PasswordHasher as _;
+    argon2::Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        argon2::Params::new(1024, 1, 1, None).unwrap(),
+    )
+    .hash_password_with_salt(password.as_bytes(), &[7; 16])
+    .unwrap()
+    .to_string()
+}
+
 struct Admin {
     _directory: tempfile::TempDir,
     router: Router,
@@ -119,6 +138,7 @@ fn limited(response: &Response) -> bool {
 
 #[tokio::test]
 async fn a_sign_in_flood_does_not_lock_out_the_owner_or_recovery() {
+    let _serial = SERIAL.lock().await;
     let app = admin(AdminConfig::new(ORIGIN, 8080).unwrap()).await;
     app.setup().await;
     // Without trusted proxies, everyone behind one proxy shares its budget per client.
@@ -172,6 +192,7 @@ async fn a_sign_in_flood_does_not_lock_out_the_owner_or_recovery() {
 
 #[tokio::test]
 async fn setup_and_recovery_keep_a_budget_per_client() {
+    let _serial = SERIAL.lock().await;
     let app = admin(
         AdminConfig::new(ORIGIN, 8080)
             .unwrap()
@@ -222,6 +243,7 @@ async fn setup_and_recovery_keep_a_budget_per_client() {
 
 #[tokio::test]
 async fn unauthenticated_requests_do_not_use_the_budget_of_sessions() {
+    let _serial = SERIAL.lock().await;
     let app = admin(
         AdminConfig::new(ORIGIN, 8080)
             .unwrap()
@@ -272,6 +294,7 @@ async fn unauthenticated_requests_do_not_use_the_budget_of_sessions() {
 
 #[tokio::test]
 async fn authenticated_requests_have_a_budget_per_session() {
+    let _serial = SERIAL.lock().await;
     let app = admin(
         AdminConfig::new(ORIGIN, 8080)
             .unwrap()
@@ -364,6 +387,17 @@ async fn public(controls: PublicControls, slugs: &[&str]) -> Public {
         .await;
         assert_eq!(response.status(), StatusCode::CREATED);
     }
+    // Tests here verify link and admin passwords dozens of times within one 60 s window.
+    sqlx::query("UPDATE link_protection SET password_hash = ? WHERE password_hash IS NOT NULL")
+        .bind(cheap_hash(LINK_PASSWORD))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE admin_accounts SET password_hash = ?")
+        .bind(cheap_hash(PASSWORD))
+        .execute(&pool)
+        .await
+        .unwrap();
     Public {
         _directory: directory,
         router: public_router_with_controls(pool, hosts, 8080, None, controls),
@@ -422,6 +456,7 @@ impl Public {
 
 #[tokio::test]
 async fn eight_clients_cannot_lock_every_protected_link() {
+    let _serial = SERIAL.lock().await;
     let slugs = [
         "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
     ];
@@ -454,6 +489,7 @@ async fn eight_clients_cannot_lock_every_protected_link() {
 
 #[tokio::test]
 async fn a_link_password_earns_no_known_reserve_for_other_links_or_the_admin() {
+    let _serial = SERIAL.lock().await;
     let fillers = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"];
     let slugs: Vec<&str> = ["alpha", "beta"].into_iter().chain(fillers).collect();
     let app = public(PublicControls::default(), &slugs).await;
@@ -546,6 +582,7 @@ async fn a_link_password_earns_no_known_reserve_for_other_links_or_the_admin() {
 
 #[tokio::test]
 async fn a_full_link_ceiling_still_admits_a_correct_password_from_a_fresh_client() {
+    let _serial = SERIAL.lock().await;
     let app = public(PublicControls::default(), &["alpha"]).await;
     let challenge = app.challenge("alpha").await;
     for client in 0..6 {
@@ -565,6 +602,7 @@ async fn a_full_link_ceiling_still_admits_a_correct_password_from_a_fresh_client
 
 #[tokio::test]
 async fn an_overlong_forwarding_chain_does_not_give_a_visitor_a_second_budget() {
+    let _serial = SERIAL.lock().await;
     let controls = PublicControls {
         proxies: TrustedProxies::parse("172.18.0.2").unwrap(),
         ..PublicControls::default()
@@ -605,6 +643,7 @@ async fn an_overlong_forwarding_chain_does_not_give_a_visitor_a_second_budget() 
 
 #[tokio::test]
 async fn setup_and_recovery_have_a_failure_ceiling_with_a_reserve() {
+    let _serial = SERIAL.lock().await;
     let app = admin(AdminConfig::new(ORIGIN, 8080).unwrap()).await;
     app.setup().await;
     let wrong = json!({"token": "0".repeat(64), "password": RECOVERED});
@@ -663,6 +702,7 @@ async fn setup_and_recovery_have_a_failure_ceiling_with_a_reserve() {
 
 #[tokio::test]
 async fn malformed_credentials_count_as_unauthenticated_before_routing() {
+    let _serial = SERIAL.lock().await;
     let app = admin(
         AdminConfig::new(ORIGIN, 8080)
             .unwrap()
@@ -733,6 +773,7 @@ async fn malformed_credentials_count_as_unauthenticated_before_routing() {
 /// without authentication.
 #[tokio::test]
 async fn no_mutating_api_route_outside_sign_in_accepts_anonymous_requests() {
+    let _serial = SERIAL.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("routes.db");
     let pool = open_database(&database).await.unwrap();
@@ -806,24 +847,15 @@ async fn no_mutating_api_route_outside_sign_in_accepts_anonymous_requests() {
 
 #[tokio::test]
 async fn neighbors_cannot_use_up_the_reserve_of_a_known_client() {
+    let _serial = SERIAL.lock().await;
     let app = admin(AdminConfig::new(ORIGIN, 8080).unwrap()).await;
     app.setup().await;
     // The owner signed in from this address before, so it is known.
     let owner = "198.51.100.210:40000";
     assert_eq!(app.login(PASSWORD, owner).await, StatusCode::OK);
-    // The checks below must fit in one 60 s window. A cheap hash keeps the 70 refused attempts
-    // fast in debug builds and under load; the limiter does not depend on the hash cost.
-    use argon2::PasswordHasher as _;
-    let cheap = argon2::Argon2::new(
-        argon2::Algorithm::Argon2id,
-        argon2::Version::V0x13,
-        argon2::Params::new(1024, 1, 1, None).unwrap(),
-    )
-    .hash_password_with_salt(PASSWORD.as_bytes(), &[7; 16])
-    .unwrap()
-    .to_string();
+    // The checks below must fit in one 60 s window, so the refused attempts verify a cheap hash.
     sqlx::query("UPDATE admin_accounts SET password_hash = ?")
-        .bind(&cheap)
+        .bind(cheap_hash(PASSWORD))
         .execute(&app.pool)
         .await
         .unwrap();
@@ -868,6 +900,7 @@ async fn neighbors_cannot_use_up_the_reserve_of_a_known_client() {
 
 #[tokio::test]
 async fn request_heads_the_parser_refuses_count_as_unauthenticated() {
+    let _serial = SERIAL.lock().await;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let directory = tempfile::tempdir().unwrap();
     let pool = open_database(&directory.path().join("parser.db"))
