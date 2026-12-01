@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+Security and operations hardening. Schema version 32. The first start writes a verified pre-upgrade snapshot and migrates schema 30 to 32.
+
+**Upgrade notes**
+
+- **API v1 status changes:** a wrong current password on any step-up endpoint (password change, key creation and rotation, and the password grants) now returns `403` `invalid_current_password` instead of `401`, and keeps the session; `401` now only means that the session or key is invalid. A new password equal to the current one is refused with `422` `password_unchanged`. The policy simulator needs the `read` scope instead of `write`.
+- An inactive link (paused, expired, scheduled, used up, consumed, or refused by the destination policy) now answers exactly like a missing path: GET and HEAD follow the domain's missing-path fallback, and a POST to an unknown or inactive path returns `404` instead of `405`.
+- Link previews and prefetches of visit-limited links (`Sec-Purpose` or `Purpose` with prefetch, prerender, or preview, and the unfurlers of Slack, X, Facebook, Discord, WhatsApp and Signal, Telegram, and LinkedIn) get `204` without a destination and no longer use up a visit. One-time links keep showing their confirmation page, and unlimited links redirect as before.
+- Links created by an API key, or whose destination a key changed, no longer get automatic preview images. Refresh the preview in the interface to fetch one.
+- Restores refuse snapshots whose rows break the write rules (`422` `snapshot_invalid_content`), for example a destination that is not HTTP or HTTPS or a password hash above the Argon2 cost ceiling. Backups, uploads, and restores need free space for their work plus a 64 MiB reserve and otherwise answer `507` `insufficient_storage`.
+- Health checks, title lookups, preview images, and notifications refuse the container's own networks, addresses, and gateways. List other local-but-public addresses, such as the router's WAN address, in the new optional `OUTBOUND_DENY_NETWORKS`. `NOTIFICATION_CONNECTOR_NETWORKS` accepts only RFC 1918, RFC 6598, and ULA ranges; other ranges stop the start. A webhook `Authorization` header from the container is no longer sent to a webhook URL saved in Settings for another origin.
+- Failure codes report `blocked` both for names that do not resolve and for names that resolve to a refused address; the health status of monitored links is unchanged.
+- API keys bound to a host that is missing from the configuration are refused and flagged on the Keys page until the host is configured again. Deleting the domain in the app retires its keys for good.
+- The new `key_expiring` notification warns 14 days and 1 day before a key expires and is on unless an event selection is saved. The opt-in `sign_in` event reports a sign-in from a client not seen in the last 30 days.
+- The loopback session cookie is now named after the admin port, so loopback sessions sign in once more after the upgrade. `GET /api/v1/system/backup` is deprecated in favor of a form `POST` with the CSRF token; the interface uses `POST`.
+- Visitors sending Global Privacy Control (`Sec-GPC: 1`) are not recorded while **Honor Do Not Track** is on. One client network (/24 or /48) can take at most half of the visit-detail budget per minute and per day.
+- The image no longer contains setuid or setgid programs; the console shell is unchanged. The Unraid template and `compose.yaml` limit the container to 256 processes, 65,536 open files, and rotated logs (10 MB × 3). Containers created from an older template keep their settings: add the flags to **Extra Parameters** as described in the Unraid guide. A memory limit is recommended but not set.
+- `ghcr.io/buffer379x/shortcircuit:latest` now follows each stable release.
+
+**Changes**
+
+- The analytics writer, retention, and the storage check run under supervision like the other jobs: they restart after a panic with a growing delay and raise `job_failed`. `GET /api/v1/system` reports per-job heartbeats as `background_jobs` (additive), and **System › Background jobs** flags a stale job. At shutdown the analytics writer stops on its own signal and writes its queue even while connections linger.
+- Events beyond a full analytics queue are folded into daily totals instead of being dropped. Audit entries are written one at a time and retried briefly while SQLite is busy, as are the session touch and the settings lock, so ordinary contention no longer answers `503`.
+- One shared outbound fetcher bounds all outgoing requests (4 at a time, 2 per destination host) and DNS lookups (4 at a time; a timed-out lookup keeps its slot). The destination policy applies to every redirect hop and to health checks.
+- Titles drop bidirectional and invisible format characters, and the interface isolates title direction.
+- Rate limits keep a separate reserve for clients that verified correctly in the last 30 days. Request heads that the HTTP parser refuses are charged to the unauthenticated budget.
+- Destinations that point back to their own link are refused (`422` `redirect_loop`). Host-bound reports omit links that moved to another host. Startup removes staging directories that interrupted uploads and backups left behind. The public-page sanitizer works in linear time, and pages compile off the async workers.
+- The admin interface requires Trusted Types and sends COOP and CORP `same-origin`. Logout clears the browser cache, and preview images are cached privately for 5 minutes. Built-in public pages limit `form-action` to their own form and its redirect. A shared `safeHref` helper keeps non-HTTP(S) URLs out of links in the interface.
+- Releases are gated on a Trivy scan of the published digest, and the release scanners do not use the Actions cache. Frontend packages install without lifecycle scripts. A weekly workflow runs advisory, image, and secret scans, and Dependabot proposes dependency updates.
+- API v1 additions: `background_jobs` in `GET /api/v1/system`, `POST /api/v1/system/backup`, the `key_expiring` and `sign_in` events, `host_unavailable` on keys, and the codes `password_unchanged`, `invalid_current_password`, `redirect_loop`, `snapshot_invalid_content`, and `insufficient_storage`. [API](docs/API.md) · [Security](docs/SECURITY.md) · [Threat model](docs/THREAT_MODEL.md)
+
 ## 1.0.0
 
 First stable release, with security hardening. Schema version 30. The first start writes a verified pre-upgrade snapshot and migrates the schema to 30: from 29 on a 0.9.0 preview, and through all intermediate versions on older previews.
