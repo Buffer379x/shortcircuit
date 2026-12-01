@@ -206,18 +206,25 @@ impl Monitor {
                 return;
             }
             if !self.enabled() {
+                crate::supervisor::waiting(None);
                 tokio::select! {
                     _ = stop.changed() => return,
                     Ok(()) = settings.changed() => {}
                 }
                 continue;
             }
+            crate::supervisor::run_started();
             let wait = tokio::select! {
                 result = self.run_due(&pool) => match result {
-                    Ok(wait) => wait,
+                    Ok(wait) => {
+                        crate::supervisor::run_finished(Some(wait));
+                        wait
+                    }
                     Err(_) => {
                         tracing::warn!("could not update link monitor");
-                        Duration::from_secs(60)
+                        let wait = Duration::from_secs(60);
+                        crate::supervisor::run_failed(Some(wait));
+                        wait
                     }
                 },
                 _ = stop.changed() => return,

@@ -33,7 +33,7 @@ pub use admin::{
     AdminConfig, AdminServices, Operations, admin_router, admin_router_with,
     admin_router_with_analytics,
 };
-pub use analytics::{Analytics, DroppedCounter};
+pub use analytics::{Analytics, AnalyticsJobs, DroppedCounter};
 pub use auth::{Auth, AuthError, BootstrapKind};
 pub use backup::create_snapshot;
 pub use backup_schedule::BackupSchedule;
@@ -54,7 +54,7 @@ pub use server::{
 };
 pub use store::{open_database, open_database_with_timeout};
 pub use supervisor::{
-    FIRST_RESTART_DELAY, JobReports, MAX_RESTART_DELAY, install_panic_hook, supervise,
+    FIRST_RESTART_DELAY, JobReports, Jobs, MAX_RESTART_DELAY, Supervisor, install_panic_hook,
 };
 pub use titles::TitleLookup;
 

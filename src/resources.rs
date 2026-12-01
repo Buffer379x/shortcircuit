@@ -156,11 +156,13 @@ impl CpuSampler {
         let mut started = Instant::now();
         let mut window = first;
         loop {
+            crate::supervisor::waiting(Some(window));
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|stopped| *stopped) => return,
                 () = tokio::time::sleep(window) => {}
             }
+            crate::supervisor::run_started();
             let after = read_counters_blocking().await;
             let taken = Instant::now();
             let mut cpu = compare(
@@ -175,6 +177,7 @@ impl CpuSampler {
                 .ok()
                 .map(|elapsed| elapsed.as_secs());
             *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(Sample { cpu, taken });
+            crate::supervisor::run_finished(Some(interval));
             before = after;
             started = taken;
             window = interval;

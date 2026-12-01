@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::RandomState},
+    future::Future,
     hash::BuildHasher,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -26,6 +27,7 @@ use crate::{
     input::normalize_host,
     rate_limit::ClientKey,
     resources::{self, StorageStatus},
+    supervisor,
 };
 
 const QUEUE_CAPACITY: usize = 1024;
@@ -99,9 +101,12 @@ struct Shared {
     /// holds an address.
     clients: RandomState,
     /// Daily increments of events that found the queue full, at most [`MAX_COALESCED_KEYS`].
-    coalesced: std::sync::Mutex<HashMap<Coalesced, u64>>,
+    coalesced: std::sync::Mutex<CoalescedTable>,
     /// Wakes the writer when the first increment is coalesced.
     coalesced_ready: Notify,
+    /// Makes the next batch write panic, to test supervision.
+    #[cfg(test)]
+    panic_next_write: AtomicBool,
 }
 
 impl Shared {
@@ -137,8 +142,10 @@ impl Shared {
             storage_low: AtomicBool::new(false),
             retention_behind: AtomicBool::new(false),
             clients: RandomState::new(),
-            coalesced: std::sync::Mutex::new(HashMap::new()),
+            coalesced: std::sync::Mutex::new(CoalescedTable::default()),
             coalesced_ready: Notify::new(),
+            #[cfg(test)]
+            panic_next_write: AtomicBool::new(false),
         }
     }
 
@@ -164,12 +171,15 @@ impl Shared {
             .coalesced
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if coalesced.closed {
+            return false;
+        }
         let key = event.coalesced();
-        let first = coalesced.is_empty();
-        if let Some(count) = coalesced.get_mut(&key) {
+        let first = coalesced.counts.is_empty();
+        if let Some(count) = coalesced.counts.get_mut(&key) {
             *count += 1;
-        } else if coalesced.len() < MAX_COALESCED_KEYS {
-            coalesced.insert(key, 1);
+        } else if coalesced.counts.len() < MAX_COALESCED_KEYS {
+            coalesced.counts.insert(key, 1);
         } else {
             return false;
         }
@@ -181,14 +191,21 @@ impl Shared {
     }
 
     fn take_coalesced(&self) -> Vec<(Coalesced, u64)> {
-        std::mem::take(
-            &mut *self
-                .coalesced
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
-        .into_iter()
-        .collect()
+        let mut coalesced = self
+            .coalesced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut coalesced.counts).into_iter().collect()
+    }
+
+    /// Takes the last increments when the writer stops; later events count as dropped.
+    fn close_coalesced(&self) -> Vec<(Coalesced, u64)> {
+        let mut coalesced = self
+            .coalesced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        coalesced.closed = true;
+        std::mem::take(&mut coalesced.counts).into_iter().collect()
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -329,6 +346,13 @@ impl Event {
     }
 }
 
+#[derive(Default)]
+struct CoalescedTable {
+    counts: HashMap<Coalesced, u64>,
+    /// Set once the writer has stopped.
+    closed: bool,
+}
+
 /// The daily-total key of events that found the queue full. Only the categories of the daily
 /// totals are kept; referrer, time, and client network are dropped.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -388,43 +412,129 @@ enum Change {
     Clear,
 }
 
+/// The writer's queue end, detail budget, and current batch. They outlive one writer run, so a
+/// writer restarted after a panic continues with the queued events.
+struct WriterState {
+    receiver: mpsc::Receiver<Event>,
+    budget: DetailBudget,
+    batch: Vec<Event>,
+}
+
+/// The background jobs of analytics: the queue writer, retention, and the storage check.
+#[derive(Clone)]
+pub struct AnalyticsJobs {
+    pool: SqlitePool,
+    shared: Arc<Shared>,
+    writer: Arc<Mutex<WriterState>>,
+    directory: Option<PathBuf>,
+}
+
+impl AnalyticsJobs {
+    /// One run of the queue writer. It writes batches until every `Analytics` clone is dropped
+    /// or `stop` is set. On `stop` it closes the queue, so later events count as dropped, writes
+    /// what is queued, and returns.
+    pub fn writer(&self, stop: watch::Receiver<bool>) -> impl Future<Output = ()> + Send + use<> {
+        let (pool, shared, state) = (
+            self.pool.clone(),
+            Arc::clone(&self.shared),
+            Arc::clone(&self.writer),
+        );
+        async move {
+            let mut state = state.lock_owned().await;
+            let WriterState {
+                receiver,
+                budget,
+                batch,
+            } = &mut *state;
+            // A batch left by a run that panicked could fail the same way again.
+            if !batch.is_empty() {
+                let lost = batch.len() as u64;
+                batch.clear();
+                shared.dropped.fetch_add(lost, Ordering::Relaxed);
+                shared.failed.fetch_add(lost, Ordering::Relaxed);
+                shared.report_loss();
+            }
+            run_writer(&pool, &shared, budget, receiver, batch, stop).await;
+        }
+    }
+
+    /// Retention at startup and then hourly, until `stop` is set.
+    pub fn retention(
+        &self,
+        stop: watch::Receiver<bool>,
+    ) -> impl Future<Output = ()> + Send + use<> {
+        run_retention(
+            self.pool.clone(),
+            Arc::clone(&self.shared),
+            RetentionTiming::DEFAULT,
+            stop,
+        )
+    }
+
+    /// The free-space check of the data filesystem, until `stop` is set.
+    pub fn storage_check(
+        &self,
+        stop: watch::Receiver<bool>,
+    ) -> impl Future<Output = ()> + Send + use<> {
+        run_storage_check(
+            self.pool.clone(),
+            self.directory.clone(),
+            Arc::clone(&self.shared),
+            stop,
+        )
+    }
+}
+
 impl Analytics {
+    /// Starts recording with its writer, retention, and storage check in plain tasks. The
+    /// returned handle ends once every `Analytics` clone is dropped and the queue is written.
     pub async fn start(pool: SqlitePool) -> Result<(Self, JoinHandle<()>), sqlx::Error> {
-        let snapshot = load_snapshot(&pool).await?;
-        let shared = Arc::new(Shared::new(snapshot));
-        let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let (analytics, jobs) = Self::prepare(pool).await?;
         // Retention and the storage check run in their own tasks, so a long cleanup never holds
         // up event ingestion. The returned handle covers all of them: the writer drains the
         // queue, then stops the others.
         let (stop_background, background_stopped) = watch::channel(false);
-        let retention = AbortOnDrop(tokio::spawn(run_retention(
-            pool.clone(),
-            Arc::clone(&shared),
-            RetentionTiming::DEFAULT,
-            background_stopped.clone(),
-        )));
-        let storage = AbortOnDrop(tokio::spawn(run_storage_check(
-            pool.clone(),
-            data_directory(&pool),
-            Arc::clone(&shared),
-            background_stopped,
-        )));
-        let budget = DetailBudget::resume(&pool).await;
-        let writer = run_writer(pool.clone(), Arc::clone(&shared), budget, receiver);
+        let retention = AbortOnDrop(tokio::spawn(jobs.retention(background_stopped.clone())));
+        let storage = AbortOnDrop(tokio::spawn(jobs.storage_check(background_stopped)));
+        // This writer stops only when the queue closes.
+        let (keep_writer, writer_stop) = watch::channel(false);
+        let writer = jobs.writer(writer_stop);
         let worker = tokio::spawn(async move {
             let (mut retention, mut storage) = (retention, storage);
             writer.await;
+            drop(keep_writer);
             stop_background.send_replace(true);
             let _ = (&mut retention.0).await;
             let _ = (&mut storage.0).await;
         });
+        Ok((analytics, worker))
+    }
+
+    /// Opens recording and returns the background jobs that the caller runs, for example under
+    /// supervision. The queue and the detail budget belong to [`AnalyticsJobs`], so a restarted
+    /// writer continues with the events already queued.
+    pub async fn prepare(pool: SqlitePool) -> Result<(Self, AnalyticsJobs), sqlx::Error> {
+        let snapshot = load_snapshot(&pool).await?;
+        let shared = Arc::new(Shared::new(snapshot));
+        let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
+        let budget = DetailBudget::resume(&pool).await;
+        let jobs = AnalyticsJobs {
+            directory: data_directory(&pool),
+            pool: pool.clone(),
+            shared: Arc::clone(&shared),
+            writer: Arc::new(Mutex::new(WriterState {
+                receiver,
+                budget,
+                batch: Vec::with_capacity(BATCH_SIZE),
+            })),
+        };
         Ok((
             Self {
                 pool,
                 queue,
                 shared,
             },
-            worker,
+            jobs,
         ))
     }
 
@@ -904,37 +1014,63 @@ impl DetailBudget {
 const CLOCK_STEP_MINUTES: i64 = 60;
 
 async fn run_writer(
-    pool: SqlitePool,
-    shared: Arc<Shared>,
-    mut budget: DetailBudget,
-    mut receiver: mpsc::Receiver<Event>,
+    pool: &SqlitePool,
+    shared: &Shared,
+    budget: &mut DetailBudget,
+    receiver: &mut mpsc::Receiver<Event>,
+    batch: &mut Vec<Event>,
+    mut stop: watch::Receiver<bool>,
 ) {
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
     loop {
-        let open = tokio::select! {
+        supervisor::waiting(None);
+        let wake = tokio::select! {
             biased;
-            received = receiver.recv_many(&mut batch, BATCH_SIZE) => received > 0,
-            () = shared.coalesced_ready.notified() => true,
+            _ = stop.wait_for(|stopped| *stopped) => Wake::Stop,
+            received = receiver.recv_many(batch, BATCH_SIZE) => {
+                if received > 0 { Wake::Events } else { Wake::Closed }
+            }
+            () = shared.coalesced_ready.notified() => Wake::Coalesced,
         };
-        if open && !batch.is_empty() {
-            let deadline = Instant::now() + BATCH_WINDOW;
-            while batch.len() < BATCH_SIZE {
-                let remaining = BATCH_SIZE - batch.len();
-                match time::timeout_at(deadline, receiver.recv_many(&mut batch, remaining)).await {
-                    Ok(1..) => {}
-                    _ => break,
+        match wake {
+            Wake::Stop => {
+                // Refuse new events, then write everything already queued.
+                receiver.close();
+                while receiver.recv_many(batch, BATCH_SIZE).await > 0 {
+                    write_or_count(pool, shared, budget, batch, &[]).await;
+                    batch.clear();
+                }
+                let coalesced = shared.close_coalesced();
+                write_or_count(pool, shared, budget, batch, &coalesced).await;
+                return;
+            }
+            Wake::Closed => {
+                let coalesced = shared.close_coalesced();
+                write_or_count(pool, shared, budget, batch, &coalesced).await;
+                return;
+            }
+            Wake::Events => {
+                let deadline = Instant::now() + BATCH_WINDOW;
+                while batch.len() < BATCH_SIZE {
+                    let remaining = BATCH_SIZE - batch.len();
+                    match time::timeout_at(deadline, receiver.recv_many(batch, remaining)).await {
+                        Ok(1..) => {}
+                        _ => break,
+                    }
                 }
             }
+            Wake::Coalesced => {}
         }
         let coalesced = shared.take_coalesced();
-        if !batch.is_empty() || !coalesced.is_empty() {
-            write_or_count(&pool, &shared, &mut budget, &batch, &coalesced).await;
-        }
+        write_or_count(pool, shared, budget, batch, &coalesced).await;
         batch.clear();
-        if !open {
-            break;
-        }
     }
+}
+
+enum Wake {
+    Stop,
+    Closed,
+    Events,
+    Coalesced,
 }
 
 /// Writes a batch and counts its events as lost when the write fails.
@@ -945,7 +1081,22 @@ async fn write_or_count(
     batch: &[Event],
     coalesced: &[(Coalesced, u64)],
 ) {
-    if let Err(error) = write_events(pool, shared, budget, batch, coalesced).await {
+    if batch.is_empty() && coalesced.is_empty() {
+        return;
+    }
+    supervisor::run_started();
+    #[cfg(test)]
+    assert!(
+        !shared.panic_next_write.swap(false, Ordering::Relaxed),
+        "synthetic writer failure"
+    );
+    let result = write_events(pool, shared, budget, batch, coalesced).await;
+    if result.is_ok() {
+        supervisor::run_finished(None);
+    } else {
+        supervisor::run_failed(None);
+    }
+    if let Err(error) = result {
         let lost = batch.len() as u64 + coalesced.iter().map(|(_, count)| count).sum::<u64>();
         shared.dropped.fetch_add(lost, Ordering::Relaxed);
         shared.failed.fetch_add(lost, Ordering::Relaxed);
@@ -1146,7 +1297,10 @@ async fn run_storage_check(
             _ = stop.wait_for(|stopped| *stopped) => return,
             _ = timer.tick() => {}
         }
-        let Some(low) = storage_is_low(&pool, &directory).await else {
+        supervisor::run_started();
+        let reading = storage_is_low(&pool, &directory).await;
+        supervisor::run_finished(Some(STORAGE_CHECK_INTERVAL));
+        let Some(low) = reading else {
             continue;
         };
         let was_low = shared.storage_low.swap(low, Ordering::Relaxed);
@@ -1209,15 +1363,19 @@ async fn run_retention(
 ) {
     let mut next = Instant::now();
     loop {
+        supervisor::waiting(Some(next.saturating_duration_since(Instant::now())));
         tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => return,
             () = time::sleep_until(next) => {}
         }
+        supervisor::run_started();
         let stopped = || *stop.borrow();
         let deadline = Instant::now() + timing.run_budget;
+        let mut failed = false;
         let analytics = prune(&pool, deadline, &stopped).await.unwrap_or_else(|_| {
             tracing::warn!("analytics retention failed");
+            failed = true;
             true
         });
         if stopped() {
@@ -1227,6 +1385,7 @@ async fn run_retention(
             .await
             .unwrap_or_else(|_| {
                 tracing::warn!("link history retention failed");
+                failed = true;
                 true
             });
         let behind = !(analytics && links);
@@ -1234,12 +1393,17 @@ async fn run_retention(
             tracing::info!("retention has a backlog and continues after a short pause");
         }
         shared.retention_behind.store(behind, Ordering::Relaxed);
-        next = Instant::now()
-            + if behind {
-                timing.backlog_pause
-            } else {
-                timing.interval
-            };
+        let pause = if behind {
+            timing.backlog_pause
+        } else {
+            timing.interval
+        };
+        if failed {
+            supervisor::run_failed(Some(pause));
+        } else {
+            supervisor::run_finished(Some(pause));
+        }
+        next = Instant::now() + pause;
     }
 }
 
@@ -1477,7 +1641,14 @@ mod tests {
 
     /// Events waiting in the coalesced daily increments.
     fn coalesced(analytics: &Analytics) -> u64 {
-        analytics.shared.coalesced.lock().unwrap().values().sum()
+        analytics
+            .shared
+            .coalesced
+            .lock()
+            .unwrap()
+            .counts
+            .values()
+            .sum()
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1587,6 +1758,84 @@ mod tests {
 
         drop(analytics);
         worker.await.unwrap();
+    }
+
+    async fn daily_total(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COALESCE(SUM(total), 0) FROM analytics_daily")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn wait_until(mut done: impl AsyncFnMut() -> bool) {
+        let started = Instant::now();
+        while !done().await {
+            assert!(started.elapsed() < Duration::from_secs(10), "timed out");
+            time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_restarted_after_a_panic_keeps_the_queued_events() {
+        let (_directory, pool) = database().await;
+        let (analytics, jobs) = Analytics::prepare(pool.clone()).await.unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let supervisor = supervisor::Supervisor::new(stopped.clone(), None)
+            .with_first_delay(Duration::from_millis(50));
+        let heartbeats = supervisor.jobs();
+        let writer = supervisor.supervise("analytics_writer", Duration::from_secs(60), {
+            let jobs = jobs.clone();
+            move || jobs.writer(stopped.clone())
+        });
+        analytics
+            .shared
+            .panic_next_write
+            .store(true, Ordering::Relaxed);
+        for _ in 0..5 {
+            analytics.record(HOST, None, Kind::Missing, &HeaderMap::new(), CLIENT);
+        }
+        wait_until(async || heartbeats.read()[0].restarts == 1).await;
+        // Events queued while the writer restarts are written by the next run.
+        for _ in 0..7 {
+            analytics.record(HOST, None, Kind::Missing, &HeaderMap::new(), CLIENT);
+        }
+        wait_until(async || daily_total(&pool).await == 7).await;
+        // The batch that was being written when the writer panicked is counted as lost.
+        assert_eq!(analytics.dropped(), 5);
+        let status = heartbeats.read().remove(0);
+        assert_eq!(status.last_error, Some(supervisor::JobError::Panicked));
+        assert!(status.last_finished_at.is_some());
+        stop.send_replace(true);
+        time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the writer stops")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_writer_stops_on_its_signal_while_handles_remain() {
+        let (_directory, pool) = database().await;
+        let (analytics, jobs) = Analytics::prepare(pool.clone()).await.unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let writer = tokio::spawn(jobs.writer(stopped));
+        // More than the queue holds, so some events wait as coalesced increments.
+        let queued = 2 * QUEUE_CAPACITY as i64;
+        for _ in 0..queued {
+            analytics.record(HOST, None, Kind::Missing, &HeaderMap::new(), CLIENT);
+        }
+        // A lingering connection still holds a handle, so the queue never closes by itself.
+        let lingering = analytics.clone();
+        stop.send_replace(true);
+        time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the writer drains and stops")
+            .unwrap();
+        assert_eq!(daily_total(&pool).await, queued);
+        assert_eq!(lingering.dropped(), 0);
+        // Later events are refused and counted.
+        lingering.record(HOST, None, Kind::Missing, &HeaderMap::new(), CLIENT);
+        assert_eq!(lingering.dropped(), 1);
+        assert_eq!(daily_total(&pool).await, queued);
     }
 
     async fn stored(pool: &SqlitePool) -> (i64, Vec<(String, i64)>) {

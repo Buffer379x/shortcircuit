@@ -54,6 +54,8 @@ pub struct Operations {
     shared: Arc<OperationsState>,
     /// The effective operational settings that diagnostics report.
     settings: Option<RuntimeSettings>,
+    /// The heartbeats of the supervised background jobs that diagnostics report.
+    jobs: Option<crate::supervisor::Jobs>,
 }
 
 struct OperationsState {
@@ -99,6 +101,7 @@ impl Operations {
                 listing: tokio::sync::Mutex::new(()),
             }),
             settings: None,
+            jobs: None,
         }
     }
 
@@ -110,6 +113,12 @@ impl Operations {
     /// Reports the effective operational settings in diagnostics.
     pub fn with_settings(mut self, settings: RuntimeSettings) -> Self {
         self.settings = Some(settings);
+        self
+    }
+
+    /// Reports the heartbeats of supervised background jobs in diagnostics.
+    pub fn with_jobs(mut self, jobs: crate::supervisor::Jobs) -> Self {
+        self.jobs = Some(jobs);
         self
     }
 
@@ -246,6 +255,9 @@ struct Diagnostics {
     /// backlog. Absent when the process runs without analytics.
     #[serde(skip_serializing_if = "Option::is_none")]
     analytics_recording: Option<crate::analytics::Health>,
+    /// Heartbeats of the supervised background jobs. Absent when the process runs without them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background_jobs: Option<Vec<crate::supervisor::JobStatus>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -329,6 +341,7 @@ async fn diagnostics(
         cpu,
         container_memory,
         analytics_recording: analytics.as_ref().map(crate::analytics::HealthReader::read),
+        background_jobs: operations.jobs.as_ref().map(crate::supervisor::Jobs::read),
     }))
 }
 

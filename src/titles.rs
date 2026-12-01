@@ -251,27 +251,29 @@ impl TitleLookup {
                 return;
             }
             if !self.enabled() {
+                crate::supervisor::waiting(None);
                 tokio::select! {
                     _ = stop.changed() => return,
                     Ok(()) = settings.changed() => {}
                 }
                 continue;
             }
+            crate::supervisor::run_started();
             let pass = {
                 let lookup = self.clone();
                 let pool = pool.clone();
                 contained(async move { lookup.run_once(&pool).await }, &mut stop).await
             };
-            let processed = match pass {
-                Pass::Done(processed) => processed,
+            let (processed, failed) = match pass {
+                Pass::Done(processed) => (processed, false),
                 Pass::Failed => {
                     tracing::warn!("title lookup job failed");
-                    false
+                    (false, true)
                 }
                 // The in-flight record stays, so the next pass marks this fetch failed.
                 Pass::Panicked => {
                     tracing::error!("title lookup job ended abnormally");
-                    true
+                    (true, true)
                 }
                 Pass::Stopped => {
                     // Stopping is not a failure of the fetch, which stays pending.
@@ -282,6 +284,11 @@ impl TitleLookup {
                 }
             };
             let wait = if processed { SPACING } else { IDLE_WAIT };
+            if failed {
+                crate::supervisor::run_failed(Some(wait));
+            } else {
+                crate::supervisor::run_finished(Some(wait));
+            }
             tokio::select! {
                 _ = stop.changed() => return,
                 _ = self.0.changed.notified(), if !processed => {}

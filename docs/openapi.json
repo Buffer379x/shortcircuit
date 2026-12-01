@@ -6716,6 +6716,99 @@
                           "description": "Visit details stored per UTC day across all hosts."
                         }
                       }
+                    },
+                    "background_jobs": {
+                      "type": "array",
+                      "description": "Heartbeats of the supervised background jobs of this process, in start order. Present on the full server (API v1, additive).",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "name",
+                          "state",
+                          "last_started_at",
+                          "last_finished_at",
+                          "next_run_at",
+                          "last_error",
+                          "last_error_at",
+                          "restarts"
+                        ],
+                        "properties": {
+                          "name": {
+                            "type": "string",
+                            "enum": [
+                              "analytics_writer",
+                              "retention",
+                              "storage_check",
+                              "sampler",
+                              "monitor",
+                              "notifications",
+                              "titles",
+                              "backups"
+                            ]
+                          },
+                          "state": {
+                            "type": "string",
+                            "enum": [
+                              "running",
+                              "waiting",
+                              "restarting",
+                              "stale",
+                              "stopped"
+                            ],
+                            "description": "`stale` when a run lasts longer than the job's limit or a scheduled run is more than two minutes overdue."
+                          },
+                          "last_started_at": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "UTC Unix seconds when the last run started. Null before the first run."
+                          },
+                          "last_finished_at": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "UTC Unix seconds when the last run ended. Null before the first run ended."
+                          },
+                          "next_run_at": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "UTC Unix seconds when the next scheduled run is due while the job waits. Null while a run is in progress or the job waits for new work or a settings change."
+                          },
+                          "last_error": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "enum": [
+                              "panicked",
+                              "failed",
+                              null
+                            ],
+                            "description": "`panicked` when the job stopped unexpectedly and was restarted, `failed` when a run ended with an error."
+                          },
+                          "last_error_at": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "UTC Unix seconds of the last error. Null without an error since startup."
+                          },
+                          "restarts": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Restarts after an unexpected stop since the process started."
+                          }
+                        }
+                      }
                     }
                   },
                   "required": [

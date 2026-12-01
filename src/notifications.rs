@@ -396,6 +396,7 @@ impl Notifier {
         loop {
             // While notifications are off, wait for a settings change or shutdown.
             if self.config().is_none() {
+                crate::supervisor::waiting(None);
                 tokio::select! {
                     _ = stop.changed() => return,
                     Ok(()) = settings.changed() => {}
@@ -408,12 +409,15 @@ impl Notifier {
                 }
                 initialized = true;
             }
+            crate::supervisor::waiting(Some(SCAN_INTERVAL));
             let scan_due = tokio::select! {
                 _ = stop.changed() => return,
                 _ = scan.tick() => true,
                 _ = self.0.changed.notified() => false,
                 Ok(()) = settings.changed() => continue,
             };
+            crate::supervisor::run_started();
+            let mut failed = false;
             if scan_due {
                 let current = dropped_events.as_ref().map_or(0, DroppedCounter::get);
                 let newly_dropped = current.saturating_sub(dropped);
@@ -424,12 +428,19 @@ impl Notifier {
                     .is_err()
                 {
                     tracing::warn!("notification detection failed");
+                    failed = true;
                 }
             }
             // Shutdown aborts this task. An interrupted delivery stays pending and is retried,
             // so receivers can see a delivery twice and should deduplicate by its id.
             if self.deliver_due(&pool).await.is_err() {
                 tracing::warn!("notification delivery bookkeeping failed");
+                failed = true;
+            }
+            if failed {
+                crate::supervisor::run_failed(None);
+            } else {
+                crate::supervisor::run_finished(None);
             }
         }
     }
