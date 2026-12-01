@@ -267,7 +267,19 @@ async fn recognized_previews_never_use_up_a_limited_link() {
 
     for header in PREVIEWS {
         let response = app.visit(Method::GET, "/limited", &[header]).await;
-        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{header:?}");
+        // A browser keeps a successful answer to its prefetch or prerender for the visitor's
+        // click, so speculative requests get a status that it discards. Unfurlers get `204`.
+        if header.0 == "user-agent" {
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{header:?}");
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        } else {
+            assert_eq!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{header:?}"
+            );
+            assert_eq!(response.headers()[header::RETRY_AFTER], "0");
+        }
         assert!(
             !response.headers().contains_key(header::LOCATION),
             "{header:?}"
@@ -299,6 +311,48 @@ async fn recognized_previews_never_use_up_a_limited_link() {
     assert_eq!(app.visits_used(limited).await, 1);
     let again = app.visit(Method::GET, "/limited", &browser).await;
     assert_eq!(again.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_prefetch_of_a_limited_link_is_discarded_even_with_an_unfurler_agent() {
+    let app = App::start().await;
+    let limited = app
+        .link("limited", "https://example.test/limited", json!({}))
+        .await;
+    app.policy(
+        limited,
+        json!({"status": 302, "max_visits": 2, "rules": []}),
+    )
+    .await;
+    // The speculative header decides: an in-app browser can carry an unfurler marker in its
+    // user agent and would keep a `204` for the visitor's navigation.
+    for purpose in ["prefetch", "prefetch;prerender", "Prefetch, prerender"] {
+        let response = app
+            .visit(
+                Method::GET,
+                "/limited",
+                &[
+                    ("sec-purpose", purpose),
+                    ("user-agent", "WhatsApp/2.23.20.0 A"),
+                ],
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{purpose}"
+        );
+        assert_eq!(response.headers()[header::RETRY_AFTER], "0");
+        assert!(!response.headers().contains_key(header::LOCATION));
+    }
+    // The visitor's navigation after a discarded prefetch redirects and uses one visit.
+    let visit = app.visit(Method::GET, "/limited", &[]).await;
+    assert_eq!(visit.status(), StatusCode::FOUND);
+    assert_eq!(
+        visit.headers()[header::LOCATION],
+        "https://example.test/limited"
+    );
+    assert_eq!(app.visits_used(limited).await, 1);
 }
 
 #[tokio::test]

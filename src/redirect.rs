@@ -125,10 +125,21 @@ const PREVIEW_AGENTS: [&str; 7] = [
 /// Longest header value that is inspected for preview markers.
 const MAX_PREVIEW_HEADER: usize = 1024;
 
-/// Whether a GET is a recognized preview rather than a visitor: a browser prefetch or prerender
-/// (`Sec-Purpose` or `Purpose`), or a known link unfurler. Such a request never uses up a visit
-/// allowance, and for a visit-limited link it receives no destination.
-pub(crate) fn recognized_preview(headers: &axum::http::HeaderMap) -> bool {
+/// A GET that is a recognized preview rather than a visitor. Such a request never uses up a
+/// visit allowance, and for a visit-limited link it receives no destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Preview {
+    /// A browser prefetch or prerender (`Sec-Purpose` or `Purpose`). The browser may keep a
+    /// successful answer for the visitor's own navigation, so a limited link answers it with a
+    /// status that the browser discards.
+    Speculative,
+    /// A known link unfurler, which never navigates.
+    Unfurler,
+}
+
+/// Whether a GET is a recognized preview. A speculative request header takes precedence over
+/// an unfurler user agent, because only a browser sends it.
+pub(crate) fn recognized_preview(headers: &axum::http::HeaderMap) -> Option<Preview> {
     let speculative = ["sec-purpose", "purpose"].into_iter().any(|name| {
         headers.get_all(name).iter().any(|value| {
             value.to_str().is_ok_and(|value| {
@@ -141,16 +152,19 @@ pub(crate) fn recognized_preview(headers: &axum::http::HeaderMap) -> bool {
             })
         })
     });
-    speculative
-        || headers
-            .get_all(axum::http::header::USER_AGENT)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .filter(|value| value.len() <= MAX_PREVIEW_HEADER)
-            .any(|agent| {
-                let agent = agent.to_ascii_lowercase();
-                PREVIEW_AGENTS.iter().any(|marker| agent.contains(marker))
-            })
+    if speculative {
+        return Some(Preview::Speculative);
+    }
+    headers
+        .get_all(axum::http::header::USER_AGENT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter(|value| value.len() <= MAX_PREVIEW_HEADER)
+        .any(|agent| {
+            let agent = agent.to_ascii_lowercase();
+            PREVIEW_AGENTS.iter().any(|marker| agent.contains(marker))
+        })
+        .then_some(Preview::Unfurler)
 }
 
 #[derive(Clone, Copy)]

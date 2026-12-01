@@ -273,7 +273,11 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
             .get(name)
             .and_then(|value| value.to_str().ok())
     };
-    let preview = parts.method == Method::GET && redirect::recognized_preview(&parts.headers);
+    let preview = if parts.method == Method::GET {
+        redirect::recognized_preview(&parts.headers)
+    } else {
+        None
+    };
     let lookup = RedirectRequest {
         host: &host,
         slug,
@@ -282,24 +286,36 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
         language: value(header::ACCEPT_LANGUAGE),
         // Inspect the link without reserving any visits before checking the submitted proof,
         // and never reserve one for a recognized preview.
-        head: parts.method != Method::GET || preview,
+        head: parts.method != Method::GET || preview.is_some(),
     };
     let Ok(mut result) =
         redirect::resolve_with_subject(&state.pool, lookup, &state.destinations).await
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    // A preview of a visit-limited link gets neither the destination nor an HTML page that a
-    // browser could keep for the visitor's own navigation, so the visitor's click still
-    // redirects and uses the allowance. Other links redirect previews as before.
-    if preview
+    // A preview of a visit-limited link never gets the destination. A browser keeps a successful
+    // answer to its prefetch or prerender and serves it to the visitor's own click, even an
+    // empty `204`, which would end that navigation. It discards a `503`, so the click sends a
+    // normal GET that redirects and uses the allowance. Unfurlers never navigate and get `204`.
+    // Other links redirect previews as before.
+    if let Some(preview) = preview
         && matches!(result.outcome, Outcome::Redirect { .. })
         && result
             .subject
             .as_ref()
             .is_some_and(|subject| subject.limited)
     {
-        return StatusCode::NO_CONTENT.into_response();
+        return match preview {
+            redirect::Preview::Speculative => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [
+                    (header::RETRY_AFTER, "0"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+            )
+                .into_response(),
+            redirect::Preview::Unfurler => StatusCode::NO_CONTENT.into_response(),
+        };
     }
     if let Outcome::Challenge(link) = result.outcome {
         let loopback = host == "localhost"
