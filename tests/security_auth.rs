@@ -1522,6 +1522,9 @@ async fn the_backup_download_is_a_form_post_and_the_get_route_stays() {
     ] {
         let response = form(fields, origin).await.unwrap();
         assert_eq!(response.status(), status);
+        // The interface submits the form into a hidden frame and reads a refusal there, so
+        // only the admin origin may frame these answers.
+        assert_frameable_by_the_interface_only(&response);
         assert_eq!(body(response).await["code"], code);
     }
     // Browsers send `Origin: null` for a form under `Referrer-Policy: no-referrer`; it counts
@@ -1535,6 +1538,7 @@ async fn the_backup_download_is_a_form_post_and_the_get_route_stays() {
         .await
         .unwrap();
     assert_eq!(downloaded.status(), StatusCode::OK);
+    assert_frameable_by_the_interface_only(&downloaded);
     assert!(
         downloaded.headers()[header::CONTENT_DISPOSITION]
             .to_str()
@@ -1560,6 +1564,47 @@ async fn the_backup_download_is_a_form_post_and_the_get_route_stays() {
         .call(&owner, Method::GET, "/api/v1/system/backup", None)
         .await;
     assert_eq!(get.status(), StatusCode::OK);
+    // The deprecated GET says so and names the form as its successor, also when refused, and
+    // keeps the admin frame policy.
+    let deprecated = get.headers().clone();
+    // The finished transfer frees its slot.
+    drop(get);
+    let refused = app
+        .call(&owner, Method::GET, "/api/v1/system/backup", None)
+        .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    for headers in [&deprecated, refused.headers()] {
+        assert_eq!(headers["deprecation"], "@1796083200");
+        assert_eq!(
+            headers[header::LINK],
+            "</api/v1/system/backup>; rel=\"successor-version\""
+        );
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+    }
+    // Other routes keep `DENY` and send no deprecation.
+    let session = app
+        .call(&owner, Method::GET, "/api/v1/auth/session", None)
+        .await;
+    assert_eq!(session.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert!(!session.headers().contains_key("deprecation"));
+    assert!(
+        session.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+}
+
+fn assert_frameable_by_the_interface_only(response: &Response) {
+    assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(policy.contains("frame-ancestors 'self'"), "{policy}");
+    assert!(
+        policy.contains("require-trusted-types-for 'script'"),
+        "{policy}"
+    );
 }
 
 #[tokio::test]

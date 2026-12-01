@@ -18,7 +18,7 @@
   import { locale, tr } from '../lib/locale.svelte';
   import { href, route, setParams } from '../lib/router.svelte';
   import type { StateView } from '../lib/status';
-  import { toast } from '../lib/toast.svelte';
+  import { dismiss, toast, toasts } from '../lib/toast.svelte';
   import { tip } from '../lib/tooltip';
   import { useTimeZone } from '../timezone';
 
@@ -62,6 +62,7 @@
     no_pending_restore: 'systemNoPendingRestore',
     snapshot_too_large: 'systemSnapshotTooLarge',
     insufficient_storage: 'systemInsufficientStorage',
+    backup_failed: 'systemBackupCreateFailed',
     system_operation_in_progress: 'systemSystemBusy',
     invalid_snapshot_upload: 'systemSnapshotUploadFailed',
     snapshot_upload_timed_out: 'systemSnapshotUploadFailed',
@@ -147,6 +148,8 @@
   let staged = $state.raw<StagedRestore | null>(null);
   let fileInput = $state<HTMLInputElement>();
   let operationError = $state.raw<unknown>(null);
+  let backupFrame = $state<HTMLIFrameElement>();
+  let backupPending = false;
   let passwordMissing = $state(false);
   const pending = $derived(diagnostics?.restore_status === 'pending_restart');
   const tooLarge = $derived(!!selected && !!diagnostics && selected.size > diagnostics.max_snapshot_bytes);
@@ -256,11 +259,13 @@
   }
 
   // A native form POST lets the browser stream the file to disk. The form carries the CSRF
-  // token, because a form cannot send the header.
+  // token, because a form cannot send the header. It targets a hidden frame, so a refused or
+  // failed download shows its problem there instead of replacing the interface.
   function downloadBackup() {
     const form = document.createElement('form');
     form.method = 'post';
     form.action = '/api/v1/system/backup';
+    form.target = 'sys-backup-frame';
     form.hidden = true;
     const csrf = document.createElement('input');
     csrf.type = 'hidden';
@@ -268,8 +273,37 @@
     csrf.value = app.user?.csrf ?? '';
     form.append(csrf);
     document.body.append(form);
+    backupPending = true;
     form.submit();
     form.remove();
+  }
+
+  // A download never loads a document into the frame, so a load means the server answered with
+  // a problem. Its JSON names the reason; a frame that cannot be read gets the general message.
+  function backupFrameLoaded() {
+    if (!backupPending) return;
+    let text: string | null = null;
+    try {
+      const frame = backupFrame?.contentDocument;
+      if (!frame || frame.URL === 'about:blank') return;
+      text = frame.body?.textContent ?? '';
+    } catch {
+      text = null;
+    }
+    backupPending = false;
+    let problem: { status?: unknown; code?: unknown } = {};
+    try {
+      problem = JSON.parse(text ?? '');
+    } catch {
+      problem = {};
+    }
+    const failure = typeof problem.status === 'number' && typeof problem.code === 'string'
+      ? errorMessage(new ApiError(problem.status, problem.code))
+      : tr('systemDownloadFailed');
+    // The download did not start, so the request notice no longer applies.
+    const requested = toasts.find((shown) => shown.title === tr('systemDownloadRequested'));
+    if (requested) dismiss(requested.id);
+    toast(failure, { tone: 'error' });
   }
 
   async function submitAction(event: SubmitEvent) {
@@ -963,6 +997,9 @@
     {/if}
   </div>
 </div>
+
+<!-- The backup form's target: a download stays in the frame, and so does a problem answer. -->
+<iframe name="sys-backup-frame" title={tr('systemDownload')} hidden bind:this={backupFrame} onload={backupFrameLoaded}></iframe>
 
 <Dialog
   bind:open={actionOpen}

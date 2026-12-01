@@ -461,7 +461,8 @@ pub(super) async fn authorize(
 }
 
 /// Deprecated: `GET` changes state (it consumes the grant and records the download). The admin
-/// interface uses the `POST` form, and this route stays for existing API v1 clients.
+/// interface uses the `POST` form, and this route stays for existing API v1 clients. The
+/// security headers mark every answer as deprecated and name the form as its successor.
 async fn download(
     State(state): State<AppState>,
     Extension(operations): Extension<Operations>,
@@ -1100,6 +1101,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(before.status(), StatusCode::FORBIDDEN);
+        assert_eq!(before.headers()["deprecation"], "@1796083200");
         assert_eq!(
             send(authorizing("/api/v1/system/backup/authorize"))
                 .await
@@ -1115,6 +1117,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(head.headers()["deprecation"], "@1796083200");
         let response = send(
             request(Method::GET, backup_path)
                 .body(Body::empty())
@@ -1124,6 +1127,12 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        // The deprecated GET says so and names the form POST that replaces it.
+        assert_eq!(response.headers()["deprecation"], "@1796083200");
+        assert_eq!(
+            response.headers()[header::LINK],
+            "</api/v1/system/backup>; rel=\"successor-version\""
+        );
         assert!(
             response.headers()[header::CONTENT_DISPOSITION]
                 .to_str()

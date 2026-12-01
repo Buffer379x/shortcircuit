@@ -28,7 +28,7 @@ const HTTP_SESSION_COOKIE: &str = "shortcircuit_session";
 const CSRF_HEADER: &str = "x-csrf-token";
 const LOGIN_PATH: &str = "/api/v1/auth/login";
 /// The backup download form, which carries its CSRF token in the body.
-const BACKUP_FORM_PATH: &str = "/api/v1/system/backup";
+pub(super) const BACKUP_FORM_PATH: &str = "/api/v1/system/backup";
 /// Failed setup and recovery attempts per minute across all clients.
 const BOOTSTRAP_CEILING: u32 = 600;
 /// Sign-in, setup, and recovery have their own budgets instead of the API budget.

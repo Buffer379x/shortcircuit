@@ -2,7 +2,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::Request,
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::get,
@@ -152,21 +152,40 @@ fn asset(kind: &'static str, bytes: &'static [u8]) -> Response {
 /// The Content Security Policy of the admin interface and API.
 pub(super) const ADMIN_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; require-trusted-types-for 'script'; trusted-types svelte-trusted-html shortcircuit-markup";
 
+/// The admin policy for answers to the backup form, which the interface submits into a hidden
+/// same-origin frame: only the interface may frame them, so it can read a problem answer.
+const BACKUP_FORM_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'; require-trusted-types-for 'script'; trusted-types svelte-trusted-html shortcircuit-markup";
+
+/// When `GET /api/v1/system/backup` was deprecated (2026-12-01T00:00:00Z), as an RFC 9745 date.
+const BACKUP_GET_DEPRECATED: &str = "@1796083200";
+/// The successor of the deprecated `GET`: the form `POST` on the same path.
+const BACKUP_GET_SUCCESSOR: &str = "</api/v1/system/backup>; rel=\"successor-version\"";
+
 pub(super) async fn security_headers(request: Request, next: Next) -> Response {
+    let backup = request.uri().path() == super::access::BACKUP_FORM_PATH;
+    let backup_form = backup && request.method() == Method::POST;
+    let deprecated = backup && matches!(*request.method(), Method::GET | Method::HEAD);
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    let (policy, frame_options) = if backup_form {
+        (BACKUP_FORM_POLICY, "SAMEORIGIN")
+    } else {
+        (ADMIN_POLICY, "DENY")
+    };
     // A response with its own, stricter policy keeps it: the address notice allows only its
     // inline stylesheet by hash and no scripts. The public page preview sets its own policy
     // and `SAMEORIGIN`, so only the admin interface can frame it. `frame-src 'self'` lets the
     // interface show that preview in a sandboxed frame. Trusted Types admit only the policies of
     // the Svelte runtime and of the bundled static markup, so no other string reaches an HTML,
     // script, or script URL sink.
+    // The backup form's answers may be framed by the interface only, so it can show a refused
+    // download's problem without leaving the page.
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert(HeaderValue::from_static(ADMIN_POLICY));
+        .or_insert(HeaderValue::from_static(policy));
     headers
         .entry(header::X_FRAME_OPTIONS)
-        .or_insert(HeaderValue::from_static("DENY"));
+        .or_insert(HeaderValue::from_static(frame_options));
     // Every admin resource is same-origin: other origins get no window handle to the interface
     // and cannot embed its responses.
     headers
@@ -175,6 +194,14 @@ pub(super) async fn security_headers(request: Request, next: Next) -> Response {
     headers
         .entry(HeaderName::from_static("cross-origin-resource-policy"))
         .or_insert(HeaderValue::from_static("same-origin"));
+    // The deprecated backup `GET` says so on every answer, refusals included.
+    if deprecated {
+        headers.insert(
+            HeaderName::from_static("deprecation"),
+            HeaderValue::from_static(BACKUP_GET_DEPRECATED),
+        );
+        headers.insert(header::LINK, HeaderValue::from_static(BACKUP_GET_SUCCESSOR));
+    }
     headers.insert(
         "permissions-policy",
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
@@ -185,6 +212,14 @@ pub(super) async fn security_headers(request: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_backup_form_policy_differs_from_the_admin_policy_only_in_its_ancestors() {
+        assert_eq!(
+            BACKUP_FORM_POLICY,
+            ADMIN_POLICY.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+        );
+    }
 
     const SAMPLE: Encoded = Encoded {
         identity: b"plain",

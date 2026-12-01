@@ -6939,6 +6939,98 @@
                   "format": "int64",
                   "minimum": 0
                 }
+              },
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "invalid_origin (Sec-Fetch-Site is not same-origin) or operation_authorization_required (no unused backup grant of this session).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "system_operation_in_progress: another backup or restore transfer is running.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "backup_failed: the snapshot could not be created or verified.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
+                }
               }
             }
           },
@@ -6948,6 +7040,22 @@
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
                 }
               }
             }
@@ -6960,10 +7068,26 @@
                   "$ref": "#/components/schemas/Problem"
                 }
               }
+            },
+            "headers": {
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
+                }
+              }
             }
           }
         },
-        "description": "Deprecated: use POST, because this GET changes state. Consumes a fresh backup grant. The snapshot contains sensitive application data. HEAD requests do not consume a grant and return 405.",
+        "description": "Deprecated: use POST, because this GET changes state. Every answer, including 401 and other refusals, carries Deprecation and a Link to the successor. Consumes a fresh backup grant. The snapshot contains sensitive application data. HEAD requests do not consume a grant and return 405.",
         "deprecated": true
       },
       "post": {
@@ -7005,6 +7129,56 @@
               }
             }
           },
+          "403": {
+            "description": "invalid_origin (Origin or Sec-Fetch-Site is not same-origin), invalid_csrf (the form's csrf field is missing, repeated, or wrong), or operation_authorization_required (no unused backup grant of this session).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "system_operation_in_progress: another backup or restore transfer is running.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_media_type: the body is not application/x-www-form-urlencoded.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "backup_failed: the snapshot could not be created or verified.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "insufficient_storage: the data volume cannot hold the snapshot plus a 64 MiB reserve. Nothing is written.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "default": {
             "description": "Request error",
             "content": {
@@ -7016,7 +7190,7 @@
             }
           }
         },
-        "description": "Consumes a fresh backup grant. The admin interface submits this as a native form, so the browser streams the file to disk. A form cannot send X-CSRF-Token, so the CSRF token is the only form field; the exact Origin is required, or Origin null, which browsers send for a form under Referrer-Policy no-referrer, together with Sec-Fetch-Site same-origin. The snapshot contains sensitive application data.",
+        "description": "Consumes a fresh backup grant. The admin interface submits this as a native form, so the browser streams the file to disk. A form cannot send X-CSRF-Token, so the CSRF token is the only form field; the exact Origin is required, or Origin null, which browsers send for a form under Referrer-Policy no-referrer, together with Sec-Fetch-Site same-origin. The body is application/x-www-form-urlencoded with exactly one field, csrf; any other or repeated field returns 403 invalid_csrf. Answers to this POST, refusals included, allow framing by the admin origin only (frame-ancestors 'self', X-Frame-Options SAMEORIGIN), because the admin interface submits the form into a hidden frame and reads a problem answer there. The snapshot contains sensitive application data.",
         "parameters": [
           {
             "in": "header",
