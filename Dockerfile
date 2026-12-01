@@ -2,7 +2,9 @@
 FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS frontend
 WORKDIR /web
 COPY frontend/package.json frontend/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+# No locked package needs an install script on Linux: the native Rolldown and Lightning CSS
+# bindings are optional dependencies that resolve without one, and fsevents is macOS only.
+RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 # The bundled admin interface is built from development dependencies such as Svelte,

@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24.22.3
-      - run: npm ci --prefix frontend --no-audit --no-fund
+      - run: npm ci --prefix frontend --ignore-scripts --no-audit --no-fund
       - run: npm run check --prefix frontend
       - run: node tests/url-cleaner.cjs
       - run: npm run build --prefix frontend
@@ -79,7 +79,7 @@ jobs:
       - name: Exercise authenticated workflows and accessibility in Chromium
         run: |
           browser_deps="$RUNNER_TEMP/shortcircuit-browser"
-          npm install --prefix "$browser_deps" --no-save --no-audit --no-fund playwright@1.65.0 axe-core@4.14.1
+          npm install --prefix "$browser_deps" --no-save --ignore-scripts --no-audit --no-fund playwright@1.65.0 axe-core@4.14.1
           # GitHub's Ubuntu runners already include Chromium's system libraries.
           "$browser_deps/node_modules/.bin/playwright" install --only-shell chromium
           setup_token=$(docker compose exec -T shortcircuit shortcircuit setup-token)
