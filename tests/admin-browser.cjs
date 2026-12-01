@@ -6,6 +6,7 @@
 // (from `shortcircuit setup-token`), and SHORTCIRCUIT_AXE_CORE (path to the axe-core package).
 const assert = require('node:assert/strict');
 const { readFile } = require('node:fs/promises');
+const http = require('node:http');
 const path = require('node:path');
 const { chromium } = require(process.env.SHORTCIRCUIT_PLAYWRIGHT);
 
@@ -48,6 +49,39 @@ async function paceApi(context) {
   });
 }
 
+// Opens `url` with a click from a page of another site whose speculation rules prefetch it, as
+// a visitor of that site would, and returns the short link's answers: the prefetch's first, then
+// the click's.
+async function clickAfterPrefetch(browser, url) {
+  const rules = JSON.stringify({ prefetch: [{ source: 'list', urls: [url], eagerness: 'immediate' }] });
+  const markup = `<!doctype html><title>Prefetching page</title><script type="speculationrules">${rules}</script><a id="go" href="${url}">Open</a>`;
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    response.end(markup);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  // A fresh context, because Chrome skips cross-site prefetches to sites it holds cookies for.
+  const context = await browser.newContext();
+  try {
+    const visitor = await context.newPage();
+    const answers = [];
+    visitor.on('response', response => {
+      if (response.url() === url) answers.push({ status: response.status(), retryAfter: response.headers()['retry-after'] });
+    });
+    await visitor.goto(`http://127.0.0.1:${server.address().port}/`);
+    const deadline = Date.now() + 10_000;
+    while (!answers.length && Date.now() < deadline) await visitor.waitForTimeout(100);
+    assert.ok(answers.length, 'The page prefetched the short link.');
+    const prefetched = answers.length;
+    await visitor.click('#go');
+    while (answers.length === prefetched && Date.now() < deadline + 10_000) await visitor.waitForTimeout(100);
+    return answers;
+  } finally {
+    await context.close();
+    server.close();
+  }
+}
+
 async function noHorizontalScroll(page) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
 }
@@ -57,6 +91,9 @@ async function verify() {
   assert.ok(axeDirectory, 'SHORTCIRCUIT_AXE_CORE must point to the axe-core package.');
   const axeSource = await readFile(path.join(axeDirectory, 'axe.min.js'), 'utf8');
   const browser = await chromium.launch();
+  // Page errors and CSP violations of the main page, checked after every section, so a later
+  // failure cannot hide one.
+  const errors = [];
   try {
     const context = await browser.newContext({ viewport: { width: 1360, height: 900 } });
     await paceApi(context);
@@ -81,7 +118,6 @@ async function verify() {
         });
       };
     });
-    const errors = [];
     watch(page, errors);
 
     // Below 900 px the sidebar is a drawer behind the Open navigation button.
@@ -165,6 +201,7 @@ async function verify() {
       }
     }
 
+    assert.deepEqual(errors, [], 'page errors before: Setup');
     // ---------- Setup ----------
     for (const theme of ['light', 'dark']) {
       await page.evaluate(value => localStorage.setItem('shortcircuit-theme', value), theme);
@@ -182,6 +219,7 @@ async function verify() {
     // The browser tab shows only the product name; the page heading names the view.
     assert.equal(await page.title(), 'ShortCircuit');
 
+    assert.deepEqual(errors, [], 'page errors before: Create a link');
     // ---------- Create a link ----------
     await newLinkButton.click();
     const dialog = page.getByRole('dialog', { name: 'New link', exact: true });
@@ -260,6 +298,7 @@ async function verify() {
     assert.equal((await page.request.get(admin + '/api/v1/links/999999')).status(), 404);
     assert.equal((await page.request.get(publicOrigin + '/api/v1/links/' + link.id)).status(), 404);
 
+    assert.deepEqual(errors, [], 'page errors before: Quick QR dialog');
     // ---------- Quick QR dialog ----------
     await navigate('Links');
     await heading('Links').waitFor();
@@ -287,6 +326,7 @@ async function verify() {
     await qr.getByRole('link', { name: 'Open in QR Studio', exact: true }).click();
     await qr.waitFor({ state: 'hidden' });
 
+    assert.deepEqual(errors, [], 'page errors before: QR Studio: styled preview, downloads, templates, logo');
     // ---------- QR Studio: styled preview, downloads, templates, logo ----------
     await heading('QR Studio').waitFor();
     assert.match(page.url(), new RegExp(`#/qr/${link.id}$`));
@@ -412,6 +452,7 @@ async function verify() {
     await preview.locator('img[src*="frame=outline"]').waitFor({ state: 'visible' });
     await page.setViewportSize({ width: 1360, height: 900 });
 
+    assert.deepEqual(errors, [], 'page errors before: Edit link and link history');
     // ---------- Edit link and link history ----------
     await navigate('Links');
     await heading('Links').waitFor();
@@ -455,6 +496,7 @@ async function verify() {
     await page.setViewportSize({ width: 1360, height: 900 });
     assert.equal((await page.request.get(publicOrigin + '/test/guide', { maxRedirects: 0 })).headers().location, target);
 
+    assert.deepEqual(errors, [], 'page errors before: Redirect rules and the request simulator');
     // ---------- Redirect rules and the request simulator ----------
     await page.getByRole('tab', { name: 'Rules', exact: true }).click();
     await page.getByRole('button', { name: 'Add rule', exact: true }).click();
@@ -486,6 +528,7 @@ async function verify() {
     assert.deepEqual((await (await rulesSaved).json()).rules, []);
     assert.equal((await (await page.request.get(admin + '/api/v1/links/' + link.id)).json()).rule_count, 0);
 
+    assert.deepEqual(errors, [], 'page errors before: Visit limit and search exclusion');
     // ---------- Visit limit and search exclusion ----------
     await page.getByRole('button', { name: 'Edit', exact: true }).first().click();
     await edit.locator('summary').filter({ hasText: 'Schedule and limits' }).click();
@@ -499,7 +542,11 @@ async function verify() {
     const headGuide = await page.request.head(publicOrigin + '/test/guide', { maxRedirects: 0 });
     assert.equal(headGuide.status(), 302);
     assert.equal(headGuide.headers()['x-robots-tag'], 'noindex, nofollow');
-    assert.equal((await page.request.get(publicOrigin + '/test/guide', { maxRedirects: 0 })).status(), 302);
+    // A prefetch must not end the visitor's click on the prefetching page: the browser discards
+    // the 503, so the click redirects and uses the one visit.
+    const answers = await clickAfterPrefetch(browser, publicOrigin + '/test/guide');
+    assert.deepEqual(answers.at(-1), { status: 302, retryAfter: undefined }, JSON.stringify(answers));
+    assert.ok(answers.slice(0, -1).every(answer => answer.status === 503 && answer.retryAfter === '0'), JSON.stringify(answers));
     assert.equal((await page.request.get(publicOrigin + '/test/guide', { maxRedirects: 0 })).status(), 404);
     const exhausted = await (await page.request.get(admin + '/api/v1/links/' + link.id)).json();
     assert.equal(exhausted.state, 'exhausted');
@@ -513,6 +560,7 @@ async function verify() {
     assert.equal(await meter.getAttribute('aria-valuemax'), '1');
     await page.getByText('The limit is reached. The link no longer redirects.', { exact: true }).waitFor();
 
+    assert.deepEqual(errors, [], 'page errors before: Protected and duplicated links');
     // ---------- Protected and duplicated links ----------
     const protectedTarget = admin + '/readyz';
     const linkPassword = 'ci-browser-link-password';
@@ -623,6 +671,7 @@ async function verify() {
     await noHorizontalScroll(page);
     await page.setViewportSize({ width: 1360, height: 900 });
 
+    assert.deepEqual(errors, [], 'page errors before: Analytics and privacy controls');
     // ---------- Analytics and privacy controls ----------
     await navigate('Analytics');
     await heading('Analytics').waitFor();
@@ -684,6 +733,7 @@ async function verify() {
     assert.equal((await cleared).status(), 204);
     await toast('Analytics data cleared.').waitFor();
 
+    assert.deepEqual(errors, [], 'page errors before: JSON and CSV exchange');
     // ---------- JSON and CSV exchange ----------
     await navigate('Import and export');
     await heading('Import and export').waitFor();
@@ -755,6 +805,7 @@ async function verify() {
     await page.getByText(/^Item 2, field “Slug/).waitFor();
     assert.equal((await page.request.get(publicOrigin + '/row-one', { maxRedirects: 0 })).status(), 404);
 
+    assert.deepEqual(errors, [], 'page errors before: Catalog search, filters, views, and organization');
     // ---------- Catalog search, filters, views, and organization ----------
     await page.setViewportSize({ width: 768, height: 1024 });
     await navigate('Links');
@@ -908,6 +959,7 @@ async function verify() {
     await searchBox.fill('');
     await page.setViewportSize({ width: 1360, height: 900 });
 
+    assert.deepEqual(errors, [], 'page errors before: Bulk actions');
     // ---------- Bulk actions ----------
     const selectProtected = linkTable.getByRole('checkbox', { name: 'Select localhost/protected-test', exact: true });
     const selectCsv = linkTable.getByRole('checkbox', { name: 'Select localhost/csv-check', exact: true });
@@ -959,6 +1011,7 @@ async function verify() {
     assert.equal(await selectProtected.count(), 0);
     await row('localhost/backup-check').waitFor();
 
+    assert.deepEqual(errors, [], 'page errors before: Tags');
     // ---------- Tags ----------
     await page.getByRole('navigation', { name: 'Links sections', exact: true }).getByRole('link', { name: startsWith('Tags') }).click();
     await heading('Tags').waitFor();
@@ -1001,6 +1054,7 @@ async function verify() {
     await dialog.waitFor({ state: 'hidden' });
     await noHorizontalScroll(page);
 
+    assert.deepEqual(errors, [], 'page errors before: Command palette');
     // ---------- Command palette ----------
     await page.keyboard.press('Control+k');
     const palette = page.getByRole('dialog', { name: 'Search links and pages', exact: true });
@@ -1011,6 +1065,7 @@ async function verify() {
     assert.match(page.url(), new RegExp(`#/links/${backupId}$`));
     await page.getByText('Fixture from native exchange', { exact: true }).waitFor();
 
+    assert.deepEqual(errors, [], 'page errors before: Domains');
     // ---------- Domains ----------
     await navigate('Domains');
     await heading('Domains').waitFor();
@@ -1024,6 +1079,7 @@ async function verify() {
     assert.equal(robots.status(), 200);
     assert.equal(await robots.text(), 'User-agent: *\nDisallow: /\n');
 
+    assert.deepEqual(errors, [], 'page errors before: Mapped CSV import');
     // ---------- Mapped CSV import ----------
     await navigate('Import and export');
     await heading('Import and export').waitFor();
@@ -1044,6 +1100,7 @@ async function verify() {
     const mapped = await page.request.get(publicOrigin + '/mapped-check', { maxRedirects: 0 });
     assert.equal(mapped.headers().location, 'https://example.test/mapped-check');
 
+    assert.deepEqual(errors, [], 'page errors before: Domains: delete a domain (0.9.0, domains agent)');
     // ---------- Domains: delete a domain (0.9.0, domains agent) ----------
     // moving.test gets two links, one of which also exists on spare.test. A move to spare.test is
     // blocked by the conflict, so moving.test is deleted with its links after typing its name.
@@ -1132,6 +1189,7 @@ async function verify() {
       { host: 'moving.test', links: 'delete', target: null, count: 2, environment: false },
     ]);
 
+    assert.deepEqual(errors, [], 'page errors before: Monitoring defaults');
     // ---------- Monitoring defaults ----------
     await navigate('Health');
     await heading('Health').waitFor();
@@ -1141,6 +1199,7 @@ async function verify() {
     assert.deepEqual(await monitor.json(), { enabled: false, items: [], next_after: null });
     assert.equal((await page.request.get(publicOrigin + '/api/v1/monitoring')).status(), 404);
 
+    assert.deepEqual(errors, [], 'page errors before: Settings > Operations (runtime settings; settings agent)');
     // ---------- Settings > Operations (runtime settings; settings agent) ----------
     // The Health notice links to the settings that replace MONITOR_ENABLED and the other
     // container variables. Switches apply at once, other values save through the savebar, and
@@ -1216,6 +1275,7 @@ async function verify() {
       assert.ok(settingsAudit.some(item => item.action === 'operations_settings_authorize'));
     }
 
+    assert.deepEqual(errors, [], 'page errors before: Settings > Public pages (0.9.0, public-pages agent)');
     // ---------- Settings > Public pages (0.9.0, public-pages agent) ----------
     // Fields mode edits the English missing page, the sandboxed preview shows the server's
     // rendering, saving changes the public 404, and reset restores the built-in page.
@@ -1270,6 +1330,7 @@ async function verify() {
       assert.deepEqual(pagesAudit, ['public_pages_reset', 'public_pages_update']);
     }
 
+    assert.deepEqual(errors, [], 'page errors before: Preview images (0.9.0, preview agent)');
     // ---------- Preview images (0.9.0, preview agent) ----------
     // Off by default and unavailable until title lookup is on. Lists and details show nothing
     // extra while off. Once on, rows gain a fixed-size thumbnail (a placeholder here: the
@@ -1349,6 +1410,7 @@ async function verify() {
       assert.equal(await linkTable.locator('.thumb').count(), 0);
     }
 
+    assert.deepEqual(errors, [], 'page errors before: Browser backup, staged restore, and the audit log');
     // ---------- Browser backup, staged restore, and the audit log ----------
     await navigate('System');
     await heading('System').waitFor();
@@ -1409,6 +1471,7 @@ async function verify() {
     }
     await page.setViewportSize({ width: 1360, height: 900 });
 
+    assert.deepEqual(errors, [], 'page errors before: Settings: appearance and time zone');
     // ---------- Settings: appearance and time zone ----------
     await navigate('Settings');
     await heading('Settings').waitFor();
@@ -1424,9 +1487,11 @@ async function verify() {
     await page.waitForFunction(() => localStorage.getItem('shortcircuit-timezone') === 'UTC');
     await savebar.waitFor({ state: 'hidden' });
 
+    assert.deepEqual(errors, [], 'page errors before: Accessibility in the dark and light theme');
     // ---------- Accessibility in the dark and light theme ----------
     await auditRoutes(browser, await context.storageState(), axeSource, { linkId: backupId });
 
+    assert.deepEqual(errors, [], 'page errors before: Sign-out');
     // ---------- Sign-out ----------
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
@@ -1444,6 +1509,8 @@ async function verify() {
       + 'tags, domains, monitoring defaults, browser backup and staged restore, auditing, responsive layout, '
       + 'axe WCAG 2.2 AA in both themes, and sign-out.');
   } catch (error) {
+    // Report page errors collected before the failure too, since they may have caused it.
+    if (errors.length) error.message += `\nPage errors and CSP violations so far:\n${errors.join('\n')}`;
     // SHORTCIRCUIT_ARTIFACTS names a directory for a failure screenshot of each open page.
     if (process.env.SHORTCIRCUIT_ARTIFACTS) {
       const pages = browser.contexts().flatMap(context => context.pages());
