@@ -321,3 +321,57 @@ jobs:
             --target "$RELEASE_SHA" "${channel[@]}" \
             --title "ShortCircuit $VERSION" --notes-file "$notes"
 
+  # Moves `latest` to the released digest of a version without a SemVer prerelease suffix. The
+  # manifest is copied by digest, not rebuilt, and only this job can write packages besides
+  # publish. It runs no repository code.
+  latest:
+    needs: [publish, public-pull, scan, release]
+    if: needs.publish.outputs.digest != '' && !contains(needs.publish.outputs.version, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    env:
+      VERSION: ${{ needs.publish.outputs.version }}
+      IMAGE: ${{ needs.publish.outputs.image }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - name: Tag the published digest as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$IMAGE" == "ghcr.io/buffer379x/shortcircuit:$VERSION" ]]
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          repository=${IMAGE%:*}
+          plugins=$HOME/.docker/cli-plugins
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          if [[ -d "$plugins" ]]; then
+            ln -s "$plugins" "$DOCKER_CONFIG/cli-plugins"
+          fi
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          # Without --prefer-index=false, a single image manifest would be wrapped in a new index
+          # with a different digest.
+          docker buildx imagetools create --prefer-index=false --tag "$repository:latest" "$repository@$DIGEST"
+      - name: Verify without credentials that latest resolves to the published digest
+        run: |
+          name=${IMAGE#ghcr.io/}
+          name=${name%:*}
+          accept=application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json
+          accept+=,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json
+          token=$(curl --fail --silent --show-error "https://ghcr.io/token?scope=repository:$name:pull" | jq --exit-status --raw-output .token)
+          # The digest is the hash of the exact manifest bytes, so hash the response body itself.
+          for attempt in 1 2 3 4 5 6; do
+            resolved=sha256:$(curl --fail --silent --show-error --header "Authorization: Bearer $token" \
+              --header "Accept: $accept" "https://ghcr.io/v2/$name/manifests/latest" | sha256sum | cut -d ' ' -f 1) ||
+              resolved=unavailable
+            if [[ "$resolved" == "$DIGEST" ]]; then
+              printf 'latest resolves to %s@%s\n' "ghcr.io/$name" "$DIGEST"
+              exit 0
+            fi
+            sleep 10
+          done
+          printf 'latest resolves to %s, not %s.\n' "$resolved" "$DIGEST" >&2
+          exit 1
