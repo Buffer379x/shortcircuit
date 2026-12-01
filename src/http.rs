@@ -435,7 +435,9 @@ async fn confirm(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
         match state.auth.verify_password(&password, &hash, false).await {
-            Ok(_) => attempt.release(),
+            Ok(_) => {
+                attempt.succeed();
+            }
             Err(AuthError::Unauthorized) => return Err(StatusCode::UNAUTHORIZED),
             Err(AuthError::Busy) => {
                 attempt.release();

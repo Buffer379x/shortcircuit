@@ -148,6 +148,11 @@ pub(crate) enum Event {
         job: &'static str,
         day: i64,
     },
+    /// A successful sign-in from a client key without a successful sign-in in the known-client
+    /// lifetime of this process. It names neither the client nor the account.
+    SignIn {
+        nonce: u128,
+    },
 }
 
 /// A notification event, from its API name.
@@ -383,6 +388,17 @@ impl Notifier {
                     format!("job_failed:{job}:{day}"),
                     None,
                     json!({"job": job}),
+                )
+            }
+            Event::SignIn { nonce } => {
+                if !config.wants(EventKind::SignIn) {
+                    return Ok(());
+                }
+                (
+                    "sign_in",
+                    format!("sign_in:{nonce:032x}"),
+                    None,
+                    json!({"client": "new"}),
                 )
             }
         };

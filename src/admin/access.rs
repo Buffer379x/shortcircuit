@@ -238,10 +238,40 @@ pub(super) async fn entry_access(
     let response = next.run(request).await;
     // A success, or a refusal before verification because every password worker was busy,
     // leaves the shared ceiling. Every other outcome stays charged.
-    if response.status().is_success() || response.status() == StatusCode::TOO_MANY_REQUESTS {
+    if response.status().is_success() {
+        // A success also marks the client as known, which keeps its reserve apart from other
+        // clients in its network.
+        let known = attempt.succeed();
+        if bootstrap.is_none() && !known {
+            notify_sign_in(&state).await;
+        }
+    } else if response.status() == StatusCode::TOO_MANY_REQUESTS {
         attempt.release();
     }
     Ok(response)
+}
+
+/// Queues a `sign_in` notification for a sign-in from a client key that has not signed in
+/// successfully within the known-client lifetime of this process. The event is opt-in and names
+/// neither the client nor the account.
+async fn notify_sign_in(state: &AppState) {
+    let Some(notifier) = &state.notifications else {
+        return;
+    };
+    let mut nonce = [0; 16];
+    if getrandom::fill(&mut nonce).is_err()
+        || notifier
+            .record(
+                &state.pool,
+                crate::notifications::Event::SignIn {
+                    nonce: u128::from_be_bytes(nonce),
+                },
+            )
+            .await
+            .is_err()
+    {
+        tracing::warn!("could not queue a sign-in notification");
+    }
 }
 
 async fn pending_bootstrap(state: &AppState, kind: &str) -> Result<bool, Problem> {

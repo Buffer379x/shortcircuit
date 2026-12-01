@@ -1238,3 +1238,73 @@ async fn keys_of_a_removed_host_stay_refused_after_the_host_returns() {
     );
     assert_eq!(app.bearer(&unused.token).await, StatusCode::UNAUTHORIZED);
 }
+
+async fn login_from(app: &App, peer: IpAddr, password: &str) -> Response {
+    send(
+        &app.admin,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("origin", ORIGIN)],
+        Some(json!({"username": "Owner", "password": password})),
+        Some(peer),
+    )
+    .await
+}
+
+async fn sign_in_rows(app: &App) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT payload FROM notification_outbox WHERE event = 'sign_in' ORDER BY id",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn new_sign_in_clients_are_notified_once_without_their_address() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let first = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+    // Not selected by default: nothing is queued.
+    app.configure_security_webhook(&owner).await;
+    assert_eq!(
+        login_from(&app, first, PASSWORD).await.status(),
+        StatusCode::OK
+    );
+    assert!(sign_in_rows(&app).await.is_empty());
+
+    let owner =
+        session(login_from(&app, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), PASSWORD).await).await;
+    let selected = app
+        .call(
+            &owner,
+            Method::PATCH,
+            "/api/v1/settings/operations",
+            Some(json!({"notification_events": ["security", "sign_in"]})),
+        )
+        .await;
+    assert_eq!(selected.status(), StatusCode::OK);
+    // The first client is already known; a refused attempt is not a sign-in.
+    assert_eq!(
+        login_from(&app, first, PASSWORD).await.status(),
+        StatusCode::OK
+    );
+    let second = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 44));
+    assert_eq!(
+        login_from(&app, second, "wrong-password-example")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(sign_in_rows(&app).await.is_empty());
+    for _ in 0..2 {
+        assert_eq!(
+            login_from(&app, second, PASSWORD).await.status(),
+            StatusCode::OK
+        );
+    }
+    let rows = sign_in_rows(&app).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0], r#"{"client":"new"}"#);
+    assert!(!rows[0].contains("192.0.2") && !rows[0].contains("Owner"));
+}

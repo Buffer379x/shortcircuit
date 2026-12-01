@@ -71,6 +71,8 @@ struct AppState {
     /// The live database, when browser restores are available, to discard a staged restore
     /// when the credentials are reset.
     database: Option<PathBuf>,
+    /// Notifications for events the admin listener observes, such as sign-ins.
+    notifications: Option<Notifier>,
 }
 
 /// Optional services that add routes to the admin listener.
@@ -146,6 +148,7 @@ pub fn admin_router_with(
         )),
         config: Arc::new(config),
         database: operations.as_ref().map(Operations::database),
+        notifications: notifications.clone(),
     };
 
     let settings_routes = match (&operations, runtime_settings) {

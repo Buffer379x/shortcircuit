@@ -707,3 +707,46 @@ async fn no_mutating_api_route_outside_sign_in_accepts_anonymous_requests() {
     }
     assert!(checked > 30, "{checked} routes checked");
 }
+
+#[tokio::test]
+async fn neighbors_cannot_use_up_the_reserve_of_a_known_client() {
+    let app = admin(AdminConfig::new(ORIGIN, 8080).unwrap()).await;
+    app.setup().await;
+    // The owner signed in from this address before, so it is known.
+    let owner = "198.51.100.210:40000";
+    assert_eq!(app.login(PASSWORD, owner).await, StatusCode::OK);
+    // Eight networks with eight failures each fill the ceiling of 60.
+    for client in 1..=8 {
+        let peer = format!("203.0.{client}.1:40000");
+        for _ in 0..8 {
+            let _ = app.login("wrong-password-1", &peer).await;
+        }
+    }
+    // Attackers in the owner's /24 use up that network's reserve for unknown clients.
+    for (host, status) in [
+        (1, StatusCode::UNAUTHORIZED),
+        (2, StatusCode::UNAUTHORIZED),
+        (3, StatusCode::TOO_MANY_REQUESTS),
+        (4, StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        let peer = format!("198.51.100.{host}:40000");
+        assert_eq!(app.login("wrong-password-1", &peer).await, status, "{peer}");
+    }
+    // A neighbor that never signed in waits for the next window, but the known owner still
+    // signs in with the correct password, more than once.
+    assert_eq!(
+        app.login(PASSWORD, "198.51.100.200:40000").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(app.login(PASSWORD, owner).await, StatusCode::OK);
+    assert_eq!(app.login(PASSWORD, owner).await, StatusCode::OK);
+    // A known client that fails gets no more than one reserve attempt.
+    assert_eq!(
+        app.login("wrong-password-1", owner).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.login(PASSWORD, owner).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
