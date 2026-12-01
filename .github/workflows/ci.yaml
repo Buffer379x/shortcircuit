@@ -76,6 +76,12 @@ jobs:
           test "$(curl --silent --output /dev/null --write-out '%{http_code}' --header 'Host: localhost:8081' http://127.0.0.1:8081/api/v1/links)" = "401"
           test "$(docker inspect --format '{{.Config.User}}' "$(docker compose ps -q shortcircuit)")" = "10001:10001"
           docker compose exec -T shortcircuit shortcircuit --version | grep -F "($SHORTCIRCUIT_BUILD_REVISION)"
+      # The runtime image keeps its shell for the console but no setuid or setgid file.
+      - name: Check that the image has no setuid or setgid files
+        run: |
+          container=$(docker create "$(docker compose config --images)")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker export "$container" | python3 tests/image_privileges.py
       - name: Exercise authenticated workflows and accessibility in Chromium
         run: |
           browser_deps="$RUNNER_TEMP/shortcircuit-browser"

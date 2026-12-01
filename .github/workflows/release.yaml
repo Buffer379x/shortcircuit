@@ -112,6 +112,11 @@ jobs:
           docker exec shortcircuit-template shortcircuit setup-token >/dev/null
           curl --fail --silent --show-error http://localhost:8081/favicon.png --output "$RUNNER_TEMP/favicon.png"
           cmp "$RUNNER_TEMP/favicon.png" assets/branding/favicon.png
+      - name: Check that the image has no setuid or setgid files
+        run: |
+          container=$(docker create "$IMAGE")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker export "$container" | python3 tests/image_privileges.py
       - name: Upgrade a disposable volume from 0.8.0-preview.3
         run: |
           set -euo pipefail
@@ -285,3 +290,4 @@ jobs:
             "$sboms/frontend-sbom.cdx.json" \
             --target "$RELEASE_SHA" "${channel[@]}" \
             --title "ShortCircuit $VERSION" --notes-file "$notes"
+

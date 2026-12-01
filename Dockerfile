@@ -40,10 +40,14 @@ LABEL org.opencontainers.image.title="ShortCircuit" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="1.0.0"
 # The pinned base can lag behind Debian security updates, so apply them at build time.
+# The service needs no setuid or setgid program, so their bits are removed: they stay inert
+# even when a runtime omits no-new-privileges or keeps the default capabilities. The shell stays
+# for the console.
 RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && install -d -m 0700 -o 10001 -g 10001 /data
+    && install -d -m 0700 -o 10001 -g 10001 /data \
+    && find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 COPY --from=build /build/target/release/shortcircuit /usr/local/bin/shortcircuit
 COPY LICENSE /usr/share/doc/shortcircuit/LICENSE
 COPY --from=build /notices/rust /usr/share/doc/shortcircuit/licenses/rust
