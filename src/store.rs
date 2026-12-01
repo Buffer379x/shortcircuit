@@ -677,6 +677,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unknown_free_space_reading_does_not_stop_the_upgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("upgrade.sqlite");
+        let legacy = open_database_at_version(&path, 20).await;
+        legacy.close().await;
+        // The data volume reports no blocks, like an unlimited tmpfs.
+        let _unknown = crate::resources::test_space::reading(
+            directory.path(),
+            crate::resources::Reading {
+                blocks: 0,
+                available: 0,
+                fragment: 4096,
+            },
+        );
+        let pool = open_database(&path).await.unwrap();
+        let (current, latest): (i64, i64) = (
+            sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            MIGRATIONS
+                .iter()
+                .map(|migration| migration.version)
+                .max()
+                .unwrap(),
+        );
+        assert_eq!(current, latest);
+        pool.close().await;
+        let pre_upgrade = directory.path().join("backups").join("pre-upgrade");
+        assert_eq!(std::fs::read_dir(pre_upgrade).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
     async fn disabled_link_remains_listed_and_stops_resolving() {
         let directory = tempfile::tempdir().unwrap();
         let pool = open_database(&directory.path().join("links.sqlite"))
