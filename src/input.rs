@@ -109,9 +109,34 @@ pub(crate) fn valid_slug(slug: &str) -> bool {
         })
 }
 
-pub(crate) fn link_title(value: &str) -> Option<&str> {
+/// Bidirectional controls and invisible format characters that a title never needs: they can
+/// reorder or hide the text around them where the title is shown. Zero-width joiner and
+/// non-joiner stay, because scripts such as Persian and emoji sequences need them, and so do the
+/// tag characters of subdivision flags.
+pub(crate) fn hidden_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0001}'
+    )
+}
+
+/// A link title without hidden format characters and surrounding whitespace, or `None` if it is
+/// longer than 160 characters or contains a control character.
+pub(crate) fn link_title(value: &str) -> Option<String> {
+    let value: String = value.chars().filter(|ch| !hidden_format(*ch)).collect();
     let value = value.trim();
-    (value.chars().count() <= 160 && !value.chars().any(char::is_control)).then_some(value)
+    (value.chars().count() <= 160 && !value.chars().any(char::is_control)).then(|| value.to_owned())
 }
 
 pub(crate) fn plain_description(value: &str) -> Option<&str> {

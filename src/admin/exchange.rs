@@ -18,7 +18,7 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 
 use crate::{
     domains,
-    input::{PublicHosts, normalize_host, plain_description, valid_slug, valid_target},
+    input::{PublicHosts, link_title, normalize_host, plain_description, valid_slug, valid_target},
     store::Link,
 };
 
@@ -452,9 +452,7 @@ fn validate(input: &mut ImportPage) -> Result<(), RowProblem> {
         if !valid_target(&item.target) {
             return Err(failed("target"));
         }
-        if item.title.chars().count() > 160 || item.title.chars().any(char::is_control) {
-            return Err(failed("title"));
-        }
+        item.title = link_title(&item.title).ok_or_else(|| failed("title"))?;
         if item.tags.len() > 20 {
             return Err(failed("tags"));
         }

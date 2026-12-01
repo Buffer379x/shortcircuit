@@ -715,11 +715,11 @@
                       <a class="link-title" href={href('links', l.id)} onclick={() => opened(l)}>
                         {#if l.favorite}<Icon name="star" label={tr('favorite')} />{/if}
                         {#if l.protection}<Icon name="lock" label={l.protection === 'password' ? tr('lnkProtectedPassword') : tr('oneTimeLink')} />{/if}
-                        <span class="truncate">{name}</span>
+                        <span class="truncate"><bdi>{name}</bdi></span>
                       </a>
                       <span class="link-url"><ShortUrl host={l.host} slug={l.slug} /><CopyButton value={shortUrl(l)} label={tr('copyLabel', { value: `${l.host}/${l.slug}` })} /></span>
                       <span class="dest mobile-dest"><b>{d.host}</b>{d.rest}</span>
-                      {#if l.description}<span class="link-desc truncate">{l.description}</span>{/if}
+                      {#if l.description}<span class="link-desc truncate"><bdi>{l.description}</bdi></span>{/if}
                     </div>
                     </div>
                   </td>

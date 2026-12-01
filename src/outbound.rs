@@ -30,7 +30,7 @@ use tokio::{
 };
 use url::{Host, Url};
 
-use crate::{destinations::Compiled, rate_limit::Network};
+use crate::{destinations::Compiled, input::hidden_format, rate_limit::Network};
 
 const DEADLINE: Duration = Duration::from_secs(8);
 const MAX_HOPS: u8 = 3;
@@ -1173,7 +1173,8 @@ pub(crate) fn find_ignore_case(haystack: &[u8], needle: &[u8]) -> Option<usize> 
         .position(|window| window.eq_ignore_ascii_case(needle))
 }
 
-/// Extracts the first `<title>` element as normalized plain text of at most 160 characters.
+/// Extracts the first `<title>` element as normalized plain text of at most 160 characters,
+/// without control characters, bidirectional controls, or invisible format characters.
 pub(crate) fn extract_title(body: &[u8], latin1: bool) -> Option<String> {
     let mut start = 0;
     let open = loop {
@@ -1196,7 +1197,10 @@ pub(crate) fn extract_title(body: &[u8], latin1: bool) -> Option<String> {
     let mut normalized = String::with_capacity(decoded.len().min(4 * MAX_TITLE_CHARS));
     let mut count = 0;
     for word in decoded.split_whitespace() {
-        let word: String = word.chars().filter(|ch| !ch.is_control()).collect();
+        let word: String = word
+            .chars()
+            .filter(|ch| !ch.is_control() && !hidden_format(*ch))
+            .collect();
         if word.is_empty() {
             continue;
         }
@@ -1638,6 +1642,35 @@ mod tests {
                 .as_str(),
             "https://example.test/?a=1"
         );
+    }
+
+    #[test]
+    fn titles_drop_bidirectional_and_invisible_format_characters() {
+        let body =
+            "<title>A\u{202e}evil\u{202c} \u{200b}zw &#8238;x&#x2066;y \u{feff}B\u{2060}</title>";
+        assert_eq!(
+            extract_title(body.as_bytes(), false).as_deref(),
+            Some("Aevil zw xy B")
+        );
+        // Joiners stay: emoji sequences and scripts such as Persian need them.
+        let joined = "<title>\u{1f469}\u{200d}\u{1f4bb} \u{645}\u{200c}\u{6cc}</title>";
+        assert_eq!(
+            extract_title(joined.as_bytes(), false).as_deref(),
+            Some("\u{1f469}\u{200d}\u{1f4bb} \u{645}\u{200c}\u{6cc}")
+        );
+        assert_eq!(
+            extract_title("<title>\u{202e}\u{200b}</title>".as_bytes(), false),
+            None
+        );
+        let mut inputs = generated::Inputs::new(0x5eed_0024);
+        for _ in 0..5_000 {
+            let mut wrapped = b"<title>".to_vec();
+            wrapped.extend_from_slice(&inputs.bytes(16));
+            wrapped.extend_from_slice("\u{202e}&#x202E;</title>".as_bytes());
+            if let Some(title) = extract_title(&wrapped, false) {
+                assert!(!title.chars().any(crate::input::hidden_format), "{title:?}");
+            }
+        }
     }
 
     #[test]

@@ -194,8 +194,8 @@
                 {#each differences as difference (difference.label)}
                   <div class="diff">
                     <span class="diff-label">{difference.label}</span>
-                    <del class="mono"><span class="visually-hidden">{tr('historyPrevious')}: </span>{difference.before}</del>
-                    <ins class="mono"><span class="visually-hidden">{tr('historyCurrent')}: </span>{difference.after}</ins>
+                    <del class="mono"><span class="visually-hidden">{tr('historyPrevious')}: </span><bdi>{difference.before}</bdi></del>
+                    <ins class="mono"><span class="visually-hidden">{tr('historyCurrent')}: </span><bdi>{difference.after}</bdi></ins>
                   </div>
                 {:else}
                   <p class="muted small">{tr('historyCompareEqual')}</p>

@@ -277,7 +277,7 @@
           {#if protection}<span class="badge" data-tone="accent"><Icon name="lock" />{protection === 'password' ? tr('protectionPassword') : tr('protectionOneTime')}</span>{/if}
           {#if link.favorite}<span class="badge"><Icon name="star" />{tr('favorite')}</span>{/if}
         </div>
-        <h1 id="{uid}-name" tabindex="-1">{name}</h1>
+        <h1 id="{uid}-name" tabindex="-1"><bdi>{name}</bdi></h1>
         <div class="hero-url">
           <span class="short"><span class="host">{link.host}/</span><span class="slug">{link.slug}</span></span>
           <CopyButton value={url} size="md" />

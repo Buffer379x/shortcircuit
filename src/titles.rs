@@ -375,7 +375,7 @@ impl TitleLookup {
             {
                 Ok(page) => {
                     let title = match page.title.as_deref().and_then(link_title) {
-                        Some(title) if !title.is_empty() => Outcome::Applied(title.to_owned()),
+                        Some(title) if !title.is_empty() => Outcome::Applied(title),
                         _ => Outcome::NoTitle,
                     };
                     let preview = match &preview {

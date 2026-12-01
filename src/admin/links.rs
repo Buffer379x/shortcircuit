@@ -237,9 +237,7 @@ fn forbidden() -> Problem {
 }
 
 fn title(value: String) -> Result<String, Problem> {
-    link_title(&value)
-        .map(str::to_owned)
-        .ok_or_else(|| Problem::invalid("invalid_title"))
+    link_title(&value).ok_or_else(|| Problem::invalid("invalid_title"))
 }
 
 fn description(value: String) -> Result<String, Problem> {

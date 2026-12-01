@@ -98,7 +98,7 @@ impl Metadata {
         let tags = link_tags(self.tags).ok_or(RestoreError::Invalid("invalid_tags"))?;
         Ok(LinkUpdate {
             target: Some(self.target),
-            title: Some(title.to_owned()),
+            title: Some(title),
             description,
             enabled: Some(self.enabled),
             analytics_enabled: Some(self.analytics_enabled),

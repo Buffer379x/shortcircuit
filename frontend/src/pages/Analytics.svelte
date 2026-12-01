@@ -451,7 +451,7 @@
               <tbody>
                 {#each traffic.items as link (link.id)}
                   <tr>
-                    <td><a class="cell-link" href={href('links', link.id, { tab: 'analytics' })}>{#if link.title}<span class="truncate">{link.title}</span>{/if}<span class="mono muted">{link.host}/{link.slug}</span></a></td>
+                    <td><a class="cell-link" href={href('links', link.id, { tab: 'analytics' })}>{#if link.title}<span class="truncate"><bdi>{link.title}</bdi></span>{/if}<span class="mono muted">{link.host}/{link.slug}</span></a></td>
                     <td class="r num">{num(link.today)}</td>
                     <td class="r num">{average.format(link.baseline_average)}</td>
                   </tr>

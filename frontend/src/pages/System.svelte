@@ -892,7 +892,7 @@
                         <div class="delivery">
                           <Badge state={view(tone, icon, tr(label))} />
                           {#if item.failure}<span class="muted xs">{tr(lookupFailures[item.failure])}</span>{/if}
-                          {#if item.title}<span class="secondary xs">{item.title}</span>{/if}
+                          {#if item.title}<span class="secondary xs"><bdi>{item.title}</bdi></span>{/if}
                         </div>
                       </td>
                       <td class="muted nowrap"><time datetime={new Date((item.completed_at ?? item.requested_at) * 1000).toISOString()}>{stamp(item.completed_at ?? item.requested_at)}</time></td>
