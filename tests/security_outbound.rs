@@ -1,0 +1,252 @@
+//! Outgoing requests: the address and destination policies, the failure codes that
+//! administrators see, and the outbound configuration that the container provides.
+//!
+//! Every destination here is refused before a connection opens. Run the suite without network
+//! access anyway; a regression would try to connect.
+
+use std::collections::HashMap;
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
+    response::Response,
+};
+use serde_json::{Value, json};
+use shortcircuit::{
+    AdminConfig, AdminServices, Auth, BootstrapKind, Monitor, Notifier, Operations,
+    OperationsEnvironment, PublicHosts, RateLimit, RuntimeSettings, TitleLookup, TrustedProxies,
+    admin_router_with, open_database,
+};
+use tower::ServiceExt;
+
+const ORIGIN: &str = "https://admin.example";
+const HOST: &str = "admin.example";
+const PASSWORD: &str = "synthetic-admin-password";
+
+struct App {
+    _temp: tempfile::TempDir,
+    admin: Router,
+    cookie: String,
+    csrf: String,
+}
+
+fn environment(container: &[(&str, &str)]) -> Result<OperationsEnvironment, String> {
+    let values: HashMap<String, String> = container
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
+    OperationsEnvironment::from_env(move |name| values.get(name).cloned())
+}
+
+impl App {
+    async fn start(container: &[(&str, &str)]) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        Self::start_in(temp, container).await
+    }
+
+    async fn start_in(temp: tempfile::TempDir, container: &[(&str, &str)]) -> Self {
+        let database = temp.path().join("outbound.db");
+        let pool = open_database(&database).await.unwrap();
+        let settings = RuntimeSettings::load(&pool, environment(container).unwrap())
+            .await
+            .unwrap();
+        let notifier = Notifier::new(&settings);
+        let admin = admin_router_with(
+            pool.clone(),
+            PublicHosts::parse("go.example").unwrap(),
+            AdminConfig::new(ORIGIN, 8080)
+                .unwrap()
+                .with_access_controls(
+                    TrustedProxies::default(),
+                    RateLimit::PASSWORD_DEFAULT,
+                    RateLimit::SENSITIVE_DEFAULT,
+                    RateLimit::new(5_000, 5_000).unwrap(),
+                ),
+            AdminServices {
+                operations: Some(Operations::new(database).with_settings(settings.clone())),
+                monitor: Some(Monitor::new(&settings, notifier.clone())),
+                titles: Some(TitleLookup::new(&settings)),
+                notifications: Some(notifier),
+                runtime_settings: Some(settings),
+                ..AdminServices::default()
+            },
+        );
+        let token = Auth::new(pool.clone())
+            .issue_bootstrap(BootstrapKind::Setup)
+            .await
+            .unwrap();
+        let response = send(
+            &admin,
+            Method::POST,
+            "/api/v1/auth/setup",
+            &[("origin", ORIGIN)],
+            Some(json!({"token": token, "username": "Owner", "password": PASSWORD})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let csrf = body(response).await["csrf"].as_str().unwrap().to_owned();
+        Self {
+            _temp: temp,
+            admin,
+            cookie,
+            csrf,
+        }
+    }
+
+    async fn call(&self, method: Method, path: &str, input: Option<Value>) -> (StatusCode, Value) {
+        let headers = [
+            ("cookie", self.cookie.as_str()),
+            ("origin", ORIGIN),
+            ("x-csrf-token", self.csrf.as_str()),
+        ];
+        let response = send(&self.admin, method, path, &headers, input).await;
+        let status = response.status();
+        (status, body(response).await)
+    }
+
+    async fn link(&self, slug: &str, target: &str) -> i64 {
+        let (status, value) = self
+            .call(
+                Method::POST,
+                "/api/v1/links",
+                Some(json!({"host": "go.example", "slug": slug, "target": target})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        value["id"].as_i64().unwrap()
+    }
+
+    /// Enrolls a link and checks it once. Returns the stored status and failure code.
+    async fn check(&self, id: i64) -> (String, Option<String>) {
+        let (status, _) = self
+            .call(
+                Method::PATCH,
+                &format!("/api/v1/monitoring/links/{id}"),
+                Some(json!({"enabled": true})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, value) = self
+            .call(
+                Method::POST,
+                &format!("/api/v1/monitoring/links/{id}/check"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        (
+            value["status"].as_str().unwrap().to_owned(),
+            value["failure"].as_str().map(str::to_owned),
+        )
+    }
+}
+
+async fn send(
+    router: &Router,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    input: Option<Value>,
+) -> Response {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, HOST);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = match input {
+        Some(input) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(input.to_string())),
+        None => builder.body(Body::empty()),
+    };
+    router.clone().oneshot(request.unwrap()).await.unwrap()
+}
+
+async fn body(response: Response) -> Value {
+    let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn health_checks_refuse_denied_networks_before_connecting() {
+    let app = App::start(&[
+        ("MONITOR_ENABLED", "true"),
+        ("OUTBOUND_DENY_NETWORKS", "93.184.216.0/24, 2606:4700::/32"),
+    ])
+    .await;
+    for (slug, target) in [
+        ("v4", "http://93.184.216.34/"),
+        ("v6", "https://[2606:4700::1111]/"),
+        ("mapped", "http://[::ffff:93.184.216.34]/"),
+    ] {
+        let id = app.link(slug, target).await;
+        assert_eq!(
+            app.check(id).await,
+            ("unknown".to_owned(), Some("blocked".to_owned())),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn the_deny_list_is_checked_at_startup() {
+    for invalid in ["93.184.216.0/33", "not-a-network", "0.0.0.0/0"] {
+        let error = environment(&[("OUTBOUND_DENY_NETWORKS", invalid)])
+            .err()
+            .unwrap_or_else(|| panic!("{invalid} accepted"));
+        assert!(error.contains("OUTBOUND_DENY_NETWORKS"), "{error}");
+    }
+    let many = vec!["198.51.7.1"; 65].join(",");
+    assert!(environment(&[("OUTBOUND_DENY_NETWORKS", many.as_str())]).is_err());
+    assert!(environment(&[("OUTBOUND_DENY_NETWORKS", "")]).is_ok());
+}
+
+#[tokio::test]
+async fn refused_and_unresolvable_names_share_one_failure_code() {
+    let app = App::start(&[("MONITOR_ENABLED", "true")]).await;
+    for (slug, target) in [
+        ("private", "http://10.0.0.1/"),
+        ("loopback", "http://127.0.0.1/"),
+        ("local", "http://printer.local/"),
+        ("missing", "http://name-that-does-not-exist.invalid/"),
+    ] {
+        let id = app.link(slug, target).await;
+        assert_eq!(
+            app.check(id).await,
+            ("unknown".to_owned(), Some("blocked".to_owned())),
+            "{target}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn health_checks_apply_the_destination_policy() {
+    let app = App::start(&[("MONITOR_ENABLED", "true")]).await;
+    // Saved before the block rule existed, so the write check did not refuse it.
+    let id = app.link("old", "http://blocked.example/page").await;
+    let (status, value) = app
+        .call(
+            Method::PATCH,
+            "/api/v1/destination-policy",
+            Some(json!({
+                "enabled": true,
+                "rules": [{"host": "blocked.example", "action": "block"}]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        app.check(id).await,
+        ("unknown".to_owned(), Some("policy".to_owned()))
+    );
+}

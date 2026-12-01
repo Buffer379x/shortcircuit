@@ -23,7 +23,7 @@ use crate::{
         self, EventKind, NotificationConfig, NotificationEnv, default_events, event_name,
         parse_event,
     },
-    outbound::valid_authorization,
+    outbound::{DenyList, Fetcher, valid_authorization},
 };
 
 const DEFAULT_MONITOR_INTERVAL: u16 = 24;
@@ -72,6 +72,8 @@ pub struct OperationsEnvironment {
     backup_interval: Option<u16>,
     backup_keep: Option<u16>,
     notifications: NotificationEnv,
+    /// Networks that outgoing requests never reach. Environment-only.
+    outbound: DenyList,
 }
 
 impl OperationsEnvironment {
@@ -123,6 +125,7 @@ impl OperationsEnvironment {
             backup_interval,
             backup_keep,
             notifications: NotificationEnv::from_env(&read)?,
+            outbound: DenyList::from_env(read("OUTBOUND_DENY_NETWORKS").as_deref())?,
         })
     }
 }
@@ -601,6 +604,9 @@ pub struct RuntimeSettings(Arc<Shared>);
 
 struct Shared {
     env: OperationsEnvironment,
+    /// The one outbound client that every job shares, so its permits, per-destination limit,
+    /// lookup pool, and deny list bound all outgoing requests together.
+    fetcher: Fetcher,
     current: watch::Sender<Arc<Effective>>,
     /// One save at a time, so the published value always matches the database.
     saving: Mutex<()>,
@@ -631,6 +637,7 @@ impl RuntimeSettings {
         let effective = resolve(&env, saved, false)
             .unwrap_or_else(|_| unreachable!("lenient resolution repairs every combination"));
         Self(Arc::new(Shared {
+            fetcher: Fetcher::new(env.outbound.clone()),
             env,
             current: watch::Sender::new(Arc::new(effective)),
             saving: Mutex::new(()),
@@ -644,6 +651,11 @@ impl RuntimeSettings {
             OperationsEnvironment::from_env(read)?,
             &Saved::default(),
         ))
+    }
+
+    /// The shared outbound client.
+    pub(crate) fn fetcher(&self) -> Fetcher {
+        self.0.fetcher.clone()
     }
 
     pub(crate) fn current(&self) -> Arc<Effective> {
@@ -1018,5 +1030,14 @@ mod tests {
             applied.notification_click_milestones.as_deref(),
             Some("10,100")
         );
+    }
+
+    #[test]
+    fn outbound_deny_networks_are_validated_at_startup() {
+        env(&[("OUTBOUND_DENY_NETWORKS", "203.0.114.0/24, 2001:db9:1::/48")]);
+        for invalid in ["203.0.114.0/33", "not-a-network", "0.0.0.0/0"] {
+            let error = env_error(&[("OUTBOUND_DENY_NETWORKS", invalid)]);
+            assert!(error.contains("OUTBOUND_DENY_NETWORKS"), "{error}");
+        }
     }
 }

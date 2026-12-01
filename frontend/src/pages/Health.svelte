@@ -43,7 +43,7 @@
 
   const failures: Record<string, keyof Messages> = {
     blocked: 'monitorBlocked', busy: 'monitorBusy', dns: 'monitorDns', timeout: 'monitorTimeout',
-    connection: 'monitorConnection', protocol: 'monitorProtocol',
+    connection: 'monitorConnection', protocol: 'monitorProtocol', policy: 'titlePolicy',
   };
   const order: Record<Health, number> = { down: 0, warning: 1, redirect: 2, pending: 3, up: 4, unchecked: 5 };
   const tiles: [Filter, keyof Messages, IconName][] = [
@@ -338,7 +338,7 @@
                 <tr aria-busy={working?.endsWith(`:${item.id}`) || undefined}>
                   <td class="c-link">
                     <a class="cell-link" href={href('links', item.id, { tab: 'health' })}>
-                      {#if link?.title}<span class="truncate">{link.title}</span>{/if}<ShortUrl host={item.host} slug={item.slug} />
+                      {#if link?.title}<span class="truncate"><bdi>{link.title}</bdi></span>{/if}<ShortUrl host={item.host} slug={item.slug} />
                     </a>
                   </td>
                   <td class="c-dest">

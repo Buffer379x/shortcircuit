@@ -1,7 +1,18 @@
+//! The one outgoing HTTP client of the process.
+//!
+//! Health checks, domain checks, title lookups, preview images, and webhook deliveries all go
+//! through one shared `Fetcher`. It validates every URL and every redirect hop, resolves names
+//! through a bounded lookup pool, pins each connection to the validated addresses with
+//! `resolve_to_addrs` and a resolver that refuses every other name, and bounds concurrency
+//! across all jobs and per destination host. Refusals that depend on the network, such as a
+//! name that resolves to a private address or does not resolve, are reported as one `blocked`
+//! failure; the detailed reason is written only to the server log.
+
 use std::{
+    collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -13,10 +24,13 @@ use reqwest::{
         LOCATION,
     },
 };
-use tokio::{net::lookup_host, sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::timeout,
+};
 use url::{Host, Url};
 
-use crate::rate_limit::Network;
+use crate::{destinations::Compiled, rate_limit::Network};
 
 const DEADLINE: Duration = Duration::from_secs(8);
 const MAX_HOPS: u8 = 3;
@@ -29,9 +43,27 @@ pub(crate) const MAX_TITLE_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 160;
 const MAX_CONNECTOR_NETWORKS: usize = 16;
+/// Requests in flight across every outbound job.
+const FETCH_PERMITS: usize = 4;
+/// Requests in flight to one destination host.
+const PER_DESTINATION: usize = 2;
+/// Blocking DNS lookups in flight. A lookup cannot be cancelled once it runs, so a lookup that
+/// outlives its request keeps its slot until the system resolver returns, and new lookups are
+/// refused as `busy` while every slot is taken.
+const MAX_LOOKUPS: usize = 4;
+const MAX_DENY_NETWORKS: usize = 64;
+/// The shared outbound client. Clones share the permits, the per-destination limit, the lookup
+/// pool, and the deny list.
+#[derive(Clone)]
+pub(crate) struct Fetcher(Arc<Shared>);
 
-pub(crate) struct Fetcher {
+struct Shared {
     permits: Semaphore,
+    /// Requests in flight per destination host. An entry exists only while a request holds it,
+    /// so the map never has more than `FETCH_PERMITS` entries.
+    destinations: Mutex<HashMap<String, usize>>,
+    deny: DenyList,
+    resolver: Resolver,
     reach: Reach,
 }
 
@@ -61,17 +93,28 @@ impl From<Failure> for ImageFailure {
     }
 }
 
+/// Why an outgoing request failed, as administrators see it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Failure {
+    /// Refused by the address policy, or the name did not resolve. Both look the same from
+    /// outside, so a result cannot tell which internal names exist.
     Blocked,
     Busy,
-    Dns,
     Timeout,
     Connection,
     Protocol,
     /// The response was not an HTML document.
     NotHtml,
+    /// A URL on the way, including a redirect hop, is refused by the destination policy.
+    Policy,
+}
+
+/// Records why a destination was refused in the server log, without the destination, and
+/// returns the failure that administrators see.
+fn refused(reason: &'static str) -> Failure {
+    tracing::info!(reason, "outbound destination refused");
+    Failure::Blocked
 }
 
 #[derive(serde::Serialize)]
@@ -81,31 +124,99 @@ pub(crate) struct Probe {
     pub(crate) elapsed_ms: u64,
 }
 
-impl Fetcher {
-    pub(crate) fn new() -> Self {
-        Self {
-            permits: Semaphore::new(4),
-            reach: Reach::default(),
+/// Holds one fetch permit and one slot of a destination host until it is dropped.
+struct Slot<'a> {
+    _permit: SemaphorePermit<'a>,
+    shared: &'a Shared,
+    host: String,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut destinations = self
+            .shared
+            .destinations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = destinations.get_mut(&self.host) {
+            *count -= 1;
+            if *count == 0 {
+                destinations.remove(&self.host);
+            }
         }
+    }
+}
+
+impl Fetcher {
+    pub(crate) fn new(deny: DenyList) -> Self {
+        Self::build(deny, Resolver::system(), Reach::default())
+    }
+
+    fn build(deny: DenyList, resolver: Resolver, reach: Reach) -> Self {
+        Self(Arc::new(Shared {
+            permits: Semaphore::new(FETCH_PERMITS),
+            destinations: Mutex::new(HashMap::new()),
+            deny,
+            resolver,
+            reach,
+        }))
     }
 
     /// A fetcher that also reaches `http://127.0.0.1:<port>`, for synthetic local servers in unit
     /// tests. Every other address, including other loopback ports, stays refused.
     #[cfg(test)]
     pub(crate) fn with_test_port(port: u16) -> Self {
-        Self {
-            permits: Semaphore::new(4),
-            reach: Reach {
+        Self::build(
+            DenyList::default(),
+            Resolver::system(),
+            Reach {
                 test_port: Some(port),
             },
-        }
+        )
     }
 
-    pub(crate) async fn probe(&self, target: &str) -> Result<Probe, Failure> {
-        let _permit = self.permits.try_acquire().map_err(|_| Failure::Busy)?;
+    /// A fetcher with a synthetic resolver and deny list, for unit tests.
+    #[cfg(test)]
+    fn with_resolver(deny: DenyList, resolver: Resolver) -> Self {
+        Self::build(deny, resolver, Reach::default())
+    }
+
+    /// Takes a shared permit and a slot for the URL's host, or reports `busy`.
+    fn slot(&self, url: &Url) -> Result<Slot<'_>, Failure> {
+        let permit = self.0.permits.try_acquire().map_err(|_| Failure::Busy)?;
+        let host = url
+            .host_str()
+            .unwrap_or_default()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let mut destinations = self
+            .0
+            .destinations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let count = destinations.entry(host.clone()).or_insert(0);
+        if *count >= PER_DESTINATION {
+            return Err(Failure::Busy);
+        }
+        *count += 1;
+        Ok(Slot {
+            _permit: permit,
+            shared: &self.0,
+            host,
+        })
+    }
+
+    /// Checks a URL with HEAD, or a one-byte GET where HEAD is refused. With a destination
+    /// policy, every hop must pass it.
+    pub(crate) async fn probe(
+        &self,
+        target: &str,
+        policy: Option<&Compiled>,
+    ) -> Result<Probe, Failure> {
         let started = Instant::now();
         let url = parse_url(target)?;
-        let (response, redirects) = timeout(DEADLINE, follow(url, Mode::Probe, self.reach))
+        let _slot = self.slot(&url)?;
+        let (response, redirects) = timeout(DEADLINE, self.follow(url, Mode::Probe, policy))
             .await
             .map_err(|_| Failure::Timeout)??;
         Ok(Probe {
@@ -118,12 +229,17 @@ impl Fetcher {
     /// Fetches the start of an HTML page and extracts its title as plain text. With `head`, it
     /// keeps reading to the end of the document head and returns those bytes for preview
     /// metadata, so the title and the preview share one page request. Each redirect hop is
-    /// revalidated, and at most `MAX_TITLE_BYTES` are read.
-    pub(crate) async fn fetch_page(&self, target: &str, head: bool) -> Result<Page, Failure> {
-        let _permit = self.permits.try_acquire().map_err(|_| Failure::Busy)?;
-        let url = self.reach.parse(target)?;
+    /// revalidated and must pass the destination policy, and at most `MAX_TITLE_BYTES` are read.
+    pub(crate) async fn fetch_page(
+        &self,
+        target: &str,
+        head: bool,
+        policy: &Compiled,
+    ) -> Result<Page, Failure> {
+        let url = self.0.reach.parse(target)?;
+        let _slot = self.slot(&url)?;
         timeout(DEADLINE, async {
-            let (mut response, _) = follow(url, Mode::Page, self.reach).await?;
+            let (mut response, _) = self.follow(url, Mode::Page, Some(policy)).await?;
             if !response.status().is_success() {
                 return Err(Failure::Protocol);
             }
@@ -180,13 +296,18 @@ impl Fetcher {
     }
 
     /// Fetches one preview image through the same public address policy, with every redirect
-    /// revalidated. Only raster image responses of at most `MAX_IMAGE_BYTES` are read; SVG,
-    /// HTML, and other documents are refused before their body is read.
-    pub(crate) async fn fetch_image(&self, target: &str) -> Result<Vec<u8>, ImageFailure> {
-        let _permit = self.permits.try_acquire().map_err(|_| Failure::Busy)?;
-        let url = self.reach.parse(target)?;
+    /// revalidated and checked against the destination policy. Only raster image responses of
+    /// at most `MAX_IMAGE_BYTES` are read; SVG, HTML, and other documents are refused before
+    /// their body is read.
+    pub(crate) async fn fetch_image(
+        &self,
+        target: &str,
+        policy: &Compiled,
+    ) -> Result<Vec<u8>, ImageFailure> {
+        let url = self.0.reach.parse(target)?;
+        let _slot = self.slot(&url)?;
         timeout(DEADLINE, async {
-            let (mut response, _) = follow(url, Mode::Image, self.reach).await?;
+            let (mut response, _) = self.follow(url, Mode::Image, Some(policy)).await?;
             if !response.status().is_success() {
                 return Err(Failure::Protocol.into());
             }
@@ -225,11 +346,11 @@ impl Fetcher {
 
     /// Posts JSON to a configured webhook. Redirects are never followed.
     pub(crate) async fn deliver(&self, webhook: &Webhook, json: Vec<u8>) -> Result<(), Failure> {
-        let _permit = self.permits.try_acquire().map_err(|_| Failure::Busy)?;
+        let _slot = self.slot(&webhook.url)?;
         timeout(DEADLINE, async {
             let client = match &webhook.connector {
-                Some(connector) => connector_client(&webhook.url, connector).await?,
-                None => pinned_client(&webhook.url).await?,
+                Some(connector) => self.connector_client(&webhook.url, connector).await?,
+                None => self.pinned_client(&webhook.url).await?,
             };
             let mut request = client
                 .post(webhook.url.clone())
@@ -248,6 +369,150 @@ impl Fetcher {
         })
         .await
         .map_err(|_| Failure::Timeout)?
+    }
+
+    async fn follow(
+        &self,
+        mut url: Url,
+        mode: Mode,
+        policy: Option<&Compiled>,
+    ) -> Result<(Response, u8), Failure> {
+        let mut method = match mode {
+            Mode::Probe => Method::HEAD,
+            Mode::Page | Mode::Image => Method::GET,
+        };
+        for hops in 0..=MAX_HOPS {
+            // The destination policy applies to every hop, so a permitted destination cannot
+            // redirect the server to a host the policy refuses.
+            if policy.is_some_and(|policy| !policy.permits(url.as_str())) {
+                return Err(Failure::Policy);
+            }
+            let client = self.client(&url).await?;
+            let mut response = send(&client, method.clone(), url.clone(), mode).await?;
+            if method == Method::HEAD
+                && matches!(
+                    response.status(),
+                    StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+                )
+            {
+                method = Method::GET;
+                drop(response);
+                response = send(&client, method.clone(), url.clone(), mode).await?;
+            }
+            if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                return Ok((response, hops));
+            }
+            if hops == MAX_HOPS {
+                return Err(Failure::Protocol);
+            }
+            let mut locations = response.headers().get_all(LOCATION).iter();
+            let location = locations
+                .next()
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty() && value.len() <= MAX_URL)
+                .ok_or(Failure::Protocol)?;
+            if locations.next().is_some() {
+                return Err(Failure::Protocol);
+            }
+            let next = url.join(location).map_err(|_| Failure::Protocol)?;
+            url = self.0.reach.validate(next)?;
+        }
+        Err(Failure::Protocol)
+    }
+
+    async fn client(&self, url: &Url) -> Result<Client, Failure> {
+        if self.0.reach.test_origin(url) {
+            return base_builder().build().map_err(|_| Failure::Protocol);
+        }
+        self.pinned_client(url).await
+    }
+
+    /// Why the public policy refuses an address, or `None` if it may be reached.
+    fn refusal(&self, ip: IpAddr) -> Option<&'static str> {
+        let public = match ip {
+            IpAddr::V4(ip) => public_ipv4(ip),
+            IpAddr::V6(ip) => public_ipv6(ip),
+        };
+        if !public {
+            Some("nonpublic_address")
+        } else if self.0.deny.denies(ip) {
+            Some("denied_network")
+        } else {
+            None
+        }
+    }
+
+    /// A client restricted to validated public addresses on port 80 or 443.
+    async fn pinned_client(&self, url: &Url) -> Result<Client, Failure> {
+        let port = url.port_or_known_default().ok_or(Failure::Blocked)?;
+        let builder = base_builder();
+        let literal = match url.host().ok_or(Failure::Blocked)? {
+            Host::Ipv4(ip) => IpAddr::V4(ip),
+            Host::Ipv6(ip) => IpAddr::V6(ip),
+            Host::Domain(name) => {
+                let canonical = name.trim_end_matches('.');
+                if !canonical.contains('.')
+                    || canonical.ends_with(".localhost")
+                    || canonical.ends_with(".local")
+                {
+                    return Err(refused("local_name"));
+                }
+                let absolute = format!("{canonical}.");
+                let candidates = self.0.resolver.resolve(&absolute, port).await?;
+                let addresses =
+                    approved_addresses(candidates, |ip| self.refusal(ip)).map_err(refused)?;
+                return builder
+                    .resolve_to_addrs(name, &addresses)
+                    .build()
+                    .map_err(|_| Failure::Protocol);
+            }
+        };
+        if let Some(reason) = self.refusal(literal) {
+            return Err(refused(reason));
+        }
+        builder.build().map_err(|_| Failure::Protocol)
+    }
+
+    /// Why a connector refuses an address, or `None` if it may be reached.
+    fn connector_refusal(&self, connector: &Connector, ip: IpAddr) -> Option<&'static str> {
+        if !connector.permits(ip) {
+            Some("outside_connector_networks")
+        } else if self.0.deny.denies_configured(ip) {
+            Some("denied_network")
+        } else {
+            None
+        }
+    }
+
+    /// A client restricted to the connector's pinned origin and address ranges. The operator's
+    /// deny list applies here too; the automatically denied local networks do not, because a
+    /// connector exists to reach a receiver on the local network.
+    async fn connector_client(&self, url: &Url, connector: &Connector) -> Result<Client, Failure> {
+        if !connector.matches(url) {
+            return Err(Failure::Blocked);
+        }
+        let mut builder = base_builder();
+        for root in &connector.roots {
+            builder = builder.add_root_certificate(root.clone());
+        }
+        let refusal = |ip: IpAddr| self.connector_refusal(connector, ip);
+        let literal = match url.host().ok_or(Failure::Blocked)? {
+            Host::Ipv4(ip) => IpAddr::V4(ip),
+            Host::Ipv6(ip) => IpAddr::V6(ip),
+            Host::Domain(name) => {
+                let absolute = format!("{}.", name.trim_end_matches('.'));
+                let candidates = self.0.resolver.resolve(&absolute, connector.port).await?;
+                let addresses = approved_addresses(candidates, refusal).map_err(refused)?;
+                return builder
+                    .resolve_to_addrs(name, &addresses)
+                    .build()
+                    .map_err(|_| Failure::Protocol);
+            }
+        };
+        if let Some(reason) = refusal(literal) {
+            return Err(refused(reason));
+        }
+        builder.build().map_err(|_| Failure::Protocol)
     }
 }
 
@@ -298,52 +563,210 @@ impl Reach {
         }
         validate_url(url)
     }
+}
 
-    async fn client(self, url: &Url) -> Result<Client, Failure> {
-        if self.test_origin(url) {
-            return base_builder().build().map_err(|_| Failure::Protocol);
-        }
-        pinned_client(url).await
+/// Networks that outgoing requests never reach, on top of the built-in public address policy:
+/// the operator's `OUTBOUND_DENY_NETWORKS` and the networks of the container's own interfaces
+/// and its default gateways.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DenyList {
+    configured: Vec<Network>,
+    local: Vec<Network>,
+}
+
+impl DenyList {
+    pub(crate) fn new(configured: Vec<Network>, local: Vec<Network>) -> Self {
+        Self { configured, local }
+    }
+
+    /// Parses `OUTBOUND_DENY_NETWORKS` and adds the local networks of this system.
+    pub(crate) fn from_env(value: Option<&str>) -> Result<Self, String> {
+        let configured = parse_deny_networks(value.unwrap_or_default())?;
+        let local = local_networks();
+        tracing::info!(
+            configured = configured.len(),
+            local = local.len(),
+            "outbound requests deny the configured and local networks"
+        );
+        Ok(Self::new(configured, local))
+    }
+
+    fn denies(&self, ip: IpAddr) -> bool {
+        self.denies_configured(ip) || self.local.iter().any(|network| network.contains(ip))
+    }
+
+    fn denies_configured(&self, ip: IpAddr) -> bool {
+        self.configured.iter().any(|network| network.contains(ip))
     }
 }
 
-async fn follow(mut url: Url, mode: Mode, reach: Reach) -> Result<(Response, u8), Failure> {
-    let mut method = match mode {
-        Mode::Probe => Method::HEAD,
-        Mode::Page | Mode::Image => Method::GET,
-    };
-    for hops in 0..=MAX_HOPS {
-        let client = reach.client(&url).await?;
-        let mut response = send(&client, method.clone(), url.clone(), mode).await?;
-        if method == Method::HEAD
-            && matches!(
-                response.status(),
-                StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
-            )
-        {
-            method = Method::GET;
-            drop(response);
-            response = send(&client, method.clone(), url.clone(), mode).await?;
-        }
-        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-            return Ok((response, hops));
-        }
-        if hops == MAX_HOPS {
-            return Err(Failure::Protocol);
-        }
-        let mut locations = response.headers().get_all(LOCATION).iter();
-        let location = locations
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty() && value.len() <= MAX_URL)
-            .ok_or(Failure::Protocol)?;
-        if locations.next().is_some() {
-            return Err(Failure::Protocol);
-        }
-        let next = url.join(location).map_err(|_| Failure::Protocol)?;
-        url = reach.validate(next)?;
+fn parse_deny_networks(value: &str) -> Result<Vec<Network>, String> {
+    let error = "OUTBOUND_DENY_NETWORKS must list up to 64 IP addresses or CIDR networks";
+    let networks = value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .take(MAX_DENY_NETWORKS + 1)
+        .map(|entry| Network::parse(entry, error))
+        .collect::<Result<Vec<_>, _>>()?;
+    if networks.len() > MAX_DENY_NETWORKS {
+        return Err(error.into());
     }
-    Err(Failure::Protocol)
+    Ok(networks)
+}
+
+/// The networks of this system's interfaces and its default gateways, read from `/proc`. A
+/// container sees only its own network namespace. Unreadable files add nothing.
+fn local_networks() -> Vec<Network> {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let mut networks = ipv4_routes(&read("/proc/net/route"));
+    networks.extend(ipv4_addresses(&read("/proc/net/fib_trie")));
+    networks.extend(ipv6_addresses(&read("/proc/net/if_inet6")));
+    networks.extend(ipv6_gateways(&read("/proc/net/ipv6_route")));
+    networks
+}
+
+/// A network for an address and prefix, unless the prefix is so short that it would deny a
+/// large part of the internet: a misread or unusual route must not disable every fetch.
+fn local_network(address: IpAddr, prefix: u32) -> Option<Network> {
+    let minimum = match address {
+        IpAddr::V4(_) => 8,
+        IpAddr::V6(_) => 16,
+    };
+    if prefix < minimum {
+        return None;
+    }
+    Network::parse(&format!("{address}/{prefix}"), "").ok()
+}
+
+/// On-link IPv4 networks and the gateways of all routes from `/proc/net/route`. Addresses are
+/// printed as the in-memory bytes of a network-order value, so native byte order recovers them.
+fn ipv4_routes(text: &str) -> Vec<Network> {
+    let hex = |value: &str| u32::from_str_radix(value, 16).ok();
+    let mut networks = Vec::new();
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (Some(destination), Some(gateway), Some(mask)) = (
+            fields.get(1).and_then(|value| hex(value)),
+            fields.get(2).and_then(|value| hex(value)),
+            fields.get(7).and_then(|value| hex(value)),
+        ) else {
+            continue;
+        };
+        let address = |value: u32| IpAddr::V4(Ipv4Addr::from(value.to_ne_bytes()));
+        if gateway != 0 {
+            networks.extend(local_network(address(gateway), 32));
+        }
+        let prefix = u32::from_be_bytes(mask.to_ne_bytes());
+        let contiguous = prefix.leading_ones() + prefix.trailing_zeros() == 32;
+        if gateway == 0 && destination != 0 && contiguous {
+            networks.extend(local_network(address(destination), prefix.leading_ones()));
+        }
+    }
+    networks
+}
+
+/// This system's own IPv4 addresses, the `/32 host LOCAL` leaves of `/proc/net/fib_trie`. An
+/// address can be local without an on-link route, for example a point-to-point public address.
+fn ipv4_addresses(text: &str) -> Vec<Network> {
+    let mut networks = Vec::new();
+    let mut leaf = None;
+    for line in text.lines() {
+        let line = line.trim_start();
+        if let Some(address) = line.strip_prefix("|-- ") {
+            leaf = address.trim().parse::<Ipv4Addr>().ok();
+        } else if line.starts_with("/32 host LOCAL")
+            && let Some(address) = leaf
+        {
+            let network = local_network(IpAddr::V4(address), 32);
+            if network.is_some()
+                && !networks
+                    .iter()
+                    .any(|known: &Network| known.contains(address.into()))
+            {
+                networks.extend(network);
+            }
+        }
+    }
+    networks
+}
+
+fn ipv6_hex(value: &str) -> Option<Ipv6Addr> {
+    (value.len() == 32)
+        .then(|| u128::from_str_radix(value, 16).ok())
+        .flatten()
+        .map(Ipv6Addr::from)
+}
+
+/// The prefixes of this system's IPv6 addresses from `/proc/net/if_inet6`.
+fn ipv6_addresses(text: &str) -> Vec<Network> {
+    text.lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let address = ipv6_hex(fields.first()?)?;
+            let prefix = u32::from_str_radix(fields.get(2)?, 16).ok()?;
+            local_network(IpAddr::V6(address), prefix)
+        })
+        .collect()
+}
+
+/// The next hops of IPv6 default routes from `/proc/net/ipv6_route`.
+fn ipv6_gateways(text: &str) -> Vec<Network> {
+    text.lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let destination = ipv6_hex(fields.first()?)?;
+            let prefix = u32::from_str_radix(fields.get(1)?, 16).ok()?;
+            let gateway = ipv6_hex(fields.get(4)?)?;
+            (destination.is_unspecified() && prefix == 0 && !gateway.is_unspecified())
+                .then(|| local_network(IpAddr::V6(gateway), 128))
+                .flatten()
+        })
+        .collect()
+}
+
+/// Resolves names on blocking threads, at most `MAX_LOOKUPS` at a time.
+#[derive(Clone)]
+struct Resolver {
+    slots: Arc<Semaphore>,
+    lookup: Arc<Lookup>,
+}
+
+type Lookup = dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync;
+
+impl Resolver {
+    fn system() -> Self {
+        Self::new(
+            MAX_LOOKUPS,
+            Arc::new(|name: &str, port| (name, port).to_socket_addrs().map(Iterator::collect)),
+        )
+    }
+
+    fn new(limit: usize, lookup: Arc<Lookup>) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(limit)),
+            lookup,
+        }
+    }
+
+    /// The addresses of `name`. The slot moves into the blocking task, so a lookup whose
+    /// request already timed out still holds it until the system resolver returns.
+    async fn resolve(&self, name: &str, port: u16) -> Result<Vec<SocketAddr>, Failure> {
+        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
+            tracing::warn!("outbound DNS lookups are saturated; refusing a new lookup");
+            return Err(Failure::Busy);
+        };
+        let lookup = Arc::clone(&self.lookup);
+        let name = name.to_owned();
+        let task = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            lookup(&name, port)
+        });
+        match task.await {
+            Ok(Ok(addresses)) => Ok(addresses),
+            _ => Err(refused("dns_failed")),
+        }
+    }
 }
 
 async fn send(client: &Client, method: Method, url: Url, mode: Mode) -> Result<Response, Failure> {
@@ -447,88 +870,39 @@ fn base_builder() -> ClientBuilder {
         )
 }
 
-/// A client restricted to validated public addresses on port 80 or 443.
-async fn pinned_client(url: &Url) -> Result<Client, Failure> {
-    let port = url.port_or_known_default().ok_or(Failure::Blocked)?;
-    let mut builder = base_builder();
-    match url.host().ok_or(Failure::Blocked)? {
-        Host::Ipv4(ip) if public_ipv4(ip) => {}
-        Host::Ipv6(ip) if public_ipv6(ip) => {}
-        Host::Domain(name) => {
-            let canonical = name.trim_end_matches('.');
-            if !canonical.contains('.')
-                || canonical.ends_with(".localhost")
-                || canonical.ends_with(".local")
-            {
-                return Err(Failure::Blocked);
-            }
-            let absolute = format!("{canonical}.");
-            let candidates = lookup_host((absolute.as_str(), port))
-                .await
-                .map_err(|_| Failure::Dns)?;
-            let addresses = approved_addresses(candidates, |ip| match ip {
-                IpAddr::V4(ip) => public_ipv4(ip),
-                IpAddr::V6(ip) => public_ipv6(ip),
-            })?;
-            builder = builder.resolve_to_addrs(name, &addresses);
-        }
-        _ => return Err(Failure::Blocked),
-    }
-    builder.build().map_err(|_| Failure::Protocol)
-}
-
-/// A client restricted to the connector's pinned origin and address ranges.
-async fn connector_client(url: &Url, connector: &Connector) -> Result<Client, Failure> {
-    if !connector.matches(url) {
-        return Err(Failure::Blocked);
-    }
-    let mut builder = base_builder();
-    for root in &connector.roots {
-        builder = builder.add_root_certificate(root.clone());
-    }
-    match url.host().ok_or(Failure::Blocked)? {
-        Host::Ipv4(ip) if connector.permits(IpAddr::V4(ip)) => {}
-        Host::Ipv6(ip) if connector.permits(IpAddr::V6(ip)) => {}
-        Host::Domain(name) => {
-            let absolute = format!("{}.", name.trim_end_matches('.'));
-            let candidates = lookup_host((absolute.as_str(), connector.port))
-                .await
-                .map_err(|_| Failure::Dns)?;
-            let addresses = connector_addresses(connector, candidates)?;
-            builder = builder.resolve_to_addrs(name, &addresses);
-        }
-        _ => return Err(Failure::Blocked),
-    }
-    builder.build().map_err(|_| Failure::Protocol)
-}
-
 /// The resolved addresses of a connector host, accepted only if all of them lie in its ranges.
+#[cfg(test)]
 fn connector_addresses(
     connector: &Connector,
-    candidates: impl Iterator<Item = SocketAddr>,
-) -> Result<Vec<SocketAddr>, Failure> {
-    approved_addresses(candidates, |ip| connector.permits(ip))
+    candidates: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, &'static str> {
+    approved_addresses(candidates, |ip| {
+        (!connector.permits(ip)).then_some("outside_connector_networks")
+    })
 }
 
-/// Accepts a DNS answer only if every address passes `allowed`.
+/// Accepts a DNS answer only if no address has a `refusal`. Otherwise returns the reason.
 fn approved_addresses(
-    values: impl Iterator<Item = SocketAddr>,
-    allowed: impl Fn(IpAddr) -> bool,
-) -> Result<Vec<SocketAddr>, Failure> {
+    values: Vec<SocketAddr>,
+    refusal: impl Fn(IpAddr) -> Option<&'static str>,
+) -> Result<Vec<SocketAddr>, &'static str> {
     let mut addresses = Vec::new();
     for address in values {
-        if !allowed(address.ip()) || address.port() == 0 {
-            return Err(Failure::Blocked);
+        if let Some(reason) = refusal(address.ip()) {
+            return Err(reason);
+        }
+        if address.port() == 0 {
+            return Err("dns_port");
         }
         if !addresses.contains(&address) {
             if addresses.len() == MAX_ADDRESSES {
-                return Err(Failure::Dns);
+                return Err("dns_too_many");
             }
             addresses.push(address);
         }
     }
     if addresses.is_empty() {
-        return Err(Failure::Dns);
+        return Err("dns_empty");
     }
     Ok(addresses)
 }
@@ -1042,11 +1416,8 @@ mod tests {
         }
     }
 
-    fn public(ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(ip) => public_ipv4(ip),
-            IpAddr::V6(ip) => public_ipv6(ip),
-        }
+    fn refusal(ip: IpAddr) -> Option<&'static str> {
+        Fetcher::new(DenyList::default()).refusal(ip)
     }
 
     #[test]
@@ -1173,23 +1544,25 @@ mod tests {
             vec![address("10.0.0.5:443"), address("93.184.216.34:443")],
         ] {
             assert_eq!(
-                connector_addresses(&connector, answer.clone().into_iter()),
-                Err(Failure::Blocked),
+                connector_addresses(&connector, answer.clone()),
+                Err("outside_connector_networks"),
                 "{answer:?}"
             );
         }
         assert_eq!(
-            connector_addresses(&connector, [address("10.0.0.5:443")].into_iter()).unwrap(),
+            connector_addresses(&connector, vec![address("10.0.0.5:443")]).unwrap(),
             [address("10.0.0.5:443")]
         );
         assert_eq!(
-            connector_addresses(&connector, std::iter::empty()),
-            Err(Failure::Dns)
+            connector_addresses(&connector, Vec::new()),
+            Err("dns_empty")
         );
         // A public webhook cannot reach a private literal address.
         let public = Webhook::new("https://10.0.0.1/notify", None, None).unwrap();
         assert_eq!(
-            Fetcher::new().deliver(&public, b"{}".to_vec()).await,
+            Fetcher::new(DenyList::default())
+                .deliver(&public, b"{}".to_vec())
+                .await,
             Err(Failure::Blocked)
         );
     }
@@ -1199,11 +1572,11 @@ mod tests {
         let approved: SocketAddr = "93.184.216.34:443".parse().unwrap();
         let refused: SocketAddr = "127.0.0.1:443".parse().unwrap();
         assert_eq!(
-            approved_addresses([approved, refused].into_iter(), public),
-            Err(Failure::Blocked)
+            approved_addresses(vec![approved, refused], refusal),
+            Err("nonpublic_address")
         );
         assert_eq!(
-            approved_addresses([approved, approved].into_iter(), public).unwrap(),
+            approved_addresses(vec![approved, approved], refusal).unwrap(),
             [approved]
         );
         for input in [
@@ -1234,6 +1607,350 @@ mod tests {
                 .unwrap()
                 .as_str(),
             "https://example.test/?a=1"
+        );
+    }
+
+    fn networks(values: &[&str]) -> Vec<Network> {
+        values
+            .iter()
+            .map(|value| Network::parse(value, "").unwrap())
+            .collect()
+    }
+
+    /// A resolver that answers every name with `answer`.
+    fn answering(answer: &[&str]) -> Resolver {
+        let answer: Vec<SocketAddr> = answer.iter().map(|value| value.parse().unwrap()).collect();
+        Resolver::new(
+            MAX_LOOKUPS,
+            Arc::new(move |_: &str, _: u16| Ok(answer.clone())),
+        )
+    }
+
+    #[tokio::test]
+    async fn denied_networks_apply_to_every_candidate_literal_and_webhook() {
+        let deny = DenyList::new(
+            networks(&["93.184.216.0/24", "2606:4700::/32"]),
+            networks(&["198.18.0.0/15", "2a01:db9:1:2::/64"]),
+        );
+        let policy = Compiled::permissive();
+        for answer in [
+            &["93.184.216.34:80"][..],
+            &["[2606:4700::1111]:80"],
+            &["1.1.1.1:80", "93.184.216.34:80"],
+            &["[2a01:db9:1:2::5]:80"],
+        ] {
+            let fetcher = Fetcher::with_resolver(deny.clone(), answering(answer));
+            assert_eq!(
+                fetcher.probe("http://site.example/", None).await.err(),
+                Some(Failure::Blocked),
+                "{answer:?}"
+            );
+            assert_eq!(
+                fetcher
+                    .fetch_page("http://site.example/", false, &policy)
+                    .await
+                    .err(),
+                Some(Failure::Blocked),
+                "{answer:?}"
+            );
+        }
+        let fetcher = Fetcher::with_resolver(deny.clone(), answering(&[]));
+        for literal in [
+            "http://93.184.216.34/",
+            "http://[2606:4700::1111]/",
+            "http://[::ffff:93.184.216.34]/",
+            "http://[2a01:db9:1:2::1]/",
+        ] {
+            assert_eq!(
+                fetcher.probe(literal, None).await.err(),
+                Some(Failure::Blocked),
+                "{literal}"
+            );
+            assert_eq!(
+                fetcher.fetch_image(literal, &policy).await.err(),
+                Some(ImageFailure::Fetch(Failure::Blocked)),
+                "{literal}"
+            );
+        }
+        let webhook = Webhook::new("https://hooks.example/notify", None, None).unwrap();
+        let fetcher = Fetcher::with_resolver(deny.clone(), answering(&["93.184.216.34:443"]));
+        assert_eq!(
+            fetcher.deliver(&webhook, b"{}".to_vec()).await,
+            Err(Failure::Blocked)
+        );
+        // The connector keeps the configured list but not the automatic local networks.
+        let connector = Connector::new("https://hooks.lan", "10.0.0.0/8", None).unwrap();
+        let deny = DenyList::new(networks(&["10.9.0.0/16"]), networks(&["10.0.0.0/8"]));
+        let fetcher = Fetcher::with_resolver(deny.clone(), answering(&["10.9.0.5:443"]));
+        let refusal = |ip: &str| fetcher.connector_refusal(&connector, ip.parse().unwrap());
+        assert_eq!(refusal("10.9.0.5"), Some("denied_network"));
+        assert_eq!(refusal("10.1.0.5"), None);
+        assert_eq!(refusal("192.168.0.5"), Some("outside_connector_networks"));
+        let hook = Webhook::new("https://hooks.lan/notify", None, Some(connector.clone())).unwrap();
+        assert_eq!(
+            fetcher.deliver(&hook, b"{}".to_vec()).await,
+            Err(Failure::Blocked)
+        );
+    }
+
+    #[tokio::test]
+    async fn unresolvable_and_private_names_report_the_same_failure() {
+        let failing = Resolver::new(
+            MAX_LOOKUPS,
+            Arc::new(|_: &str, _: u16| Err(io::Error::other("no such name"))),
+        );
+        let policy = Compiled::permissive();
+        for resolver in [
+            failing,
+            answering(&[]),
+            answering(&["10.0.0.5:80"]),
+            answering(&["127.0.0.1:80"]),
+        ] {
+            let fetcher = Fetcher::with_resolver(DenyList::default(), resolver);
+            assert_eq!(
+                fetcher.probe("http://intranet.example/", None).await.err(),
+                Some(Failure::Blocked)
+            );
+            assert_eq!(
+                fetcher
+                    .fetch_page("http://intranet.example/", false, &policy)
+                    .await
+                    .err(),
+                Some(Failure::Blocked)
+            );
+        }
+        let many: Vec<String> = (1..=17).map(|host| format!("1.1.1.{host}:80")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let fetcher = Fetcher::with_resolver(DenyList::default(), answering(&many));
+        assert_eq!(
+            fetcher.probe("http://many.example/", None).await.err(),
+            Some(Failure::Blocked)
+        );
+        assert_eq!(
+            serde_json::to_value(Failure::Blocked).unwrap(),
+            serde_json::json!("blocked")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_destination_policy_applies_to_every_redirect_hop() {
+        use crate::previews::test_server::{Route, start};
+        let server = start(vec![
+            ("/start", Route::redirect("http://blocked.example/next")),
+            (
+                "/page",
+                Route::ok("text/html", "<html><head><title>Fine</title></head></html>"),
+            ),
+        ])
+        .await;
+        let fetcher = Fetcher::with_test_port(server.port);
+        let blocking = Compiled::blocking("blocked.example");
+        assert_eq!(
+            fetcher
+                .fetch_page(&server.url("/start"), false, &blocking)
+                .await
+                .err(),
+            Some(Failure::Policy)
+        );
+        assert_eq!(
+            fetcher.fetch_image(&server.url("/start"), &blocking).await,
+            Err(ImageFailure::Fetch(Failure::Policy))
+        );
+        assert_eq!(
+            fetcher
+                .probe("http://blocked.example/", Some(&blocking))
+                .await
+                .err(),
+            Some(Failure::Policy)
+        );
+        assert_eq!(
+            fetcher
+                .fetch_page(&server.url("/page"), false, &blocking)
+                .await
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Fine")
+        );
+        // The policy stopped the hop before any lookup or connection for it.
+        assert_eq!(*server.requests.lock().await, ["/start", "/start", "/page"]);
+    }
+
+    #[tokio::test]
+    async fn fetches_share_permits_and_a_per_destination_limit() {
+        let fetcher = Fetcher::new(DenyList::default());
+        let clone = fetcher.clone();
+        let url = |value: &str| Url::parse(value).unwrap();
+        let first = fetcher.slot(&url("https://a.example/")).unwrap();
+        let second = clone.slot(&url("https://A.example./x")).unwrap();
+        assert_eq!(
+            fetcher.slot(&url("https://a.example/")).err(),
+            Some(Failure::Busy)
+        );
+        let third = fetcher.slot(&url("https://b.example/")).unwrap();
+        let fourth = clone.slot(&url("https://c.example/")).unwrap();
+        // Four permits are shared by every clone of the fetcher.
+        assert_eq!(
+            fetcher.slot(&url("https://d.example/")).err(),
+            Some(Failure::Busy)
+        );
+        drop(first);
+        let again = fetcher.slot(&url("https://a.example/")).unwrap();
+        drop((second, third, fourth, again));
+        assert!(fetcher.0.destinations.lock().unwrap().is_empty());
+        assert_eq!(fetcher.0.permits.available_permits(), FETCH_PERMITS);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timed_out_lookups_keep_their_slot_and_cannot_pile_up_threads() {
+        use std::sync::{
+            Condvar,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lookup = {
+            let (gate, active, peak, calls) =
+                (gate.clone(), active.clone(), peak.clone(), calls.clone());
+            move |_: &str, port: u16| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                let (open, wake) = &*gate;
+                let mut opened = open.lock().unwrap();
+                while !*opened {
+                    opened = wake.wait(opened).unwrap();
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(vec![SocketAddr::from(([1, 1, 1, 1], port))])
+            }
+        };
+        let resolver = Resolver::new(2, Arc::new(lookup));
+        for _ in 0..2 {
+            assert!(
+                timeout(
+                    Duration::from_millis(50),
+                    resolver.resolve("slow.example.", 80)
+                )
+                .await
+                .is_err()
+            );
+        }
+        // Both timed-out lookups still run and hold their slots.
+        for _ in 0..3 {
+            assert_eq!(
+                resolver.resolve("slow.example.", 80).await,
+                Err(Failure::Busy)
+            );
+        }
+        let fetcher = Fetcher::with_resolver(DenyList::default(), resolver.clone());
+        assert_eq!(
+            fetcher.probe("http://other.example/", None).await.err(),
+            Some(Failure::Busy)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        {
+            let (open, wake) = &*gate;
+            *open.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        let started = Instant::now();
+        while resolver.slots.available_permits() < 2 {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            resolver.resolve("slow.example.", 80).await.unwrap(),
+            [SocketAddr::from(([1, 1, 1, 1], 80))]
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn local_networks_come_from_interfaces_routes_and_gateways() {
+        let route = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+            eth0\t00000000\t010011AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+            eth0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+            eth1\t000733C6\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
+            tun0\t00000000\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0\n\
+            tun0\t00000080\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0\n\
+            broken line\n";
+        let mut parsed: Vec<String> = ipv4_routes(route)
+            .iter()
+            .map(|network| format!("{:?}", network.base()))
+            .collect();
+        parsed.sort();
+        let expected = |values: &[(&str, u32)]| {
+            let mut values: Vec<String> = values
+                .iter()
+                .map(|(ip, prefix)| format!("{:?}", (ip.parse::<IpAddr>().unwrap(), *prefix)))
+                .collect();
+            values.sort();
+            values
+        };
+        if cfg!(target_endian = "little") {
+            assert_eq!(
+                parsed,
+                expected(&[("172.17.0.1", 32), ("172.17.0.0", 16), ("198.51.7.0", 24)])
+            );
+        }
+        let trie = [
+            "Main:",
+            "  +-- 0.0.0.0/0 3 0 5",
+            "     |-- 0.0.0.0",
+            "        /0 universe UNICAST",
+            "     |-- 198.51.7.0",
+            "        /24 link UNICAST",
+            "     |-- 198.51.7.9",
+            "        /32 host LOCAL",
+            "Local:",
+            "     |-- 198.51.7.9",
+            "        /32 host LOCAL",
+        ]
+        .join("\n");
+        let local: Vec<_> = ipv4_addresses(&trie).iter().map(Network::base).collect();
+        assert_eq!(local, [("198.51.7.9".parse().unwrap(), 32)]);
+        let inet6 = "20010db9000100020000000000000005 02 40 00 00 eth0\n\
+            00000000000000000000000000000001 01 80 10 80 lo\n\
+            20010db9000000000000000000000001 03 08 00 00 odd\n";
+        let local: Vec<_> = ipv6_addresses(inet6).iter().map(Network::base).collect();
+        assert_eq!(
+            local,
+            [
+                ("2001:db9:1:2::".parse().unwrap(), 64),
+                ("::1".parse().unwrap(), 128)
+            ]
+        );
+        let route6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 20010db9000100020000000000000001 00000400 00000001 00000000 00000003 eth0\n\
+            20010db9000100020000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 eth0\n";
+        let gateways: Vec<_> = ipv6_gateways(route6).iter().map(Network::base).collect();
+        assert_eq!(gateways, [("2001:db9:1:2::1".parse().unwrap(), 128)]);
+        // The live system adds only well-formed networks; reading it never fails.
+        let _ = local_networks();
+    }
+
+    #[test]
+    fn the_deny_list_variable_is_bounded_and_validated() {
+        assert!(parse_deny_networks("").unwrap().is_empty());
+        assert_eq!(
+            parse_deny_networks(" 203.0.114.0/24 , 2001:db9::/48,198.51.7.9 ")
+                .unwrap()
+                .len(),
+            3
+        );
+        for invalid in ["not-a-network", "10.0.0.0/33", "0.0.0.0/0", "::/0"] {
+            assert!(parse_deny_networks(invalid).is_err(), "{invalid}");
+        }
+        let many = vec!["10.0.0.1"; 65].join(",");
+        assert!(parse_deny_networks(&many).is_err());
+        assert_eq!(
+            parse_deny_networks(&vec!["10.0.0.1"; 64].join(","))
+                .unwrap()
+                .len(),
+            64
         );
     }
 }

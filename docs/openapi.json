@@ -11438,7 +11438,8 @@
                       "dns",
                       "timeout",
                       "connection",
-                      "protocol"
+                      "protocol",
+                      "policy"
                     ]
                   },
                   {
@@ -12208,7 +12209,8 @@
                   "dns",
                   "timeout",
                   "connection",
-                  "protocol"
+                  "protocol",
+                  "policy"
                 ]
               },
               {
@@ -12926,7 +12928,8 @@
                       "dns",
                       "timeout",
                       "connection",
-                      "protocol"
+                      "protocol",
+                      "policy"
                     ]
                   },
                   {

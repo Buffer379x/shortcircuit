@@ -47,6 +47,10 @@ class UnraidTemplate(unittest.TestCase):
         )
         variables = {config.get("Target"): config.text or "" for config in template.findall("./Config[@Type='Variable']")}
         self.assertEqual(variables["TRUSTED_PROXIES"], "")
+        # Optional and empty: the container's own networks are refused without it.
+        self.assertEqual(variables["OUTBOUND_DENY_NETWORKS"], "")
+        deny = template.find("./Config[@Target='OUTBOUND_DENY_NETWORKS']")
+        self.assertEqual((deny.get("Required"), deny.get("Display")), ("false", "advanced"))
         # Operational settings are set in Settings > Operations, not in the template. The built-in
         # backup default matches what the template used to set: daily, keeping seven.
         for name in (

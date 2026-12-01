@@ -450,16 +450,17 @@ pub(crate) fn failure_code(failure: Failure) -> &'static str {
     match failure {
         Failure::Blocked => "blocked",
         Failure::Busy => "busy",
-        Failure::Dns => "dns",
         Failure::Timeout => "timeout",
         Failure::Connection => "connection",
         Failure::Protocol => "protocol",
         Failure::NotHtml => "not_html",
+        Failure::Policy => "policy",
     }
 }
 
 /// Fetches and processes the page's candidate images in order until one succeeds. At most
-/// three image requests are sent. Each candidate URL must also pass the destination policy.
+/// three image requests are sent. Each candidate URL and each of its redirect hops must also
+/// pass the destination policy.
 pub(crate) async fn build(fetcher: &Fetcher, policy: &Compiled, page: &Page) -> Outcome {
     // A failure that says something about the network or the image rather than its absence.
     let mut failure: Option<&'static str> = None;
@@ -467,11 +468,7 @@ pub(crate) async fn build(fetcher: &Fetcher, policy: &Compiled, page: &Page) -> 
         .into_iter()
         .take(MAX_ATTEMPTS)
     {
-        if !policy.permits(candidate.url.as_str()) {
-            failure.get_or_insert("policy");
-            continue;
-        }
-        let bytes = match fetcher.fetch_image(candidate.url.as_str()).await {
+        let bytes = match fetcher.fetch_image(candidate.url.as_str(), policy).await {
             Ok(bytes) => bytes,
             // A missing image or an unsupported type only means there is no preview here.
             Err(ImageFailure::Fetch(Failure::Protocol) | ImageFailure::Unsupported) => continue,
@@ -1153,7 +1150,10 @@ pub(crate) mod tests {
     }
 
     async fn page_from(server: &test_server::Server, fetcher: &Fetcher, path: &str) -> Page {
-        fetcher.fetch_page(&server.url(path), true).await.unwrap()
+        fetcher
+            .fetch_page(&server.url(path), true, &Compiled::permissive())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -1225,14 +1225,14 @@ pub(crate) mod tests {
             &server.url("/loop.png"),
         ] {
             assert_eq!(
-                fetcher.fetch_image(url).await,
+                fetcher.fetch_image(url, &policy).await,
                 Err(ImageFailure::Fetch(Failure::Blocked)),
                 "{url}"
             );
         }
 
         assert_eq!(
-            fetcher.fetch_image(&server.url("/drawing")).await,
+            fetcher.fetch_image(&server.url("/drawing"), &policy).await,
             Err(ImageFailure::Unsupported)
         );
         let page = page_from(&server, &fetcher, "/svg").await;
@@ -1241,7 +1241,7 @@ pub(crate) mod tests {
             Outcome::None
         ));
         assert_eq!(
-            fetcher.fetch_image(&server.url("/huge.png")).await,
+            fetcher.fetch_image(&server.url("/huge.png"), &policy).await,
             Err(ImageFailure::TooLarge)
         );
         let page = page_from(&server, &fetcher, "/huge").await;

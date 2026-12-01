@@ -102,7 +102,7 @@ struct Pending {
 
 impl TitleLookup {
     pub fn new(settings: &RuntimeSettings) -> Self {
-        Self::with_fetcher(settings, Fetcher::new())
+        Self::with_fetcher(settings, settings.fetcher())
     }
 
     fn with_fetcher(settings: &RuntimeSettings, fetcher: Fetcher) -> Self {
@@ -367,7 +367,12 @@ impl TitleLookup {
                 Some(previews::Outcome::Skipped("policy")),
             )
         } else {
-            match self.0.fetcher.fetch_page(&target, preview.is_some()).await {
+            match self
+                .0
+                .fetcher
+                .fetch_page(&target, preview.is_some(), &policy)
+                .await
+            {
                 Ok(page) => {
                     let title = match page.title.as_deref().and_then(link_title) {
                         Some(title) if !title.is_empty() => Outcome::Applied(title.to_owned()),
@@ -381,6 +386,11 @@ impl TitleLookup {
                 }
                 // A busy fetcher leaves the preview pending for the next pass.
                 Err(Failure::Busy) => (Outcome::Failed("busy"), None),
+                // A redirect hop to a host that the destination policy refuses.
+                Err(Failure::Policy) => (
+                    Outcome::Skipped("policy"),
+                    Some(previews::Outcome::Skipped("policy")),
+                ),
                 Err(failure) => (
                     Outcome::Failed(failure_code(failure)),
                     Some(previews::Outcome::Failed(previews::failure_code(failure))),

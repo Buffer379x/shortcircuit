@@ -8,6 +8,7 @@ use tokio::{
 };
 
 use crate::{
+    destinations,
     notifications::{Event, Notifier},
     outbound::{Failure, Fetcher, Probe},
     runtime_settings::RuntimeSettings,
@@ -76,7 +77,7 @@ impl Monitor {
         Self(Arc::new(Service {
             settings: settings.clone(),
             notifier,
-            fetcher: Fetcher::new(),
+            fetcher: settings.fetcher(),
             job: Semaphore::new(1),
             changed: Notify::new(),
         }))
@@ -186,7 +187,9 @@ impl Monitor {
         origin: &str,
     ) -> Result<Result<Probe, Failure>, CheckError> {
         let _job = self.try_job()?;
-        Ok(self.0.fetcher.probe(origin).await)
+        // A short-link domain is not a link destination, so the destination policy does not
+        // apply to it.
+        Ok(self.0.fetcher.probe(origin, None).await)
     }
 
     fn try_job(&self) -> Result<tokio::sync::SemaphorePermit<'_>, CheckError> {
@@ -279,7 +282,10 @@ impl Monitor {
     }
 
     async fn process_rows(&self, pool: &SqlitePool, rows: &[&DueLink]) -> Result<(), sqlx::Error> {
-        let result = self.0.fetcher.probe(&rows[0].target).await;
+        // The destination policy applies to the stored destination and every redirect hop, so a
+        // link saved before a block rule existed is not probed either.
+        let policy = destinations::load(pool).await?;
+        let result = self.0.fetcher.probe(&rows[0].target, Some(&policy)).await;
         let checked_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs() as i64);
@@ -378,14 +384,16 @@ fn classify(
             let code = match error {
                 Failure::Blocked => "blocked",
                 Failure::Busy => "busy",
-                Failure::Dns => "dns",
                 Failure::Timeout => "timeout",
                 Failure::Connection => "connection",
                 Failure::Protocol => "protocol",
                 Failure::NotHtml => "protocol",
+                Failure::Policy => "policy",
             };
+            // A refused or unresolvable name, a busy fetcher, and the destination policy say
+            // nothing about the destination's health.
             let status = match error {
-                Failure::Blocked | Failure::Busy => "unknown",
+                Failure::Blocked | Failure::Busy | Failure::Policy => "unknown",
                 _ if failures >= 2 => "unreachable",
                 _ => "warning",
             };

@@ -314,7 +314,7 @@ impl Notifier {
     pub fn new(settings: &RuntimeSettings) -> Self {
         Self(Arc::new(Inner {
             settings: settings.clone(),
-            fetcher: Fetcher::new(),
+            fetcher: settings.fetcher(),
             changed: Notify::new(),
         }))
     }
@@ -646,7 +646,12 @@ impl Notifier {
                 }
                 Err(failure) => {
                     let attempts = attempts + 1;
-                    let give_up = attempts >= MAX_ATTEMPTS || failure == Failure::Blocked;
+                    // A refused literal address cannot change, so it is not retried. A name
+                    // is retried whether it did not resolve or resolved to a refused address,
+                    // because DNS can change and the outbox must not tell the two apart.
+                    let give_up = attempts >= MAX_ATTEMPTS
+                        || (failure == Failure::Blocked
+                            && config.webhook().targets_private_literal());
                     sqlx::query(
                         "UPDATE notification_outbox SET attempts = ?, last_error = ?,
                              status = CASE WHEN ? THEN 'failed' ELSE 'pending' END,
@@ -674,9 +679,9 @@ fn backoff(attempts: i64, id: i64) -> i64 {
 
 fn failure_code(failure: Failure) -> &'static str {
     match failure {
-        Failure::Blocked => "blocked",
+        // Webhooks have no destination policy, so `Policy` cannot occur here.
+        Failure::Blocked | Failure::Policy => "blocked",
         Failure::Busy => "busy",
-        Failure::Dns => "dns",
         Failure::Timeout => "timeout",
         Failure::Connection => "connection",
         Failure::Protocol | Failure::NotHtml => "protocol",
