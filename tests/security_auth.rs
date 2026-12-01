@@ -1554,3 +1554,15 @@ async fn logout_clears_the_browser_cache() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn admin_responses_keep_other_origins_out() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    for path in ["/api/v1/auth/session", "/api/v1/keys", "/"] {
+        let response = app.call(&owner, Method::GET, path, None).await;
+        for name in ["cross-origin-opener-policy", "cross-origin-resource-policy"] {
+            assert_eq!(response.headers()[name], "same-origin", "{path} {name}");
+        }
+    }
+}

@@ -1253,7 +1253,7 @@ async function verify() {
       const customized = await page.request.get(publicOrigin + '/no-such-link');
       assert.equal(customized.status(), 404);
       assert.ok((await customized.text()).includes(customTitle));
-      assert.match(customized.headers()['content-security-policy'], /img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'/);
+      assert.match(customized.headers()['content-security-policy'], /img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'/);
       assert.doesNotMatch(customized.headers()['content-security-policy'], /script-src/);
       await page.setViewportSize({ width: 390, height: 844 });
       await noHorizontalScroll(page);

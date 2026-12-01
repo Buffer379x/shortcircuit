@@ -290,7 +290,7 @@ pub(crate) fn challenge(
     Rendered {
         status,
         body,
-        policy: policy(template, frame),
+        policy: policy(template, frame, Forms::Confirmation),
         frame,
         strict_referrer: true,
     }
@@ -433,7 +433,7 @@ pub(crate) fn render_notice(
     Rendered {
         status,
         body,
-        policy: policy(template, frame),
+        policy: policy(template, frame, Forms::None),
         frame,
         strict_referrer: false,
     }
@@ -481,16 +481,34 @@ impl Rendered {
     }
 }
 
-fn policy(template: Option<&Compiled>, frame: Frame) -> HeaderValue {
+/// Where a page's forms may go. Notices have no form. A confirmation form posts to the page's own
+/// address, which answers with a redirect to the link's HTTP(S) destination, and browsers apply
+/// `form-action` to that redirect as well.
+#[derive(Clone, Copy)]
+enum Forms {
+    None,
+    Confirmation,
+}
+
+impl Forms {
+    fn sources(self) -> &'static str {
+        match self {
+            Self::None => "'none'",
+            Self::Confirmation => "'self' https: http:",
+        }
+    }
+}
+
+fn policy(template: Option<&Compiled>, frame: Frame, forms: Forms) -> HeaderValue {
     let ancestors = match frame {
         Frame::Deny => "'none'",
         Frame::SameOrigin => "'self'",
     };
     match (template, frame) {
-        (Some(template), _) => template.policy(ancestors),
-        (None, Frame::Deny) => content_security_policy(),
+        (Some(template), _) => template.policy(ancestors, forms.sources()),
+        (None, Frame::Deny) => content_security_policy(forms),
         (None, Frame::SameOrigin) => {
-            let policy = content_security_policy();
+            let policy = content_security_policy(forms);
             let policy = policy.to_str().expect("the policy is visible ASCII");
             HeaderValue::from_str(
                 &policy.replace("frame-ancestors 'none'", "frame-ancestors 'self'"),
@@ -714,18 +732,21 @@ overflow-wrap:anywhere;cursor:pointer}\
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}\
 .foot{font-size:12px}";
 
-/// No scripts, no external resources, and only the stylesheet above.
-fn content_security_policy() -> HeaderValue {
-    static POLICY: OnceLock<HeaderValue> = OnceLock::new();
-    POLICY
-        .get_or_init(|| {
-            let hash = base64(&Sha256::digest(STYLE.as_bytes()));
+/// No scripts, no external resources, only the stylesheet above, and forms as the page needs.
+fn content_security_policy(forms: Forms) -> HeaderValue {
+    static POLICIES: OnceLock<[HeaderValue; 2]> = OnceLock::new();
+    let policies = POLICIES.get_or_init(|| {
+        let hash = base64(&Sha256::digest(STYLE.as_bytes()));
+        [Forms::None, Forms::Confirmation].map(|forms| {
             HeaderValue::from_str(&format!(
-                "default-src 'none'; style-src 'sha256-{hash}'; base-uri 'none'; frame-ancestors 'none'"
+                "default-src 'none'; style-src 'sha256-{hash}'; form-action {}; base-uri 'none'; \
+                 frame-ancestors 'none'",
+                forms.sources()
             ))
             .expect("the policy is visible ASCII")
         })
-        .clone()
+    });
+    policies[forms as usize].clone()
 }
 
 /// The built-in layout. Structured pages add a second hashed style element and may replace the
@@ -814,13 +835,29 @@ mod tests {
 
     #[test]
     fn the_policy_allows_exactly_the_embedded_stylesheet() {
-        let policy = content_security_policy();
-        let policy = policy.to_str().unwrap();
-        let hash = base64(&Sha256::digest(STYLE.as_bytes()));
-        assert!(policy.contains(&format!("style-src 'sha256-{hash}'")));
-        assert!(!policy.contains("unsafe"));
-        assert!(!policy.contains("script-src"));
+        for forms in [Forms::None, Forms::Confirmation] {
+            let policy = content_security_policy(forms);
+            let policy = policy.to_str().unwrap();
+            let hash = base64(&Sha256::digest(STYLE.as_bytes()));
+            assert!(policy.contains(&format!("style-src 'sha256-{hash}'")));
+            assert!(!policy.contains("unsafe"));
+            assert!(!policy.contains("script-src"));
+        }
         assert!(!STYLE.contains("</"));
+        // Notices submit nothing; a confirmation posts to itself and follows the redirect to
+        // an HTTP(S) destination.
+        assert!(
+            content_security_policy(Forms::None)
+                .to_str()
+                .unwrap()
+                .contains("form-action 'none';")
+        );
+        assert!(
+            content_security_policy(Forms::Confirmation)
+                .to_str()
+                .unwrap()
+                .contains("form-action 'self' https: http:;")
+        );
     }
 
     async fn body(response: Response) -> String {

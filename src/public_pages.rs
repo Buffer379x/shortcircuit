@@ -596,16 +596,16 @@ impl Compiled {
         }
     }
 
-    /// The Content Security Policy: no scripts, inline images only, styles by hash, forms only
-    /// to the page's own origin, and framing as requested.
-    pub(crate) fn policy(&self, frame_ancestors: &str) -> HeaderValue {
+    /// The Content Security Policy: no scripts, inline images only, styles by hash, forms as the
+    /// page needs, and framing as requested.
+    pub(crate) fn policy(&self, frame_ancestors: &str, form_action: &str) -> HeaderValue {
         let styles = if self.style_sources.is_empty() {
             String::new()
         } else {
             format!(" style-src {};", self.style_sources)
         };
         HeaderValue::from_str(&format!(
-            "default-src 'none';{styles} img-src data:; form-action 'self'; base-uri 'none'; \
+            "default-src 'none';{styles} img-src data:; form-action {form_action}; base-uri 'none'; \
              frame-ancestors {frame_ancestors}"
         ))
         .expect("the policy is visible ASCII")
@@ -1241,11 +1241,11 @@ mod tests {
         let mut input = draft(Page::Missing, Mode::Custom);
         input.html = Some("<style>p{color:red}</style><p>x</p>".into());
         let compiled = Compiled::new(&validate(&input).unwrap().entry).unwrap();
-        let policy = compiled.policy("'none'");
+        let policy = compiled.policy("'none'", "'none'");
         let policy = policy.to_str().unwrap();
         assert!(policy.starts_with("default-src 'none'; style-src 'sha256-"));
         assert!(policy.contains(
-            "img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+            "img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
         ));
         assert!(!policy.contains("unsafe") && !policy.contains("script-src"));
         assert_eq!(policy.matches("'sha256-").count(), 1);
