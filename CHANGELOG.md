@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
 
-Security hardening for 1.0. Schema version 30. The first start writes a verified pre-upgrade snapshot and migrates schema 29 to 30.
+First stable release, with security hardening. Schema version 30. The first start writes a verified pre-upgrade snapshot and migrates the schema to 30: from 29 on a 0.9.0 preview, and through all intermediate versions on older previews.
 
 **Upgrade notes**
 
@@ -20,7 +20,7 @@ Security hardening for 1.0. Schema version 30. The first start writes a verified
 - Background jobs restart after a panic with a growing delay and raise a `job_failed` notification at most once per job and day. Panics are written to the JSON log.
 - A page title or a preview attribute with a multibyte character close to `&` no longer stops title lookup and preview images, and a lookup pass that ended abnormally marks its links failed instead of fetching them again after a restart. A 4-byte icon file no longer triggers an internal error.
 - `TRUSTED_PROXIES` with a network range logs a warning at startup. The Unraid template and guides ask for the proxy's exact address, describe a dedicated network for the proxy and ShortCircuit, an HSTS step for Nginx Proxy Manager, and optional resource limits, and link the template of the documented version.
-- Releases are published only in the `release` environment, which gates publishing once the owner adds required reviewers to it, and carry a build provenance attestation signed in a job that runs no repository code: verify an image with `gh attestation verify oci://ghcr.io/buffer379x/shortcircuit@<digest> --repo Buffer379x/shortcircuit`. `SECURITY.md` names the private reporting channel.
+- Versions without a prerelease suffix are published as regular GitHub releases and marked latest; preview versions stay prereleases. Releases are published only in the `release` environment, which requires the owner's review, and carry a build provenance attestation signed in a job that runs no repository code: verify an image with `gh attestation verify oci://ghcr.io/buffer379x/shortcircuit@<digest> --repo Buffer379x/shortcircuit`. `SECURITY.md` names the private reporting channel.
 - API v1: `current_password` and the 366-day limit for `POST /api/v1/keys` (breaking, see the upgrade notes); additive: `keep_keys` for `POST /api/v1/auth/password`, `detail_skipped` in the analytics summary and export, and `analytics_recording` in `GET /api/v1/system`. [API](docs/API.md) · [Security](docs/SECURITY.md) · [Threat model](docs/THREAT_MODEL.md)
 
 ## 0.9.0-preview.3
