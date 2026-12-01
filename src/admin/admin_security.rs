@@ -259,14 +259,7 @@ async fn write_audit(
 /// connection in time, or SQLite reporting `SQLITE_BUSY` or `SQLITE_LOCKED`. Such a statement
 /// did not run, so it can be repeated.
 fn is_contention(error: &sqlx::Error) -> bool {
-    match error {
-        sqlx::Error::PoolTimedOut => true,
-        sqlx::Error::Database(error) => error
-            .code()
-            .and_then(|code| code.parse::<i32>().ok())
-            .is_some_and(|code| matches!(code & 0xff, 5 | 6)),
-        _ => false,
-    }
+    matches!(error, sqlx::Error::PoolTimedOut) || crate::store::busy::is_busy(error)
 }
 
 #[derive(Deserialize)]
