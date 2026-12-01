@@ -1443,3 +1443,97 @@ async fn loopback_sessions_use_a_cookie_per_admin_port() {
     let legacy = pair.replacen("shortcircuit_session_8081=", "shortcircuit_session=", 1);
     assert!(!status(first, "localhost:8081", legacy).await);
 }
+
+#[tokio::test]
+async fn the_backup_download_is_a_form_post_and_the_get_route_stays() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let authorize = || async {
+        let response = app
+            .call(
+                &owner,
+                Method::POST,
+                "/api/v1/system/backup/authorize",
+                Some(json!({"password": PASSWORD})),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    };
+    let form_from = |fields: String, origin: &'static str, site: &'static str| {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/system/backup")
+            .header(header::HOST, HOST)
+            .header("origin", origin)
+            .header("cookie", &owner.cookie)
+            .header("sec-fetch-site", site)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(fields))
+            .unwrap();
+        app.admin.clone().oneshot(request)
+    };
+    let form = |fields: String, origin: &'static str| form_from(fields, origin, "same-origin");
+    authorize().await;
+    // The token travels in the form, because a native form cannot send the header.
+    for (fields, origin, status, code) in [
+        (String::new(), ORIGIN, StatusCode::FORBIDDEN, "invalid_csrf"),
+        (
+            "csrf=0".to_owned(),
+            ORIGIN,
+            StatusCode::FORBIDDEN,
+            "invalid_csrf",
+        ),
+        (
+            format!("csrf={}&csrf={}", owner.csrf, owner.csrf),
+            ORIGIN,
+            StatusCode::FORBIDDEN,
+            "invalid_csrf",
+        ),
+        (
+            format!("csrf={}", owner.csrf),
+            "https://evil.example",
+            StatusCode::FORBIDDEN,
+            "invalid_origin",
+        ),
+    ] {
+        let response = form(fields, origin).await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(body(response).await["code"], code);
+    }
+    // Browsers send `Origin: null` for a form under `Referrer-Policy: no-referrer`; it counts
+    // only for a same-origin request.
+    let cross = form_from(format!("csrf={}", owner.csrf), "null", "same-site")
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body(cross).await["code"], "invalid_origin");
+    let downloaded = form_from(format!("csrf={}", owner.csrf), "null", "same-origin")
+        .await
+        .unwrap();
+    assert_eq!(downloaded.status(), StatusCode::OK);
+    assert!(
+        downloaded.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+    // The finished transfer frees its slot, and the grant is used up.
+    drop(downloaded);
+    let again = form(format!("csrf={}", owner.csrf), ORIGIN).await.unwrap();
+    assert_eq!(again.status(), StatusCode::FORBIDDEN);
+    // JSON bodies are refused, and the deprecated GET keeps working with a grant.
+    authorize().await;
+    let json = app
+        .call(
+            &owner,
+            Method::POST,
+            "/api/v1/system/backup",
+            Some(json!({"csrf": owner.csrf})),
+        )
+        .await;
+    assert_eq!(json.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let get = app
+        .call(&owner, Method::GET, "/api/v1/system/backup", None)
+        .await;
+    assert_eq!(get.status(), StatusCode::OK);
+}

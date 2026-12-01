@@ -6955,7 +6955,92 @@
             }
           }
         },
-        "description": "Consumes a fresh backup grant. The snapshot contains sensitive application data. HEAD requests do not consume a grant and return 405."
+        "description": "Deprecated: use POST, because this GET changes state. Consumes a fresh backup grant. The snapshot contains sensitive application data. HEAD requests do not consume a grant and return 405.",
+        "deprecated": true
+      },
+      "post": {
+        "summary": "Download a verified SQLite snapshot through a form",
+        "tags": [
+          "System"
+        ],
+        "security": [
+          {
+            "browserSession": []
+          },
+          {
+            "localSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Length": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "description": "Consumes a fresh backup grant. The admin interface submits this as a native form, so the browser streams the file to disk. A form cannot send X-CSRF-Token, so the CSRF token is the only form field; the exact Origin is required, or Origin null, which browsers send for a form under Referrer-Policy no-referrer, together with Sec-Fetch-Site same-origin. The snapshot contains sensitive application data.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "description": "The exact configured admin origin, or null together with Sec-Fetch-Site: same-origin.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "csrf": {
+                    "type": "string",
+                    "description": "The session's CSRF token.",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "csrf"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/system/backup/authorize": {

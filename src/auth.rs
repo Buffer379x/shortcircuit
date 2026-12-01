@@ -966,7 +966,7 @@ async fn replace_sessions(
 fn session_credentials(username: String, token: &str) -> Session {
     Session {
         username,
-        csrf: lowercase_hex(&token_hash(CSRF_DOMAIN, token)),
+        csrf: csrf_token(token),
     }
 }
 
@@ -990,6 +990,11 @@ pub(crate) fn excessive_hash_cost(stored: &str) -> bool {
         .ok()
         .and_then(|hash| Params::try_from(&hash).ok())
         .is_some_and(|parameters| !within_cost_ceiling(&parameters))
+}
+
+/// The CSRF token of a session token.
+pub(crate) fn csrf_token(token: &str) -> String {
+    lowercase_hex(&token_hash(CSRF_DOMAIN, token))
 }
 
 fn make_password_hash(password: &str) -> Result<String, AuthError> {

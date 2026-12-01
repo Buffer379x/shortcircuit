@@ -255,13 +255,21 @@
     passwordMissing = false;
   }
 
+  // A native form POST lets the browser stream the file to disk. The form carries the CSRF
+  // token, because a form cannot send the header.
   function downloadBackup() {
-    const anchor = document.createElement('a');
-    anchor.href = '/api/v1/system/backup';
-    anchor.download = '';
-    document.body.append(anchor);
-    anchor.click();
-    anchor.remove();
+    const form = document.createElement('form');
+    form.method = 'post';
+    form.action = '/api/v1/system/backup';
+    form.hidden = true;
+    const csrf = document.createElement('input');
+    csrf.type = 'hidden';
+    csrf.name = 'csrf';
+    csrf.value = app.user?.csrf ?? '';
+    form.append(csrf);
+    document.body.append(form);
+    form.submit();
+    form.remove();
   }
 
   async function submitAction(event: SubmitEvent) {

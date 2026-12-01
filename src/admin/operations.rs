@@ -219,7 +219,7 @@ pub(super) fn routes(
         .route("/api/v1/system/backups", get(stored_backups))
         .route("/api/v1/system/backup/authorize", post(authorize_backup))
         .route("/api/v1/system/restore/authorize", post(authorize_restore))
-        .route("/api/v1/system/backup", get(download))
+        .route("/api/v1/system/backup", get(download).post(download_form))
         .route("/api/v1/system/restore", post(upload).delete(cancel))
         .layer(Extension(operations))
         .layer(Extension(analytics))
@@ -460,6 +460,8 @@ pub(super) async fn authorize(
     }
 }
 
+/// Deprecated: `GET` changes state (it consumes the grant and records the download). The admin
+/// interface uses the `POST` form, and this route stays for existing API v1 clients.
 async fn download(
     State(state): State<AppState>,
     Extension(operations): Extension<Operations>,
@@ -473,6 +475,51 @@ async fn download(
             "method_not_allowed",
         ));
     }
+    transfer(state, operations, token, headers).await
+}
+
+/// The backup download as a native form submission, so the browser streams the file to disk.
+/// A form cannot send the CSRF header, so the token arrives as the only `csrf` form field. The
+/// session middleware has already checked the exact `Origin`.
+async fn download_form(
+    State(state): State<AppState>,
+    Extension(operations): Extension<Operations>,
+    Extension(token): Extension<BrowserToken>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Problem> {
+    let form = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|kind| {
+            kind.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    if !form {
+        return Err(Problem(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+        ));
+    }
+    let mut fields = url::form_urlencoded::parse(&body);
+    let csrf = match (fields.next(), fields.next()) {
+        (Some((name, value)), None) if name == "csrf" => value,
+        _ => return Err(Problem(StatusCode::FORBIDDEN, "invalid_csrf")),
+    };
+    let expected = crate::auth::csrf_token(&token.0);
+    if !bool::from(csrf.as_bytes().ct_eq(expected.as_bytes())) {
+        return Err(Problem(StatusCode::FORBIDDEN, "invalid_csrf"));
+    }
+    transfer(state, operations, token, headers).await
+}
+
+async fn transfer(
+    state: AppState,
+    operations: Operations,
+    token: BrowserToken,
+    headers: HeaderMap,
+) -> Result<Response, Problem> {
     // Native same-origin downloads can stream without holding the full file in browser memory.
     if headers
         .get("sec-fetch-site")

@@ -23,6 +23,8 @@ const HTTPS_SESSION_COOKIE: &str = "__Host-shortcircuit_session";
 const HTTP_SESSION_COOKIE: &str = "shortcircuit_session";
 const CSRF_HEADER: &str = "x-csrf-token";
 const LOGIN_PATH: &str = "/api/v1/auth/login";
+/// The backup download form, which carries its CSRF token in the body.
+const BACKUP_FORM_PATH: &str = "/api/v1/system/backup";
 /// Failed setup and recovery attempts per minute across all clients.
 const BOOTSTRAP_CEILING: u32 = 600;
 /// Sign-in, setup, and recovery have their own budgets instead of the API budget.
@@ -453,8 +455,15 @@ fn authorize_browser(
     token: String,
     session: crate::auth::Session,
 ) -> Result<Request, Problem> {
-    require_csrf(&request, &state.config, &session.csrf)?;
     let path = request.uri().path();
+    if request.method() == Method::POST && path == BACKUP_FORM_PATH {
+        // A native form cannot send the CSRF header; the handler checks the token from the
+        // form body. Under `Referrer-Policy: no-referrer` browsers send `Origin: null` for a
+        // form, so that counts only together with `Sec-Fetch-Site: same-origin`.
+        require_form_origin(request.headers(), &state.config)?;
+    } else {
+        require_csrf(&request, &state.config, &session.csrf)?;
+    }
     if request.method() == Method::POST
         && (matches!(
             path,
@@ -623,6 +632,19 @@ fn require_origin(headers: &HeaderMap, config: &AdminConfig) -> Result<(), Probl
         return Err(Problem(StatusCode::FORBIDDEN, "invalid_origin"));
     }
     Ok(())
+}
+
+fn require_form_origin(headers: &HeaderMap, config: &AdminConfig) -> Result<(), Problem> {
+    let origin = single_header(headers, header::ORIGIN.as_str())
+        .ok()
+        .flatten();
+    let same_origin =
+        single_header(headers, "sec-fetch-site").ok().flatten() == Some("same-origin");
+    if origin == Some(config.origin.as_str()) || (same_origin && origin == Some("null")) {
+        Ok(())
+    } else {
+        Err(Problem(StatusCode::FORBIDDEN, "invalid_origin"))
+    }
 }
 
 fn require_csrf(request: &Request, config: &AdminConfig, csrf: &str) -> Result<(), Problem> {
