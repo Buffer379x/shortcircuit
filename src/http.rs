@@ -273,20 +273,34 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
             .get(name)
             .and_then(|value| value.to_str().ok())
     };
+    let preview = parts.method == Method::GET && redirect::recognized_preview(&parts.headers);
     let lookup = RedirectRequest {
         host: &host,
         slug,
         query: uri.query(),
         user_agent: value(header::USER_AGENT),
         language: value(header::ACCEPT_LANGUAGE),
-        // Inspect the link without reserving any visits before checking the submitted proof.
-        head: parts.method != Method::GET,
+        // Inspect the link without reserving any visits before checking the submitted proof,
+        // and never reserve one for a recognized preview.
+        head: parts.method != Method::GET || preview,
     };
     let Ok(mut result) =
         redirect::resolve_with_subject(&state.pool, lookup, &state.destinations).await
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // A preview of a visit-limited link gets neither the destination nor an HTML page that a
+    // browser could keep for the visitor's own navigation, so the visitor's click still
+    // redirects and uses the allowance. Other links redirect previews as before.
+    if preview
+        && matches!(result.outcome, Outcome::Redirect { .. })
+        && result
+            .subject
+            .as_ref()
+            .is_some_and(|subject| subject.limited)
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     if let Outcome::Challenge(link) = result.outcome {
         let loopback = host == "localhost"
             || host

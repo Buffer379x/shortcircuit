@@ -110,6 +110,48 @@ impl From<sqlx::Error> for PolicyError {
     }
 }
 
+/// User agent markers of link unfurlers that fetch a shared link to build a preview card.
+/// Signal sends a WhatsApp user agent for its previews.
+const PREVIEW_AGENTS: [&str; 7] = [
+    "slackbot",
+    "twitterbot",
+    "facebookexternalhit",
+    "discordbot",
+    "whatsapp",
+    "telegrambot",
+    "linkedinbot",
+];
+/// Longest header value that is inspected for preview markers.
+const MAX_PREVIEW_HEADER: usize = 1024;
+
+/// Whether a GET is a recognized preview rather than a visitor: a browser prefetch or prerender
+/// (`Sec-Purpose` or `Purpose`), or a known link unfurler. Such a request never uses up a visit
+/// allowance, and for a visit-limited link it receives no destination.
+pub(crate) fn recognized_preview(headers: &axum::http::HeaderMap) -> bool {
+    let speculative = ["sec-purpose", "purpose"].into_iter().any(|name| {
+        headers.get_all(name).iter().any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value.len() <= MAX_PREVIEW_HEADER
+                    && value.split([';', ',']).any(|token| {
+                        ["prefetch", "prerender", "preview"]
+                            .iter()
+                            .any(|purpose| token.trim().eq_ignore_ascii_case(purpose))
+                    })
+            })
+        })
+    });
+    speculative
+        || headers
+            .get_all(axum::http::header::USER_AGENT)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter(|value| value.len() <= MAX_PREVIEW_HEADER)
+            .any(|agent| {
+                let agent = agent.to_ascii_lowercase();
+                PREVIEW_AGENTS.iter().any(|marker| agent.contains(marker))
+            })
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RedirectRequest<'a> {
     pub(crate) host: &'a str,
@@ -139,6 +181,8 @@ pub(crate) struct VisitSubject {
     pub(crate) id: i64,
     pub(crate) analytics_enabled: bool,
     pub(crate) noindex: bool,
+    /// Whether the link has a visit limit, so every redirect uses up an allowance.
+    pub(crate) limited: bool,
 }
 
 pub(crate) struct Resolution {
@@ -212,6 +256,7 @@ impl SelectedLink {
                 id: self.id,
                 analytics_enabled: self.analytics_enabled,
                 noindex: self.policy.noindex.unwrap_or(false),
+                limited: self.policy.max_visits.is_some(),
             }),
         }
     }

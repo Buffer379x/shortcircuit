@@ -236,3 +236,100 @@ async fn inactive_links_answer_every_method_like_a_missing_path() {
     .unwrap();
     assert!(consumed);
 }
+
+const PREVIEWS: [(&str, &str); 10] = [
+    ("sec-purpose", "prefetch"),
+    ("sec-purpose", "prefetch;prerender"),
+    ("purpose", "prefetch"),
+    (
+        "user-agent",
+        "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+    ),
+    ("user-agent", "Twitterbot/1.0"),
+    ("user-agent", "facebookexternalhit/1.1"),
+    ("user-agent", "Mozilla/5.0 (compatible; Discordbot/2.0)"),
+    ("user-agent", "WhatsApp/2.23.20.0 A"),
+    ("user-agent", "TelegramBot (like TwitterBot)"),
+    ("user-agent", "LinkedInBot/1.0 (compatible; Mozilla/5.0)"),
+];
+
+#[tokio::test]
+async fn recognized_previews_never_use_up_a_limited_link() {
+    let app = App::start().await;
+    let limited = app
+        .link("limited", "https://example.test/once?a=1#part", json!({}))
+        .await;
+    app.policy(
+        limited,
+        json!({"status": 307, "max_visits": 1, "rules": []}),
+    )
+    .await;
+
+    for header in PREVIEWS {
+        let response = app.visit(Method::GET, "/limited", &[header]).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{header:?}");
+        assert!(
+            !response.headers().contains_key(header::LOCATION),
+            "{header:?}"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(
+            to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    // HEAD never counts either.
+    let head = app.visit(Method::HEAD, "/limited", &[]).await;
+    assert_eq!(head.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(app.visits_used(limited).await, 0);
+
+    // The visitor's own request still redirects exactly once.
+    let browser = [(
+        "user-agent",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140.0 Safari/537.36",
+    )];
+    let visit = app.visit(Method::GET, "/limited", &browser).await;
+    assert_eq!(visit.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        visit.headers()[header::LOCATION],
+        "https://example.test/once?a=1#part"
+    );
+    assert_eq!(app.visits_used(limited).await, 1);
+    let again = app.visit(Method::GET, "/limited", &browser).await;
+    assert_eq!(again.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn previews_of_other_links_behave_as_before() {
+    let app = App::start().await;
+    app.link("open", "https://example.test/open?x=%2F#frag", json!({}))
+        .await;
+    app.link(
+        "single",
+        "https://example.test/single",
+        json!({"protection": {"one_time": true}}),
+    )
+    .await;
+    for header in PREVIEWS {
+        let open = app.visit(Method::GET, "/open", &[header]).await;
+        assert_eq!(open.status(), StatusCode::FOUND, "{header:?}");
+        assert_eq!(
+            open.headers()[header::LOCATION],
+            "https://example.test/open?x=%2F#frag"
+        );
+        // A one-time link shows its confirmation page and stays available.
+        let single = app.visit(Method::GET, "/single", &[header]).await;
+        assert_eq!(single.status(), StatusCode::OK, "{header:?}");
+        assert!(!single.headers().contains_key(header::LOCATION));
+    }
+    let consumed: bool = sqlx::query_scalar(
+        "SELECT consumed FROM link_protection
+         WHERE link_id = (SELECT id FROM links WHERE slug = 'single')",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(!consumed);
+}
