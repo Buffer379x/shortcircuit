@@ -452,9 +452,9 @@ pub(super) async fn authorize(
             operations.grant(action, &token.0)?;
             Ok(StatusCode::NO_CONTENT)
         }
-        Err(AuthError::Unauthorized | AuthError::Invalid) => {
+        Err(AuthError::IncorrectPassword | AuthError::Invalid) => {
             audit(&state, audit_action, AuditOutcome::Rejected).await;
-            Err(Problem(StatusCode::FORBIDDEN, "invalid_current_password"))
+            Err(AuthError::IncorrectPassword.into())
         }
         Err(error) => Err(error.into()),
     }

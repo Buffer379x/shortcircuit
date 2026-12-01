@@ -146,7 +146,7 @@
       showSecret(result.token, false);
     } catch (error) {
       const message = problemMessage(error);
-      if (error instanceof ApiError && error.code === 'invalid_credentials') await fail('password', 'incorrectCurrentPassword', '#key-create-password');
+      if (error instanceof ApiError && error.code === 'invalid_current_password') await fail('password', 'incorrectCurrentPassword', '#key-create-password');
       else if (message === 'invalidScopes') await fail('scopes', message, '#key-scopes input');
       else if (message === 'invalidExpiration') await fail('expires', message, '#key-expires');
       else formError = message;
@@ -203,7 +203,7 @@
     } catch (error) {
       failed = true;
       if (error instanceof ApiError && error.code === 'expired_key') rotateError = 'expiredKey';
-      else if (error instanceof ApiError && error.code === 'invalid_credentials') rotateError = 'incorrectCurrentPassword';
+      else if (error instanceof ApiError && error.code === 'invalid_current_password') rotateError = 'incorrectCurrentPassword';
       else rotateError = problemMessage(error);
     } finally {
       currentPassword = '';

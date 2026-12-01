@@ -982,7 +982,7 @@
             }
           },
           "401": {
-            "description": "The browser session or current password is invalid.",
+            "description": "The browser session is invalid.",
             "headers": {
               "WWW-Authenticate": {
                 "schema": {
@@ -1000,7 +1000,7 @@
             }
           },
           "403": {
-            "description": "The request Origin or X-CSRF-Token is missing or invalid.",
+            "description": "The request Origin or X-CSRF-Token is missing or invalid, or the current password is wrong (invalid_current_password). The session stays valid.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1040,7 +1040,7 @@
             }
           },
           "422": {
-            "description": "The JSON fields or their values are invalid.",
+            "description": "The JSON fields or their values are invalid, or the new password equals the current one (password_unchanged).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2847,7 +2847,7 @@
             }
           },
           "401": {
-            "description": "A valid browser session and the current password are required. A wrong password returns code invalid_credentials.",
+            "description": "A valid browser session is required.",
             "headers": {
               "WWW-Authenticate": {
                 "schema": {
@@ -2865,7 +2865,7 @@
             }
           },
           "403": {
-            "description": "The request Origin or X-CSRF-Token is missing or invalid.",
+            "description": "The request Origin or X-CSRF-Token is missing or invalid (invalid_origin, invalid_csrf), or the current password is wrong (invalid_current_password).",
             "content": {
               "application/problem+json": {
                 "schema": {

@@ -70,6 +70,10 @@ pub enum AuthError {
     /// A key expiry that is not in the future or exceeds the maximum key lifetime.
     InvalidExpiry,
     Unauthorized,
+    /// The session is valid, but the current password given for a step-up check is wrong.
+    IncorrectPassword,
+    /// A password change to the password that is already set.
+    PasswordUnchanged,
     Conflict,
     Busy,
     NotFound,
@@ -82,6 +86,8 @@ impl fmt::Display for AuthError {
             Self::Invalid => "invalid authentication input",
             Self::InvalidExpiry => "invalid key expiry",
             Self::Unauthorized => "invalid or expired credentials",
+            Self::IncorrectPassword => "incorrect current password",
+            Self::PasswordUnchanged => "the new password equals the current one",
             Self::Conflict => "operation conflicts with the account state",
             Self::Busy => "password verification is busy",
             Self::NotFound => "authentication record not found",
@@ -407,6 +413,9 @@ impl Auth {
         restore_discarded: bool,
     ) -> Result<IssuedSession, AuthError> {
         let verified = self.verify_current_session(token, current).await?;
+        if bool::from(password.as_bytes().ct_eq(current.as_bytes())) {
+            return Err(AuthError::PasswordUnchanged);
+        }
         let hash = self.hash_password(password).await?;
         let mut transaction = self.pool.begin().await?;
         let result = sqlx::query(
@@ -457,7 +466,13 @@ impl Auth {
     ) -> Result<VerifiedSession, AuthError> {
         let digest = credential_hash(SESSION_DOMAIN, token)?;
         let password_hash = session_password_hash(&self.pool, &digest).await?;
-        self.verify_password(current, &password_hash, false).await?;
+        // A wrong password is not an expired session, so clients keep the session.
+        self.verify_password(current, &password_hash, false)
+            .await
+            .map_err(|error| match error {
+                AuthError::Unauthorized => AuthError::IncorrectPassword,
+                other => other,
+            })?;
         Ok(VerifiedSession {
             digest,
             password_hash,
@@ -1093,7 +1108,12 @@ mod tests {
         assert!(matches!(
             auth.change_password(&old.token, NEW_PASSWORD, PASSWORD, false)
                 .await,
-            Err(AuthError::Unauthorized)
+            Err(AuthError::IncorrectPassword)
+        ));
+        assert!(matches!(
+            auth.change_password(&old.token, PASSWORD, PASSWORD, false)
+                .await,
+            Err(AuthError::PasswordUnchanged)
         ));
         let changed = auth
             .change_password(&old.token, PASSWORD, NEW_PASSWORD, false)
@@ -1221,9 +1241,10 @@ mod tests {
                     .await
             }
         };
+        // A wrong password leaves the session valid.
         assert!(matches!(
             create(old.token.clone(), NEW_PASSWORD).await,
-            Err(AuthError::Unauthorized)
+            Err(AuthError::IncorrectPassword)
         ));
         let kept = create(old.token.clone(), PASSWORD).await.unwrap();
         // A password change ends the session, so its password no longer creates keys, and the
@@ -1297,7 +1318,7 @@ mod tests {
         assert!(matches!(
             auth.rotate_key(old.key.id, &session.token, NEW_PASSWORD)
                 .await,
-            Err(AuthError::Unauthorized)
+            Err(AuthError::IncorrectPassword)
         ));
         assert!(auth.key(&old.token).await.is_ok());
         let (first, second) = tokio::join!(

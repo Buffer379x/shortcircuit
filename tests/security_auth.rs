@@ -653,8 +653,8 @@ async fn creating_a_key_needs_the_current_password() {
             json!({"current_password": "not-the-password", "name": "thief", "scopes": ["read"]}),
         )
         .await;
-    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(body(wrong).await["code"], "invalid_credentials");
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body(wrong).await["code"], "invalid_current_password");
     let keys: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_api_keys")
         .fetch_one(&app.pool)
         .await
@@ -1003,7 +1003,7 @@ async fn a_failed_reset_keeps_the_staged_restore_and_a_set_aside_one_never_activ
             json!({"current_password": "not-the-password", "password": NEW_PASSWORD}),
         )
         .await;
-    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     let recovery = app
         .anonymous(
             "/api/v1/auth/recover",
@@ -1035,4 +1035,92 @@ async fn a_failed_reset_keeps_the_staged_restore_and_a_set_aside_one_never_activ
     assert!(!held.exists());
     let pool = open_database(&app.database).await.unwrap();
     assert!(Auth::new(pool).login("Owner", PASSWORD).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_wrong_current_password_gets_one_answer_and_keeps_the_session() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let key = body(
+        app.create_key(
+            &owner,
+            json!({"current_password": PASSWORD, "name": "rotating", "scopes": ["read"]}),
+        )
+        .await,
+    )
+    .await;
+    let id = key["key"]["id"].as_i64().unwrap();
+    let wrong = "not-the-current-password";
+    for (path, input) in [
+        (
+            "/api/v1/auth/password".to_owned(),
+            json!({"current_password": wrong, "password": NEW_PASSWORD}),
+        ),
+        (
+            "/api/v1/keys".to_owned(),
+            json!({"current_password": wrong, "name": "other", "scopes": ["read"]}),
+        ),
+        (
+            format!("/api/v1/keys/{id}/rotate"),
+            json!({"current_password": wrong}),
+        ),
+        (
+            "/api/v1/system/backup/authorize".to_owned(),
+            json!({"password": wrong}),
+        ),
+        (
+            "/api/v1/settings/operations/authorize".to_owned(),
+            json!({"password": wrong}),
+        ),
+    ] {
+        let response = app.call(&owner, Method::POST, &path, Some(input)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        assert!(
+            response.headers().get(header::WWW_AUTHENTICATE).is_none(),
+            "{path}"
+        );
+        assert_eq!(
+            body(response).await["code"],
+            "invalid_current_password",
+            "{path}"
+        );
+    }
+    // The session still works, and the refused password change is audited.
+    let listed = app.call(&owner, Method::GET, "/api/v1/keys", None).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    assert!(
+        app.audit()
+            .await
+            .iter()
+            .any(|entry| entry.0 == "password_change" && entry.2 == "rejected")
+    );
+
+    // A new password must differ from the current one.
+    let unchanged = app
+        .change_password(
+            &owner,
+            json!({"current_password": PASSWORD, "password": PASSWORD}),
+        )
+        .await;
+    assert_eq!(unchanged.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body(unchanged).await["code"], "password_unchanged");
+    assert_eq!(
+        app.bearer(key["token"].as_str().unwrap()).await,
+        StatusCode::OK
+    );
+    let changed = app
+        .change_password(
+            &owner,
+            json!({"current_password": PASSWORD, "password": NEW_PASSWORD}),
+        )
+        .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    // An ended session is still an authentication problem.
+    let ended = app
+        .change_password(
+            &owner,
+            json!({"current_password": NEW_PASSWORD, "password": RECOVERED_PASSWORD}),
+        )
+        .await;
+    assert_eq!(ended.status(), StatusCode::UNAUTHORIZED);
 }

@@ -453,6 +453,20 @@ async fn change_password(
             held.is_some(),
         )
         .await;
+    // A wrong current password is audited like the other password confirmations.
+    if matches!(result, Err(AuthError::IncorrectPassword))
+        && audit_event(
+            &state.pool,
+            AuditAction::PasswordChange,
+            AuditActor::Admin,
+            None,
+            AuditOutcome::Rejected,
+        )
+        .await
+        .is_err()
+    {
+        tracing::warn!("could not record a refused password change");
+    }
     let updated = finish_reset(&state, held, result, "password_change").await?;
     Ok(session_response(&state.config, updated, StatusCode::OK))
 }
@@ -606,7 +620,7 @@ async fn create_key(
         .await
     {
         Ok(issued) => issued,
-        Err(AuthError::Unauthorized) => {
+        Err(AuthError::IncorrectPassword) => {
             if audit_event(
                 &state.pool,
                 AuditAction::KeyCreate,
@@ -619,7 +633,7 @@ async fn create_key(
             {
                 tracing::warn!("could not record a refused key creation");
             }
-            return Err(Problem(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+            return Err(AuthError::IncorrectPassword.into());
         }
         Err(error) => return Err(error.into()),
     };
@@ -689,6 +703,8 @@ impl From<AuthError> for Problem {
             AuthError::Invalid => Self::invalid("invalid_auth_input"),
             AuthError::InvalidExpiry => Self::invalid("invalid_expiration"),
             AuthError::Unauthorized => Self::unauthorized(),
+            AuthError::IncorrectPassword => Self(StatusCode::FORBIDDEN, "invalid_current_password"),
+            AuthError::PasswordUnchanged => Self::invalid("password_unchanged"),
             AuthError::NotFound => Self(StatusCode::NOT_FOUND, "not_found"),
             AuthError::Conflict => Self(StatusCode::CONFLICT, "auth_conflict"),
             AuthError::Busy => Self(StatusCode::TOO_MANY_REQUESTS, "try_again_later"),

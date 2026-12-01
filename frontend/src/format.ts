@@ -5,6 +5,8 @@ type Message = keyof Messages;
 
 const problemMessages = new Map<string, Message>([
   ['invalid_credentials', 'invalidCredentials'],
+  ['invalid_current_password', 'incorrectCurrentPassword'],
+  ['password_unchanged', 'admPasswordUnchanged'],
   ['invalid_monitor_intervals', 'opsInvalidIntervals'],
   ['invalid_backup_interval', 'opsInvalidBackupInterval'],
   ['invalid_backup_keep', 'opsInvalidBackupKeep'],

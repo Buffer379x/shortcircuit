@@ -291,7 +291,7 @@ pub(super) async fn rotate_key(
         Ok(issued) => issued,
         Err(error) => {
             let outcome = match error {
-                AuthError::Unauthorized | AuthError::NotFound | AuthError::Conflict => {
+                AuthError::IncorrectPassword | AuthError::NotFound | AuthError::Conflict => {
                     Some(AuditOutcome::Rejected)
                 }
                 AuthError::Unavailable => Some(AuditOutcome::Failed),
@@ -309,7 +309,6 @@ pub(super) async fn rotate_key(
                 .map_err(|_| Problem::unavailable())?;
             }
             return Err(match error {
-                AuthError::Unauthorized => Problem(StatusCode::UNAUTHORIZED, "invalid_credentials"),
                 AuthError::Conflict => Problem(StatusCode::CONFLICT, "expired_key"),
                 _ => error.into(),
             });
