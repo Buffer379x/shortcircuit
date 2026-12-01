@@ -43,10 +43,13 @@ pub(crate) const DETAIL_ROWS_PER_MINUTE: u64 = 600;
 /// Detail rows stored per UTC day across all hosts.
 pub(crate) const DETAIL_ROWS_PER_DAY: u64 = 200_000;
 /// One client network (an IPv4 /24 or an IPv6 /48) may always take this share of the minute and
-/// day budgets: a quarter.
-const CLIENT_SHARE_DIVISOR: u64 = 4;
+/// day budgets: a thirty-second, 18 rows per minute and 6,250 per day. The share is small, so
+/// the half that is left to light users needs many networks to use up.
+const CLIENT_SHARE_DIVISOR: u64 = 32;
 /// Beyond its share, a client network takes detail rows only while this part of the window's
-/// budget is still unused, so it is left to other clients: a half.
+/// budget is still unused, so it is left to other clients: a half. One network alone can thus
+/// take up to half of a window while others are quiet, and using up a whole window takes at
+/// least 17 networks (the first takes the open half, each further one its own share).
 const CLIENT_RESERVE_DIVISOR: u64 = 2;
 /// Client networks tracked per UTC day for the shares. A full table drops networks with few rows.
 const MAX_TRACKED_CLIENTS: usize = 4096;
@@ -939,8 +942,8 @@ impl DetailBudget {
         }
     }
 
-    /// The same budget with a share per client network: one network always gets a quarter of
-    /// each window and more only while half of the window is still unused.
+    /// The same budget with a share per client network: one network always gets a
+    /// thirty-second of each window and more only while half of the window is still unused.
     fn with_client_shares(mut self) -> Self {
         self.shares = Some(Shares::new(self.per_minute, self.per_day));
         self
@@ -1955,6 +1958,54 @@ mod tests {
         // A small budget alone gives a client the whole window before shares matter.
         let mut small = DetailBudget::new(2, 3);
         assert!(small.take(day, 7) && small.take(day, 7));
+    }
+
+    #[test]
+    fn many_client_networks_are_needed_to_use_up_a_window() {
+        let minute = 20_000 * 86_400 + 600;
+        let flood = |budget: &mut DetailBudget, at: i64, client: u64| {
+            (0..DETAIL_ROWS_PER_DAY)
+                .take_while(|_| budget.take(at, client))
+                .count()
+        };
+        // One network after the other is the worst order: the first takes the open half, and
+        // each further network only its own share. Sixteen networks leave room for others.
+        let mut budget =
+            DetailBudget::new(DETAIL_ROWS_PER_MINUTE, DETAIL_ROWS_PER_DAY).with_client_shares();
+        let taken: Vec<usize> = (1..=16)
+            .map(|client| flood(&mut budget, minute, client))
+            .collect();
+        assert_eq!(taken[0] as u64, DETAIL_ROWS_PER_MINUTE / 2);
+        assert!(
+            taken[1..]
+                .iter()
+                .all(|rows| *rows as u64 == DETAIL_ROWS_PER_MINUTE / 32)
+        );
+        assert!(budget.take(minute + 59, 1_000), "{taken:?}");
+        // Networks taking turns get no more.
+        let mut budget =
+            DetailBudget::new(DETAIL_ROWS_PER_MINUTE, DETAIL_ROWS_PER_DAY).with_client_shares();
+        for _ in 0..DETAIL_ROWS_PER_MINUTE {
+            for client in 1..=16 {
+                budget.take(minute, client);
+            }
+        }
+        assert!(budget.take(minute + 59, 1_000));
+        // The same holds for the day.
+        let day = minute - 600;
+        let mut budget = DetailBudget::new(u64::MAX, DETAIL_ROWS_PER_DAY).with_client_shares();
+        for client in 1..=16 {
+            flood(&mut budget, day, client);
+        }
+        assert!(budget.take(day + 3_600, 1_000));
+        // Enough networks still use up the window, so the budget stays a bound.
+        let mut budget =
+            DetailBudget::new(DETAIL_ROWS_PER_MINUTE, DETAIL_ROWS_PER_DAY).with_client_shares();
+        let total: usize = (1..=18)
+            .map(|client| flood(&mut budget, minute, client))
+            .sum();
+        assert_eq!(total as u64, DETAIL_ROWS_PER_MINUTE);
+        assert!(!budget.take(minute + 59, 1_000));
     }
 
     #[test]
