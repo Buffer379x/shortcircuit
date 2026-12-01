@@ -45,8 +45,8 @@ const MILESTONE_SCAN_LIMIT: i64 = 5_000;
 const MAX_MILESTONES: usize = 10;
 const MAX_FILE_BYTES: u64 = 4097;
 /// Days before an API key expires on which `key_expiring` is sent, with the notice stage that
-/// `admin_api_keys.expiry_notices` records for each. The later notice comes first, so a key that
-/// is already within one day of its expiry gets only that one.
+/// `admin_api_keys.expiry_notices` records for each, most urgent first. A key gets only the most
+/// urgent stage that is due, so a key already within one day of its expiry gets only that one.
 const KEY_EXPIRY_NOTICES: [(i64, i64); 2] = [(1, 2), (14, 1)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -546,7 +546,7 @@ impl Notifier {
             }
         }
         if config.wants(EventKind::KeyExpiring) {
-            key_expiry_notices(pool, now, not_before).await?;
+            key_expiry_notices(pool, now).await?;
         }
         if config.wants(EventKind::ClickMilestone) {
             // One query per scan: links with redirects today, their total before today, and
@@ -721,13 +721,13 @@ impl Notifier {
 
 /// Queues `key_expiring` 14 days and 1 day before a key expires, once each. The stage is kept on
 /// the key in the transaction that queues the notice, so neither a restart nor a trimmed outbox
-/// sends it again; a rotated key is a new row and starts over. A notice whose time lies before
-/// `not_before` is not sent, like other scheduled events, and the payload never holds the token.
-async fn key_expiry_notices(
-    pool: &SqlitePool,
-    now: i64,
-    not_before: i64,
-) -> Result<(), sqlx::Error> {
+/// sends it again; a rotated key is a new row and starts over. Unlike other scheduled events, a
+/// stage that became due before notifications were turned on or a restore is still sent, because
+/// the key still expires: a key gets the most urgent stage that is due and not yet recorded,
+/// never two at once. The payload never holds the token.
+async fn key_expiry_notices(pool: &SqlitePool, now: i64) -> Result<(), sqlx::Error> {
+    // How long before the expiry the next more urgent stage is due; none for the first.
+    let mut urgent = 0;
     for (days, stage) in KEY_EXPIRY_NOTICES {
         let notice = days * 86_400;
         let rows = sqlx::query_as::<_, (i64, String, i64)>(
@@ -738,7 +738,7 @@ async fn key_expiry_notices(
         )
         .bind(now)
         .bind(notice)
-        .bind(not_before)
+        .bind(urgent)
         .bind(stage)
         .bind(SCAN_LIMIT)
         .fetch_all(pool)
@@ -767,6 +767,7 @@ async fn key_expiry_notices(
             }
             transaction.commit().await?;
         }
+        urgent = notice;
     }
     Ok(())
 }
@@ -1169,6 +1170,48 @@ mod tests {
             .unwrap();
         other.detect(&pool, directory.path(), 0).await.unwrap();
         assert_eq!(notices().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn key_expiry_stages_due_before_activation_are_sent_once() {
+        let (directory, pool) = database().await;
+        let notifier = notifier(&[
+            ("NOTIFICATION_WEBHOOK_URL", "https://hooks.example/"),
+            ("NOTIFICATION_EVENTS", "key_expiring"),
+        ]);
+        // Notifications were just turned on, as on a fresh install or after a restore: both
+        // stages of these keys became due before that.
+        start(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO admin_accounts (id, username, password_hash)
+                VALUES (1, 'owner', '$argon2id$synthetic');
+             INSERT INTO admin_api_keys (id, account_id, token_hash, name, scopes, expires_at, created_at) VALUES
+                (1, 1, randomblob(32), 'deploy', 1, unixepoch() + 10 * 86400, unixepoch() - 86400),
+                (2, 1, randomblob(32), 'tomorrow', 1, unixepoch() + 3600, unixepoch() - 86400),
+                (3, 1, randomblob(32), 'noticed', 1, unixepoch() + 3600, unixepoch() - 86400);
+             UPDATE admin_api_keys SET expiry_notices = 2 WHERE id = 3;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..3 {
+            notifier.detect(&pool, directory.path(), 0).await.unwrap();
+        }
+        let notices: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT json_extract(payload, '$.key_id'), json_extract(payload, '$.days')
+             FROM notification_outbox WHERE event = 'key_expiring' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        // The most urgent due stage only, once; a stage already recorded is not repeated.
+        assert_eq!(notices, [(2, 1), (1, 14)]);
+        let stages: Vec<i64> =
+            sqlx::query_scalar("SELECT expiry_notices FROM admin_api_keys ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stages, [1, 2, 2]);
     }
 
     fn notifier_without_keys() -> Notifier {
