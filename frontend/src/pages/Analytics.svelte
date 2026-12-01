@@ -477,6 +477,7 @@
             <dt>{tr('analyticsRedirectChange')}</dt>
             <dd class="num">{summary.previous_redirects > 0 && delta ? percent(delta.value) : tr('analyticsNoPriorRedirects')}</dd>
             {#if summary.dropped !== null}<dt>{tr('analyticsDropped')}</dt><dd class="num">{num(summary.dropped)}</dd>{/if}
+            {#if summary.detail_skipped}<dt>{tr('insDetailSkipped')}</dt><dd class="num">{num(summary.detail_skipped)}</dd>{/if}
           </dl>
         </div>
       </section>

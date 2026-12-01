@@ -336,7 +336,7 @@ fn ico_png(data: &[u8]) -> Option<&[u8]> {
     if data.get(..4)? != [0, 0, 1, 0] {
         return None;
     }
-    let count = usize::from(u16::from_le_bytes([data[4], *data.get(5)?]));
+    let count = usize::from(u16::from_le_bytes(data.get(4..6)?.try_into().ok()?));
     if count == 0 || count > 64 {
         return None;
     }
@@ -972,6 +972,76 @@ pub(crate) mod tests {
             b"<meta =x property=og:image content=/a.png>",
         ] {
             let _ = candidates(head, &page("https://example.test/"));
+        }
+    }
+
+    #[test]
+    fn attribute_values_with_multibyte_characters_near_an_ampersand_are_kept() {
+        let list = candidates(
+            "<meta property=\"og:image\" content=\"&aaaaaaaaaa\u{20ac}\">".as_bytes(),
+            &page("https://example.test/"),
+        );
+        assert_eq!(
+            urls(&list),
+            [
+                ("https://example.test/&aaaaaaaaaa%E2%82%AC", Kind::Image),
+                ("https://example.test/favicon.ico", Kind::Icon),
+            ]
+        );
+        // Latin-1 bytes are not UTF-8 and are read as replacement characters.
+        let (attributes, _) =
+            attributes(b"<meta content='&abcdefghij\xe9\xe9' name=x>", 5).unwrap();
+        assert_eq!(
+            attributes,
+            [
+                (
+                    "content".to_owned(),
+                    "&abcdefghij\u{fffd}\u{fffd}".to_owned()
+                ),
+                ("name".to_owned(), "x".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn page_heads_and_icon_containers_accept_arbitrary_input() {
+        let base = page("https://example.test/docs/");
+        let mut inputs = crate::outbound::generated::Inputs::new(0x5eed_0002);
+        for _ in 0..20_000 {
+            let head = inputs.bytes(48);
+            let list = candidates(&head, &base);
+            assert!((1..=4).contains(&list.len()), "{head:?}");
+            for candidate in &list {
+                assert!(matches!(candidate.url.scheme(), "http" | "https"));
+                assert!(candidate.url.as_str().len() <= MAX_URL);
+                assert!(candidate.url.fragment().is_none());
+            }
+            assert_eq!(
+                list.last().unwrap().url.as_str(),
+                "https://example.test/favicon.ico"
+            );
+            let mut tag = b"<meta ".to_vec();
+            tag.extend_from_slice(&head);
+            if let Some((attributes, end)) = attributes(&tag, 5) {
+                assert!(attributes.len() <= MAX_ATTRIBUTES);
+                assert!(end <= tag.len());
+            }
+
+            let mut icon = vec![0, 0, 1, 0];
+            icon.extend((0..inputs.below(80)).map(|_| inputs.below(256) as u8));
+            if inputs.below(2) == 0 {
+                icon.extend_from_slice(PNG_SIGNATURE);
+            }
+            if let Some(image) = ico_png(&icon) {
+                assert!(image.starts_with(PNG_SIGNATURE));
+            }
+        }
+        for short in [&[0, 0, 1, 0][..], &[0, 0, 1, 0, 1], &[0, 0, 1, 0, 1, 0]] {
+            assert_eq!(ico_png(short), None);
+            assert!(matches!(
+                thumbnail(short, Kind::Icon),
+                Err(ProcessError::Unsupported)
+            ));
         }
     }
 

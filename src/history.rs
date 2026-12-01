@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, SqliteConnection, SqlitePool};
 
 use crate::{
+    admin::admin_security::{AuditAction, AuditActor, AuditOutcome, record_audit},
     destinations,
     input::{link_tags, link_title, plain_description, valid_target},
     redirect::{self, Policy, PolicyError},
@@ -76,6 +77,10 @@ impl From<&Link> for Metadata {
 }
 
 impl Metadata {
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+
     fn into_update(self) -> Result<LinkUpdate, RestoreError> {
         if !valid_target(&self.target) {
             return Err(RestoreError::Invalid("invalid_target"));
@@ -268,10 +273,13 @@ pub(crate) async fn read(
     }))
 }
 
+/// Deletes a link's history and records the purge, with the actor and the link only, in the
+/// administrative audit log. A purge of an empty history changes nothing and is not recorded.
 pub(crate) async fn purge(
     pool: &SqlitePool,
     hosts: &[String],
     link_id: i64,
+    actor: &Actor,
 ) -> Result<bool, sqlx::Error> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut query = QueryBuilder::new("SELECT EXISTS(SELECT 1 FROM links WHERE id = ");
@@ -285,10 +293,23 @@ pub(crate) async fn purge(
     if !visible {
         return Ok(false);
     }
-    sqlx::query("DELETE FROM link_history WHERE link_id = ?")
+    let deleted = sqlx::query("DELETE FROM link_history WHERE link_id = ?")
         .bind(link_id)
         .execute(&mut *transaction)
-        .await?;
+        .await?
+        .rows_affected();
+    // A purge that deleted nothing removed no evidence and is not recorded.
+    if deleted == 0 {
+        return Ok(true);
+    }
+    record_audit(
+        &mut transaction,
+        AuditAction::LinkHistoryPurge,
+        AuditActor::from(actor),
+        Some(link_id),
+        AuditOutcome::Success,
+    )
+    .await?;
     transaction.commit().await?;
     Ok(true)
 }
@@ -361,17 +382,34 @@ pub(crate) async fn restore(
     Ok(())
 }
 
-pub(crate) async fn prune(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "DELETE FROM link_history WHERE id IN (
-             SELECT id FROM link_history WHERE created_at <= unixepoch() - ? ORDER BY created_at LIMIT ?
-         )",
-    )
-    .bind(RETENTION_SECONDS)
-    .bind(PRUNE_BATCH)
-    .execute(pool)
-    .await?;
-    Ok(())
+/// Deletes expired history in chunks of `PRUNE_BATCH` rows, pausing between chunks, until none
+/// are left, `deadline` passes, or `stopped` returns true. At least one chunk runs. Returns
+/// whether the backlog is cleared.
+pub(crate) async fn prune(
+    pool: &SqlitePool,
+    deadline: tokio::time::Instant,
+    stopped: impl Fn() -> bool,
+) -> Result<bool, sqlx::Error> {
+    loop {
+        let deleted = sqlx::query(
+            "DELETE FROM link_history WHERE id IN (
+                 SELECT id FROM link_history WHERE created_at <= unixepoch() - ?
+                 ORDER BY created_at LIMIT ?
+             )",
+        )
+        .bind(RETENTION_SECONDS)
+        .bind(PRUNE_BATCH)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if deleted < PRUNE_BATCH as u64 {
+            return Ok(true);
+        }
+        if stopped() || tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(crate::analytics::PRUNE_PAUSE).await;
+    }
 }
 
 #[cfg(test)]
@@ -430,12 +468,49 @@ mod tests {
             restore(&pool, &hosts, link.id, expired, &actor).await,
             Err(RestoreError::NotFound)
         ));
-        prune(&pool).await.unwrap();
+        assert!(
+            prune(&pool, tokio::time::Instant::now(), || false)
+                .await
+                .unwrap()
+        );
         let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM link_history WHERE link_id = ?")
             .bind(link.id)
             .fetch_one(&pool)
             .await
             .unwrap();
         assert_eq!(stored, MAX_ENTRIES - 1);
+    }
+
+    #[tokio::test]
+    async fn pruning_continues_through_a_backlog_in_bounded_chunks() {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = store::open_database(&directory.path().join("history.sqlite"))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO links (id, host, slug, target) VALUES (1, 'go.example', 'h', 'https://example.test/');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1300)
+             INSERT INTO link_history (link_id, created_at, actor_kind, actor_label, action, previous)
+             SELECT 1, unixepoch() - 40 * 86400, 'admin', 'owner', 'metadata', '{}' FROM n;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let count = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM link_history")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        // A spent budget still runs one chunk and reports the remaining backlog.
+        assert!(
+            !prune(&pool, tokio::time::Instant::now(), || false)
+                .await
+                .unwrap()
+        );
+        assert_eq!(count().await, 1300 - PRUNE_BATCH);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        assert!(prune(&pool, deadline, || false).await.unwrap());
+        assert_eq!(count().await, 0);
     }
 }

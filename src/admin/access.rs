@@ -4,6 +4,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::{Host, Url};
 
@@ -11,7 +12,7 @@ use crate::{
     confirmation::{Notice, notice},
     history::Actor,
     input::{normalize_host, request_host_port},
-    rate_limit::{RateLimit, TrustedProxies},
+    rate_limit::{ClientKey, RateLimit, TrustedProxies},
 };
 
 use super::{AppState, Problem};
@@ -19,6 +20,12 @@ use super::{AppState, Problem};
 const HTTPS_SESSION_COOKIE: &str = "__Host-shortcircuit_session";
 const HTTP_SESSION_COOKIE: &str = "shortcircuit_session";
 const CSRF_HEADER: &str = "x-csrf-token";
+const LOGIN_PATH: &str = "/api/v1/auth/login";
+/// Failed setup and recovery attempts per minute across all clients.
+const BOOTSTRAP_CEILING: u32 = 600;
+/// Sign-in, setup, and recovery have their own budgets instead of the API budget.
+const ENTRY_PATHS: [&str; 3] = [LOGIN_PATH, "/api/v1/auth/setup", "/api/v1/auth/recover"];
+const SESSION_BUDGET_DOMAIN: &[u8] = b"shortcircuit/api-budget/session/v1\0";
 const DEFAULT_SHORTCODE_LENGTH: usize = 10;
 pub(super) const MAX_SHORTCODE_LENGTH: usize = 32;
 
@@ -84,6 +91,13 @@ impl AdminConfig {
         self.sensitive_limit = sensitive_limit;
         self.api_limit = api_limit;
         self
+    }
+
+    /// Setup and recovery: the per-client part of the sign-in budget, and a generous process
+    /// ceiling of failed attempts that bounds database work, not guessing.
+    pub(super) fn bootstrap_limit(&self) -> RateLimit {
+        let per_peer = self.entry_limit.per_peer();
+        RateLimit::new(per_peer, per_peer.max(BOOTSTRAP_CEILING)).unwrap_or(self.entry_limit)
     }
 
     pub fn with_shortcode_length(mut self, length: usize) -> Result<Self, &'static str> {
@@ -201,30 +215,189 @@ pub(super) async fn entry_access(
     next: Next,
 ) -> Result<Response, Problem> {
     require_origin(request.headers(), &state.config)?;
-    state
-        .attempts
-        .allow(state.config.proxies.client(&request))
-        .map_err(rate_error)?;
-    Ok(next.run(request).await)
+    let client = state.config.proxies.client_key(&request);
+    let path = request.uri().path();
+    let bootstrap = match path {
+        LOGIN_PATH => None,
+        "/api/v1/auth/setup" => Some("setup"),
+        _ => Some("recovery"),
+    };
+    let limiter = if bootstrap.is_some() {
+        &state.bootstrap_attempts
+    } else {
+        &state.attempts
+    };
+    let attempt = limiter.begin(client).map_err(rate_error)?;
+    // Without a pending CLI token of that kind, no setup or recovery can succeed, so the
+    // request is refused without reading the body, checking the token, or auditing it.
+    if let Some(kind) = bootstrap
+        && !pending_bootstrap(&state, kind).await?
+    {
+        return Err(Problem::unauthorized());
+    }
+    let response = next.run(request).await;
+    // A success, or a refusal before verification because every password worker was busy,
+    // leaves the shared ceiling. Every other outcome stays charged.
+    if response.status().is_success() || response.status() == StatusCode::TOO_MANY_REQUESTS {
+        attempt.release();
+    }
+    Ok(response)
 }
 
+async fn pending_bootstrap(state: &AppState, kind: &str) -> Result<bool, Problem> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM admin_bootstrap WHERE kind = ? AND expires_at > unixepoch())",
+    )
+    .bind(kind)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|_| Problem::unavailable())
+}
+
+/// Marks a response whose request was charged to the budget of its session or API key.
+#[derive(Clone, Copy)]
+pub(super) struct ApiCharged;
+
+/// Requests without credentials are charged to the unauthenticated budget before routing.
+/// Requests with a session cookie or an `Authorization` header are charged after
+/// authentication to the budget of that session or key, so an unauthenticated flood from the
+/// same address cannot block them. If their credentials are not accepted, they count as
+/// unauthenticated afterwards, and a response without side effects becomes `429`.
 pub(super) async fn api_limit(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Result<Response, Problem> {
-    if request.uri().path().starts_with("/api/v1/") {
-        state
-            .api_attempts
-            .allow(state.config.proxies.client(&request))
-            .map_err(rate_error)?;
+    let path = request.uri().path();
+    if !path.starts_with("/api/v1/") || ENTRY_PATHS.contains(&path) {
+        return Ok(next.run(request).await);
     }
-    Ok(next.run(request).await)
+    let client = state.config.proxies.client_key(&request);
+    match credentials(request.headers(), &state.config) {
+        Credentials::None | Credentials::Malformed => {
+            // Credentials that cannot be valid are refused without a lookup; they count as
+            // unauthenticated before routing.
+            state.api_attempts.allow(client).map_err(rate_error)?;
+            return Ok(next.run(request).await);
+        }
+        Credentials::WellFormed => {}
+    }
+    let read_only = matches!(*request.method(), Method::GET | Method::HEAD);
+    let response = next.run(request).await;
+    if response.extensions().get::<ApiCharged>().is_some() {
+        return Ok(response);
+    }
+    match state.api_attempts.allow(client) {
+        Err(status)
+            if read_only
+                || matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) =>
+        {
+            Err(rate_error(status))
+        }
+        _ => Ok(response),
+    }
+}
+
+enum Credentials {
+    None,
+    Malformed,
+    WellFormed,
+}
+
+/// Classifies the credentials of a request by format only: a session cookie must be 64
+/// lowercase hexadecimal characters, and a bearer token `<id>.<64 lowercase hex>` with a
+/// canonical positive ID. A request with both or with repeated fields is malformed.
+fn credentials(headers: &HeaderMap, config: &AdminConfig) -> Credentials {
+    let mut cookies = Vec::new();
+    for field in headers.get_all(header::COOKIE) {
+        let Ok(value) = field.to_str() else {
+            return Credentials::Malformed;
+        };
+        cookies.extend(value.split(';').filter_map(|item| {
+            item.trim()
+                .split_once('=')
+                .filter(|(name, _)| *name == config.cookie_name())
+                .map(|(_, secret)| secret)
+        }));
+    }
+    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+    let bearer = authorization.next();
+    if authorization.next().is_some() {
+        return Credentials::Malformed;
+    }
+    match (cookies.as_slice(), bearer) {
+        ([], None) => Credentials::None,
+        ([secret], None) if lowercase_hex_secret(secret) => Credentials::WellFormed,
+        ([], Some(value)) if well_formed_bearer(value) => Credentials::WellFormed,
+        _ => Credentials::Malformed,
+    }
+}
+
+fn lowercase_hex_secret(secret: &str) -> bool {
+    secret.len() == 64
+        && secret
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn well_formed_bearer(value: &HeaderValue) -> bool {
+    let Some((scheme, token)) = value.to_str().ok().and_then(|value| value.split_once(' ')) else {
+        return false;
+    };
+    let Some((id, secret)) = token.split_once('.') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer")
+        && id
+            .parse::<i64>()
+            .is_ok_and(|parsed| parsed > 0 && parsed.to_string() == id)
+        && lowercase_hex_secret(secret)
+}
+
+/// Charges one request to the API budget of an authenticated session.
+pub(super) fn charge_session(state: &AppState, token: &str) -> Result<ApiCharged, Problem> {
+    let digest = Sha256::new()
+        .chain_update(SESSION_BUDGET_DOMAIN)
+        .chain_update(token.as_bytes())
+        .finalize();
+    let mut prefix = [0; 16];
+    prefix.copy_from_slice(&digest[..16]);
+    charge(state, ClientKey::Session(u128::from_be_bytes(prefix)))
+}
+
+fn charge(state: &AppState, credential: ClientKey) -> Result<ApiCharged, Problem> {
+    state
+        .api_credentials
+        .allow(credential)
+        .map(|()| ApiCharged)
+        .map_err(rate_error)
+}
+
+/// Marks a response as charged to an authenticated budget.
+pub(super) fn charged(mut response: Response) -> Response {
+    response.extensions_mut().insert(ApiCharged);
+    response
+}
+
+/// Runs the rest of an authenticated request and marks its response, including refusals.
+async fn authenticated(
+    charge: Result<ApiCharged, Problem>,
+    request: Result<Request, Problem>,
+    next: Next,
+) -> Response {
+    let response = match (charge, request) {
+        (Err(problem), _) | (Ok(_), Err(problem)) => problem.into_response(),
+        (Ok(_), Ok(request)) => next.run(request).await,
+    };
+    charged(response)
 }
 
 pub(super) async fn browser_access(
     State(state): State<AppState>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Result<Response, Problem> {
     if request.headers().contains_key(header::AUTHORIZATION) {
@@ -233,12 +406,24 @@ pub(super) async fn browser_access(
     let token =
         session_token(request.headers(), &state.config)?.ok_or_else(Problem::unauthorized)?;
     let session = state.auth.session(&token).await?;
+    let budget = charge_session(&state, &token);
+    let request = authorize_browser(&state, request, token, session);
+    Ok(authenticated(budget, request, next).await)
+}
+
+fn authorize_browser(
+    state: &AppState,
+    mut request: Request,
+    token: String,
+    session: crate::auth::Session,
+) -> Result<Request, Problem> {
     require_csrf(&request, &state.config, &session.csrf)?;
     let path = request.uri().path();
     if request.method() == Method::POST
         && (matches!(
             path,
             "/api/v1/auth/password"
+                | "/api/v1/keys"
                 | "/api/v1/system/backup/authorize"
                 | "/api/v1/system/restore/authorize"
                 | "/api/v1/settings/operations/authorize"
@@ -246,57 +431,72 @@ pub(super) async fn browser_access(
     {
         state
             .sensitive_attempts
-            .allow(state.config.proxies.client(&request))
+            .allow(state.config.proxies.client_key(&request))
             .map_err(rate_error)?;
     }
     request.extensions_mut().insert(BrowserToken(token));
     request
         .extensions_mut()
         .insert(Actor::Admin(session.username));
-    Ok(next.run(request).await)
+    Ok(request)
 }
 
 pub(super) async fn link_access(
     State(state): State<AppState>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Result<Response, Problem> {
     let cookie = session_token(request.headers(), &state.config)?;
     let bearer =
         single_header(request.headers(), header::AUTHORIZATION.as_str())?.map(str::to_owned);
-    let (host, actor, analytics) = match (cookie, bearer) {
+    match (cookie, bearer) {
         (Some(token), None) => {
             let session = state.auth.session(&token).await?;
-            require_csrf(&request, &state.config, &session.csrf)?;
-            (None, Actor::Admin(session.username), true)
+            let budget = charge_session(&state, &token);
+            let request = require_csrf(&request, &state.config, &session.csrf)
+                .map(|()| with_link_access(request, None, Actor::Admin(session.username), true));
+            Ok(authenticated(budget, request, next).await)
         }
         (None, Some(value)) => {
             let key = bearer_key(&state, &value).await?;
+            let budget = charge(&state, ClientKey::ApiKey(key.id));
             let scope = match *request.method() {
-                Method::GET | Method::HEAD => "read",
-                Method::POST | Method::PATCH => "write",
-                Method::DELETE => "delete",
-                _ => {
-                    return Err(Problem(
-                        StatusCode::METHOD_NOT_ALLOWED,
-                        "method_not_allowed",
-                    ));
-                }
+                Method::GET | Method::HEAD => Ok("read"),
+                Method::POST | Method::PATCH => Ok("write"),
+                Method::DELETE => Ok("delete"),
+                _ => Err(Problem(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "method_not_allowed",
+                )),
             };
-            if !key.allows(scope) {
-                return Err(Problem(StatusCode::FORBIDDEN, "insufficient_scope"));
-            }
-            let analytics = key.allows("analytics");
-            (key.host, Actor::ApiKey(key.id), analytics)
+            let request = scope
+                .and_then(|scope| {
+                    key.allows(scope)
+                        .then_some(())
+                        .ok_or(Problem(StatusCode::FORBIDDEN, "insufficient_scope"))
+                })
+                .map(|()| {
+                    let analytics = key.allows("analytics");
+                    with_link_access(request, key.host, Actor::ApiKey(key.id), analytics)
+                });
+            Ok(authenticated(budget, request, next).await)
         }
-        _ => return Err(Problem::unauthorized()),
-    };
+        _ => Err(Problem::unauthorized()),
+    }
+}
+
+fn with_link_access(
+    mut request: Request,
+    host: Option<String>,
+    actor: Actor,
+    analytics: bool,
+) -> Request {
     request.extensions_mut().insert(LinkAccess {
         host,
         actor,
         analytics,
     });
-    Ok(next.run(request).await)
+    request
 }
 
 /// Read access to analytics reports for a browser session or a key with the analytics scope.
@@ -320,22 +520,30 @@ pub(super) async fn report_access(
     let cookie = session_token(request.headers(), &state.config)?;
     let bearer =
         single_header(request.headers(), header::AUTHORIZATION.as_str())?.map(str::to_owned);
-    let access = match (cookie, bearer) {
+    let (budget, access) = match (cookie, bearer) {
         (Some(token), None) => {
             state.auth.session(&token).await?;
-            ReportAccess { host: None }
+            (
+                charge_session(&state, &token),
+                Ok(ReportAccess { host: None }),
+            )
         }
         (None, Some(value)) => {
             let key = bearer_key(&state, &value).await?;
-            if !key.allows("analytics") {
-                return Err(Problem(StatusCode::FORBIDDEN, "insufficient_scope"));
-            }
-            ReportAccess { host: key.host }
+            let budget = charge(&state, ClientKey::ApiKey(key.id));
+            let access = key
+                .allows("analytics")
+                .then_some(ReportAccess { host: key.host })
+                .ok_or(Problem(StatusCode::FORBIDDEN, "insufficient_scope"));
+            (budget, access)
         }
         _ => return Err(Problem::unauthorized()),
     };
-    request.extensions_mut().insert(access);
-    Ok(next.run(request).await)
+    let request = access.map(|access| {
+        request.extensions_mut().insert(access);
+        request
+    });
+    Ok(authenticated(budget, request, next).await)
 }
 
 async fn bearer_key(state: &AppState, value: &str) -> Result<crate::auth::KeyAccess, Problem> {

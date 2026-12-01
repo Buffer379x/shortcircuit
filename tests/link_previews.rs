@@ -122,7 +122,7 @@ impl App {
             .call(
                 Method::POST,
                 "/api/v1/keys",
-                Some(json!({"name": "automation", "scopes": scopes, "host": host})),
+                Some(json!({"current_password": PASSWORD, "name": "automation", "scopes": scopes, "host": host})),
             )
             .await;
         assert_eq!(response.status(), StatusCode::CREATED);

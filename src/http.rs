@@ -18,7 +18,7 @@ use crate::{
     domains,
     input::{PublicHosts, request_host, valid_slug},
     public_pages,
-    rate_limit::{AttemptLimiter, RateLimit, TrustedProxies},
+    rate_limit::{AttemptLimiter, ClientKey, RateLimit, Reserve, TrustedProxies},
     redirect::{self, Outcome, RedirectRequest, Resolution},
 };
 
@@ -99,14 +99,17 @@ pub fn public_router_with_controls(
             hosts,
             public_port,
             analytics,
-            attempts: Arc::new(AttemptLimiter::with_scope_limit(
-                controls.password,
-                controls.password_link,
-            )),
+            attempts: Arc::new(
+                AttemptLimiter::with_scope_limit(
+                    "link_password",
+                    controls.password,
+                    controls.password_link,
+                )
+                .with_reserve(Reserve::VERIFICATION),
+            ),
             public_limit: controls
                 .public
-                .map(AttemptLimiter::with_limit)
-                .map(Arc::new),
+                .map(|limit| Arc::new(AttemptLimiter::with_limit("public", limit))),
             proxies: controls.proxies,
             destinations: Guard::default(),
             pages: public_pages::Cache::default(),
@@ -137,10 +140,10 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
     if !matches!(*request.method(), Method::GET | Method::HEAD | Method::POST) {
         return method_not_allowed();
     }
-    let peer = (post || state.public_limit.is_some()).then(|| state.proxies.client(&request));
+    let peer = (post || state.public_limit.is_some()).then(|| state.proxies.client_key(&request));
     if let Some(limiter) = &state.public_limit
-        && let Some(ip) = peer
-        && let Err(status) = limiter.allow(ip)
+        && let Some(key) = peer
+        && let Err(status) = limiter.allow(key)
     {
         return if status == StatusCode::TOO_MANY_REQUESTS {
             (status, [(header::RETRY_AFTER, "60")]).into_response()
@@ -319,8 +322,8 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
         }
     } else if post {
         return match result.outcome {
-            // A blocked link answers exactly like a missing one, so visitors cannot tell that
-            // a disabled, scheduled, or used-up slug exists.
+            // A blocked link answers with the missing-link page. Other paths without a
+            // protected link answer 405, so a POST can still tell an inactive slug apart.
             Outcome::Blocked => {
                 missing(
                     &state,
@@ -409,11 +412,12 @@ async fn confirm(
     lookup: RedirectRequest<'_>,
     headers: &HeaderMap,
     body: Body,
-    peer: IpAddr,
+    peer: ClientKey,
 ) -> Result<Resolution, StatusCode> {
     let password = action.submit(headers, body).await?;
     if action.link.password_required {
-        state.attempts.allow_scoped(peer, action.link.id)?;
+        // Only failed verifications stay charged to the shared ceilings.
+        let attempt = state.attempts.begin_scoped(peer, action.link.id)?;
         let hash = sqlx::query_scalar::<_, String>(
             "SELECT password_hash FROM link_protection
              WHERE link_id = ? AND revision = ? AND password_hash IS NOT NULL",
@@ -425,9 +429,12 @@ async fn confirm(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
         match state.auth.verify_password(&password, &hash, false).await {
-            Ok(_) => {}
+            Ok(_) => attempt.release(),
             Err(AuthError::Unauthorized) => return Err(StatusCode::UNAUTHORIZED),
-            Err(AuthError::Busy) => return Err(StatusCode::TOO_MANY_REQUESTS),
+            Err(AuthError::Busy) => {
+                attempt.release();
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
             Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
         }
     }

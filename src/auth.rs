@@ -10,7 +10,9 @@ use sqlx::{Sqlite, SqliteConnection, SqlitePool};
 use subtle::ConstantTimeEq;
 use tokio::{sync::Semaphore, task};
 
-use crate::admin::admin_security::{AuditAction, AuditActor, AuditOutcome, record_audit};
+use crate::admin::admin_security::{
+    AuditAction, AuditActor, AuditOutcome, record_audit, record_audit_details,
+};
 
 pub const BOOTSTRAP_LIFETIME_SECONDS: i64 = 15 * 60;
 const SESSION_IDLE_SECONDS: i64 = 30 * 60;
@@ -21,6 +23,10 @@ const TOKEN_BYTES: usize = 32;
 const SESSION_DOMAIN: &[u8] = b"shortcircuit/session/v1\0";
 const CSRF_DOMAIN: &[u8] = b"shortcircuit/csrf/v1\0";
 const KEY_DOMAIN: &[u8] = b"shortcircuit/api-key/v1\0";
+/// The lifetime of a new key without an explicit expiry.
+pub const KEY_DEFAULT_LIFETIME_SECONDS: i64 = 90 * 24 * 60 * 60;
+/// The longest lifetime of a new or rotated key. Keys created before this limit keep their expiry.
+pub const KEY_MAX_LIFETIME_SECONDS: i64 = 366 * 24 * 60 * 60;
 // The analytics scope grants read-only reports. It does not imply any link permission.
 const KEY_SCOPES: [(&str, i64); 4] = [("read", 1), ("write", 2), ("delete", 4), ("analytics", 8)];
 
@@ -61,6 +67,8 @@ impl BootstrapKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthError {
     Invalid,
+    /// A key expiry that is not in the future or exceeds the maximum key lifetime.
+    InvalidExpiry,
     Unauthorized,
     Conflict,
     Busy,
@@ -72,6 +80,7 @@ impl fmt::Display for AuthError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Invalid => "invalid authentication input",
+            Self::InvalidExpiry => "invalid key expiry",
             Self::Unauthorized => "invalid or expired credentials",
             Self::Conflict => "operation conflicts with the account state",
             Self::Busy => "password verification is busy",
@@ -210,6 +219,18 @@ impl Auth {
         username: &str,
         password: &str,
     ) -> Result<IssuedSession, AuthError> {
+        self.setup_with(token, username, password, false).await
+    }
+
+    /// Like `setup`. `restore_discarded` records, in the same transaction, that the caller set a
+    /// staged browser restore aside for this reset.
+    pub(crate) async fn setup_with(
+        &self,
+        token: &str,
+        username: &str,
+        password: &str,
+        restore_discarded: bool,
+    ) -> Result<IssuedSession, AuthError> {
         let username = valid_label(username).ok_or(AuthError::Invalid)?;
         let kind = BootstrapKind::Setup;
         let digest = self.check_bootstrap(kind, token).await?;
@@ -228,6 +249,9 @@ impl Auth {
             return Err(AuthError::Conflict);
         }
         let session = insert_session(&mut transaction, &hash).await?;
+        if restore_discarded {
+            record_restore_discard(&mut transaction, "account_setup").await?;
+        }
         record_audit(
             &mut transaction,
             AuditAction::AccountSetup,
@@ -291,6 +315,16 @@ impl Auth {
     }
 
     pub async fn recover(&self, token: &str, password: &str) -> Result<IssuedSession, AuthError> {
+        self.recover_with(token, password, false).await
+    }
+
+    /// Like `recover`, see `setup_with` for `restore_discarded`.
+    pub(crate) async fn recover_with(
+        &self,
+        token: &str,
+        password: &str,
+        restore_discarded: bool,
+    ) -> Result<IssuedSession, AuthError> {
         let kind = BootstrapKind::Recovery;
         let digest = self.check_bootstrap(kind, token).await?;
         let hash = self.hash_password(password).await?;
@@ -304,6 +338,11 @@ impl Auth {
             return Err(AuthError::Unauthorized);
         }
         let session = replace_sessions(&mut transaction, &hash).await?;
+        // Recovery assumes the previous credentials are compromised, including derived keys.
+        revoke_all_keys(&mut transaction, "account_recovery").await?;
+        if restore_discarded {
+            record_restore_discard(&mut transaction, "account_recovery").await?;
+        }
         record_audit(
             &mut transaction,
             AuditAction::AccountRecovery,
@@ -345,11 +384,27 @@ impl Auth {
         Ok(())
     }
 
+    /// Changes the password, ends every session, and issues a new one. Every API key is revoked
+    /// too unless `keep_keys` is set.
     pub async fn change_password(
         &self,
         token: &str,
         current: &str,
         password: &str,
+        keep_keys: bool,
+    ) -> Result<IssuedSession, AuthError> {
+        self.change_password_with(token, current, password, keep_keys, false)
+            .await
+    }
+
+    /// Like `change_password`, see `setup_with` for `restore_discarded`.
+    pub(crate) async fn change_password_with(
+        &self,
+        token: &str,
+        current: &str,
+        password: &str,
+        keep_keys: bool,
+        restore_discarded: bool,
     ) -> Result<IssuedSession, AuthError> {
         let verified = self.verify_current_session(token, current).await?;
         let hash = self.hash_password(password).await?;
@@ -372,6 +427,12 @@ impl Auth {
             return Err(AuthError::Unauthorized);
         }
         let session = replace_sessions(&mut transaction, &hash).await?;
+        if !keep_keys {
+            revoke_all_keys(&mut transaction, "password_change").await?;
+        }
+        if restore_discarded {
+            record_restore_discard(&mut transaction, "password_change").await?;
+        }
         record_audit(
             &mut transaction,
             AuditAction::PasswordChange,
@@ -412,6 +473,8 @@ impl Auth {
         Ok(rows.into_iter().map(KeyMeta::from).collect())
     }
 
+    /// Creates a key without a browser session, for tests and local tooling. Browser sessions use
+    /// `create_key_for_session`, which requires the current password.
     pub async fn create_key(
         &self,
         name: &str,
@@ -419,45 +482,32 @@ impl Auth {
         host: Option<String>,
         expires_at: Option<i64>,
     ) -> Result<IssuedKey, AuthError> {
-        let name = valid_label(name).ok_or(AuthError::Invalid)?;
-        let mut bits = 0;
-        for scope in &scopes {
-            bits |= scope_bit(scope).ok_or(AuthError::Invalid)?;
-        }
-        if bits == 0 {
-            return Err(AuthError::Invalid);
-        }
-        let host = host
-            .as_deref()
-            .map(|host| crate::input::normalize_host(host).ok_or(AuthError::Invalid))
-            .transpose()?;
-        let secret = new_token()?;
-        let digest = token_hash(KEY_DOMAIN, &secret);
-        let mut transaction = self.pool.begin().await?;
-        let row = sqlx::query_as::<_, KeyRow>(
-            "INSERT INTO admin_api_keys (account_id, token_hash, name, scopes, host, expires_at, created_at)
-             SELECT 1, ?, ?, ?, ?, ?, unixepoch() WHERE coalesce(? > unixepoch(), 1)
-             RETURNING id, name, scopes, host, expires_at, created_at",
-        )
-        .bind(digest.as_slice())
-        .bind(name)
-        .bind(bits)
-        .bind(host)
-        .bind(expires_at)
-        .bind(expires_at)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(AuthError::Invalid)?;
-        record_audit(
-            &mut transaction,
-            AuditAction::KeyCreate,
-            AuditActor::Admin,
-            Some(row.0),
-            AuditOutcome::Success,
-        )
-        .await?;
+        let request = KeyRequest::new(name, &scopes, host)?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let issued = request.insert(&mut transaction, expires_at).await?;
         transaction.commit().await?;
-        Ok(issued_key(row, &secret))
+        Ok(issued)
+    }
+
+    /// Creates a key for a browser session after verifying the current password. The session
+    /// must still be current when the key is written, so a concurrent password change, which
+    /// revokes keys, cannot be outlived by a key created with the old credentials.
+    pub(crate) async fn create_key_for_session(
+        &self,
+        token: &str,
+        current: &str,
+        name: &str,
+        scopes: Vec<String>,
+        host: Option<String>,
+        expires_at: Option<i64>,
+    ) -> Result<IssuedKey, AuthError> {
+        let request = KeyRequest::new(name, &scopes, host)?;
+        let verified = self.verify_current_session(token, current).await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        verified.require_current(&mut *transaction).await?;
+        let issued = request.insert(&mut transaction, expires_at).await?;
+        transaction.commit().await?;
+        Ok(issued)
     }
 
     pub async fn rotate_key(
@@ -481,6 +531,10 @@ impl Auth {
         if expires_at.is_some_and(|expiry| expiry <= now) {
             return Err(AuthError::Conflict);
         }
+        // The replacement keeps the expiry within the maximum lifetime, so rotating a key that
+        // never expires gives it one.
+        let latest = now + KEY_MAX_LIFETIME_SECONDS;
+        let expires_at = Some(expires_at.map_or(latest, |expiry| expiry.min(latest)));
         let row = sqlx::query_as::<_, KeyRow>(
             "INSERT INTO admin_api_keys (account_id, token_hash, name, scopes, host, expires_at, created_at)
              VALUES (1, ?, ?, ?, ?, ?, ?)
@@ -551,6 +605,11 @@ impl Auth {
         .await?;
         transaction.commit().await?;
         Ok(())
+    }
+
+    /// Whether a setup or recovery token is currently valid, without consuming it.
+    pub(crate) async fn bootstrap_valid(&self, kind: BootstrapKind, token: &str) -> bool {
+        self.check_bootstrap(kind, token).await.is_ok()
     }
 
     async fn check_bootstrap(
@@ -663,6 +722,111 @@ async fn session_password_hash<'e>(
     .fetch_optional(executor)
     .await?
     .ok_or(AuthError::Unauthorized)
+}
+
+/// A validated key creation request.
+struct KeyRequest {
+    name: String,
+    scopes: i64,
+    host: Option<String>,
+}
+
+impl KeyRequest {
+    fn new(name: &str, scopes: &[String], host: Option<String>) -> Result<Self, AuthError> {
+        let name = valid_label(name).ok_or(AuthError::Invalid)?.to_owned();
+        let mut bits = 0;
+        for scope in scopes {
+            bits |= scope_bit(scope).ok_or(AuthError::Invalid)?;
+        }
+        if bits == 0 {
+            return Err(AuthError::Invalid);
+        }
+        let host = host
+            .as_deref()
+            .map(|host| crate::input::normalize_host(host).ok_or(AuthError::Invalid))
+            .transpose()?;
+        Ok(Self {
+            name,
+            scopes: bits,
+            host,
+        })
+    }
+
+    /// Inserts the key and its audit entry. Without `expires_at` the key expires after the
+    /// default lifetime; an explicit expiry must be in the future and within the maximum.
+    async fn insert(
+        self,
+        connection: &mut SqliteConnection,
+        expires_at: Option<i64>,
+    ) -> Result<IssuedKey, AuthError> {
+        let secret = new_token()?;
+        let digest = token_hash(KEY_DOMAIN, &secret);
+        let row = sqlx::query_as::<_, KeyRow>(
+            "INSERT INTO admin_api_keys (account_id, token_hash, name, scopes, host, expires_at, created_at)
+             SELECT 1, ?1, ?2, ?3, ?4, coalesce(?5, unixepoch() + ?6), unixepoch()
+             WHERE ?5 IS NULL OR (?5 > unixepoch() AND ?5 <= unixepoch() + ?7)
+             RETURNING id, name, scopes, host, expires_at, created_at",
+        )
+        .bind(digest.as_slice())
+        .bind(self.name)
+        .bind(self.scopes)
+        .bind(self.host)
+        .bind(expires_at)
+        .bind(KEY_DEFAULT_LIFETIME_SECONDS)
+        .bind(KEY_MAX_LIFETIME_SECONDS)
+        .fetch_optional(&mut *connection)
+        .await?
+        .ok_or(AuthError::InvalidExpiry)?;
+        record_audit(
+            connection,
+            AuditAction::KeyCreate,
+            AuditActor::Admin,
+            Some(row.0),
+            AuditOutcome::Success,
+        )
+        .await?;
+        Ok(issued_key(row, &secret))
+    }
+}
+
+/// Records that a staged browser restore was discarded for a credential reset.
+async fn record_restore_discard(
+    connection: &mut SqliteConnection,
+    reason: &'static str,
+) -> Result<(), AuthError> {
+    record_audit_details(
+        connection,
+        AuditAction::RestoreCancel,
+        AuditActor::Admin,
+        None,
+        AuditOutcome::Success,
+        Some(&serde_json::json!({ "reason": reason })),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Revokes every API key and records one `key_revoke` entry per key with the reason.
+async fn revoke_all_keys(
+    connection: &mut SqliteConnection,
+    reason: &'static str,
+) -> Result<(), AuthError> {
+    let revoked: Vec<i64> = sqlx::query_scalar("DELETE FROM admin_api_keys RETURNING id")
+        .fetch_all(&mut *connection)
+        .await?;
+    let details = serde_json::json!({ "reason": reason });
+    for id in revoked {
+        record_audit_details(
+            connection,
+            AuditAction::KeyRevoke,
+            AuditActor::Admin,
+            Some(id),
+            AuditOutcome::Success,
+            Some(&details),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn issued_key(row: KeyRow, secret: &str) -> IssuedKey {
@@ -902,12 +1066,12 @@ mod tests {
         let parallel = auth.login("operator", PASSWORD).await.unwrap();
         let recovery = auth.issue_bootstrap(BootstrapKind::Recovery).await.unwrap();
         assert!(matches!(
-            auth.change_password(&old.token, NEW_PASSWORD, PASSWORD)
+            auth.change_password(&old.token, NEW_PASSWORD, PASSWORD, false)
                 .await,
             Err(AuthError::Unauthorized)
         ));
         let changed = auth
-            .change_password(&old.token, PASSWORD, NEW_PASSWORD)
+            .change_password(&old.token, PASSWORD, NEW_PASSWORD, false)
             .await
             .unwrap();
         assert!(auth.session(&old.token).await.is_err());
@@ -980,6 +1144,36 @@ mod tests {
             .await
             .unwrap();
         assert!(auth.session(&active.token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_key_needs_the_password_of_a_session_that_is_still_current() {
+        let (_directory, auth) = database().await;
+        let old = account(&auth).await;
+        let create = |token: String, current: &'static str| {
+            let auth = auth.clone();
+            async move {
+                auth.create_key_for_session(&token, current, "key", vec!["read".into()], None, None)
+                    .await
+            }
+        };
+        assert!(matches!(
+            create(old.token.clone(), NEW_PASSWORD).await,
+            Err(AuthError::Unauthorized)
+        ));
+        let kept = create(old.token.clone(), PASSWORD).await.unwrap();
+        // A password change ends the session, so its password no longer creates keys, and the
+        // key created before is revoked.
+        let changed = auth
+            .change_password(&old.token, PASSWORD, NEW_PASSWORD, false)
+            .await
+            .unwrap();
+        assert!(matches!(
+            create(old.token.clone(), PASSWORD).await,
+            Err(AuthError::Unauthorized)
+        ));
+        assert!(auth.key(&kept.token).await.is_err());
+        assert!(create(changed.token, NEW_PASSWORD).await.is_ok());
     }
 
     #[tokio::test]

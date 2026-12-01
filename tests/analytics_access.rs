@@ -107,7 +107,8 @@ impl Harness {
     }
 
     async fn key(&self, scopes: &[&str], host: Option<&str>) -> (i64, String) {
-        let mut input = json!({"name": "Report key", "scopes": scopes});
+        let mut input =
+            json!({"current_password": PASSWORD, "name": "Report key", "scopes": scopes});
         if let Some(host) = host {
             input["host"] = json!(host);
         }

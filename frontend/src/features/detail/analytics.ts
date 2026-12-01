@@ -13,6 +13,7 @@ export interface Summary {
   daily: { day: number; redirect: number }[];
   breakdowns: Record<Dimension, { category: string; total: number }[]>;
   dropped: number | null;
+  detail_skipped: number | null;
 }
 
 export const categories: Record<string, keyof Messages> = {

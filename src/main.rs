@@ -10,10 +10,13 @@ use std::{
 };
 
 use shortcircuit::{
-    AdminConfig, AdminServices, Analytics, Auth, BackupSchedule, BootstrapKind, Monitor, Notifier,
-    Operations, OperationsEnvironment, PublicControls, PublicHosts, RateLimit, RuntimeSettings,
-    TitleLookup, TrustedProxies, admin_router_with, apply_pending_restore, create_snapshot,
-    data_lock, open_database_with_timeout, public_router_with_controls, restore_snapshot,
+    ADMIN_MAX_CONNECTIONS, AdminConfig, AdminServices, Analytics, Auth, BackupSchedule,
+    BootstrapKind, JobReports, ListenerLimits, Monitor, Notifier, Operations,
+    OperationsEnvironment, PUBLIC_MAX_CONNECTIONS, PublicControls, PublicHosts, RateLimit,
+    RuntimeSettings, TitleLookup, TrustedProxies, admin_router_with, apply_pending_restore,
+    connection_budgets, create_snapshot, data_lock, install_panic_hook, open_database_with_timeout,
+    public_router_with_controls, raise_open_file_limit, restore_snapshot, serve_listener,
+    supervise,
 };
 use tokio::{net::TcpListener, sync::watch, time};
 use tracing_subscriber::EnvFilter;
@@ -121,6 +124,16 @@ fn rate_limit(variable: &str) -> Result<Option<RateLimit>, AppError> {
 }
 
 async fn serve() -> Result<(), AppError> {
+    let open_files = raise_open_file_limit();
+    let (public_budget, admin_budget) = connection_budgets(open_files);
+    if (public_budget, admin_budget) != (PUBLIC_MAX_CONNECTIONS, ADMIN_MAX_CONNECTIONS) {
+        tracing::warn!(
+            open_files,
+            public = public_budget,
+            admin = admin_budget,
+            "the open file limit is below the connection budgets; they were reduced to fit. Raise the hard limit, for example with --ulimit nofile=65536:65536"
+        );
+    }
     let database_busy_timeout = busy_timeout()?;
     // Container values for operational settings are start values. Settings > Operations can
     // override each one; they are validated here, before any migration runs.
@@ -128,6 +141,19 @@ async fn serve() -> Result<(), AppError> {
         OperationsEnvironment::from_env(|name| env::var(name).ok()).map_err(io::Error::other)?;
     let proxies =
         TrustedProxies::parse(&setting("TRUSTED_PROXIES", "")?).map_err(io::Error::other)?;
+    let wide = proxies.wide_ranges();
+    if !wide.is_empty() {
+        tracing::warn!(
+            ranges = %wide.join(","),
+            "TRUSTED_PROXIES contains network ranges; every peer in them can set the client address, so enter only the proxy's exact address"
+        );
+    }
+    let public_limits = ListenerLimits::PUBLIC
+        .with_max_connections(public_budget)
+        .with_trusted_peers(proxies.clone());
+    let admin_limits = ListenerLimits::ADMIN
+        .with_max_connections(admin_budget)
+        .with_trusted_peers(proxies.clone());
     let public_controls = PublicControls {
         proxies: proxies.clone(),
         password: rate_limit("RATE_LIMIT_PUBLIC_PASSWORD")?.unwrap_or(RateLimit::PASSWORD_DEFAULT),
@@ -151,10 +177,11 @@ async fn serve() -> Result<(), AppError> {
     let database = database_path();
     let (_lock, restore_applied) = apply_pending_restore(&database).await?;
     let pool = open_database_with_timeout(&database, database_busy_timeout).await?;
+    // Load the settings first: they decide whether the restore entry queues a notification.
+    let settings = RuntimeSettings::load(&pool, operations_environment).await?;
     if let Some(applied) = restore_applied {
         Operations::record_startup_restore(&pool, applied).await;
     }
-    let settings = RuntimeSettings::load(&pool, operations_environment).await?;
     // Each job reads the effective settings and idles while its feature is off.
     let notifier = Notifier::new(&settings);
     let titles = TitleLookup::new(&settings);
@@ -195,14 +222,23 @@ async fn serve() -> Result<(), AppError> {
 
     let (analytics, mut writer) = Analytics::start(pool.clone()).await?;
     let (stop, receiver) = watch::channel(false);
-    let sampler = tokio::spawn(operations.sample_resources(receiver.clone()));
+    // Each job restarts after a panic; aborting its supervisor also stops the job.
+    let reports = Some(JobReports::new(pool.clone(), notifier.clone()));
+    let sampler = {
+        let operations = operations.clone();
+        let receiver = receiver.clone();
+        supervise("sampler", receiver.clone(), reports.clone(), move || {
+            operations.sample_resources(receiver.clone())
+        })
+    };
     let monitoring = {
         let monitor = monitor.clone();
         let pool = pool.clone();
         let receiver = receiver.clone();
-        Some(tokio::spawn(
-            async move { monitor.run(pool, receiver).await },
-        ))
+        supervise("monitor", receiver.clone(), reports.clone(), move || {
+            let (monitor, pool, receiver) = (monitor.clone(), pool.clone(), receiver.clone());
+            async move { monitor.run(pool, receiver).await }
+        })
     };
     let notification_job = {
         let notifier = notifier.clone();
@@ -213,24 +249,37 @@ async fn serve() -> Result<(), AppError> {
             .map_or_else(|| PathBuf::from("."), PathBuf::from);
         // Only the counter, so the notifier never keeps the analytics writer alive.
         let dropped = analytics.dropped_counter();
-        Some(tokio::spawn(async move {
-            notifier.run(pool, directory, Some(dropped), receiver).await
-        }))
+        supervise(
+            "notifications",
+            receiver.clone(),
+            reports.clone(),
+            move || {
+                let (notifier, pool, receiver) = (notifier.clone(), pool.clone(), receiver.clone());
+                let (directory, dropped) = (directory.clone(), dropped.clone());
+                async move { notifier.run(pool, directory, Some(dropped), receiver).await }
+            },
+        )
     };
     let title_job = {
         let titles = titles.clone();
         let pool = pool.clone();
         let receiver = receiver.clone();
-        Some(tokio::spawn(
-            async move { titles.run(pool, receiver).await },
-        ))
+        supervise("titles", receiver.clone(), reports.clone(), move || {
+            let (titles, pool, receiver) = (titles.clone(), pool.clone(), receiver.clone());
+            async move { titles.run(pool, receiver).await }
+        })
     };
-    let scheduled = Some(tokio::spawn(backup_schedule.run(
-        pool.clone(),
-        database.with_file_name("backups"),
-        receiver.clone(),
-    )));
-    let public = axum::serve(
+    let mut scheduled = {
+        let pool = pool.clone();
+        let directory = database.with_file_name("backups");
+        let receiver = receiver.clone();
+        supervise("backups", receiver.clone(), reports, move || {
+            backup_schedule
+                .clone()
+                .run(pool.clone(), directory.clone(), receiver.clone())
+        })
+    };
+    let public = serve_listener(
         public_socket,
         public_router_with_controls(
             pool.clone(),
@@ -238,11 +287,11 @@ async fn serve() -> Result<(), AppError> {
             public_port,
             Some(analytics.clone()),
             public_controls,
-        )
-        .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(wait_for_stop(receiver.clone()));
-    let admin = axum::serve(
+        ),
+        public_limits,
+        wait_for_stop(receiver.clone()),
+    );
+    let admin = serve_listener(
         admin_socket,
         admin_router_with(
             pool.clone(),
@@ -256,10 +305,10 @@ async fn serve() -> Result<(), AppError> {
                 notifications: Some(notifier),
                 runtime_settings: Some(settings),
             },
-        )
-        .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(wait_for_stop(receiver));
+        ),
+        admin_limits,
+        wait_for_stop(receiver),
+    );
     let stop_deadline = async move {
         if signal_to_stop().await.is_err() {
             tracing::warn!("could not listen for shutdown signals");
@@ -268,7 +317,7 @@ async fn serve() -> Result<(), AppError> {
         time::sleep(SHUTDOWN_GRACE).await;
     };
     let result = tokio::select! {
-        result = async { tokio::try_join!(async { public.await }, async { admin.await }) } => result.map(|_| ()),
+        result = async { tokio::try_join!(public, admin) } => result.map(|_| ()),
         () = stop_deadline => {
             tracing::warn!("HTTP shutdown deadline reached");
             Ok(())
@@ -282,21 +331,16 @@ async fn serve() -> Result<(), AppError> {
             tracing::warn!("analytics flush deadline reached");
         }
     }
-    for task in [monitoring, title_job, notification_job, Some(sampler)]
-        .into_iter()
-        .flatten()
-    {
+    for task in [monitoring, title_job, notification_job, sampler] {
         task.abort();
         let _ = task.await;
     }
-    if let Some(mut task) = scheduled {
-        match time::timeout(Duration::from_secs(5), &mut task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => tracing::warn!("scheduled backup job stopped unexpectedly"),
-            Err(_) => {
-                task.abort();
-                tracing::warn!("scheduled backup shutdown deadline reached");
-            }
+    match time::timeout(Duration::from_secs(5), &mut scheduled).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => tracing::warn!("scheduled backup job stopped unexpectedly"),
+        Err(_) => {
+            scheduled.abort();
+            tracing::warn!("scheduled backup shutdown deadline reached");
         }
     }
     if time::timeout(Duration::from_secs(2), pool.close())
@@ -426,6 +470,7 @@ fn run() -> Result<(), AppError> {
                 .with_env_filter(filter)
                 .json()
                 .init();
+            install_panic_hook();
             runtime()?.block_on(serve())
         }
         _ => Err(io::Error::other(

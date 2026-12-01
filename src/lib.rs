@@ -24,7 +24,9 @@ mod redirect;
 mod resources;
 mod restore;
 mod runtime_settings;
+mod server;
 mod store;
+mod supervisor;
 mod titles;
 
 pub use admin::{
@@ -45,7 +47,15 @@ pub use notifications::Notifier;
 pub use rate_limit::{RateLimit, TrustedProxies};
 pub use restore::{apply_pending_restore, data_lock, restore_snapshot};
 pub use runtime_settings::{OperationsEnvironment, RuntimeSettings};
+pub use server::{
+    ADMIN_MAX_CONNECTIONS, ADMIN_MAX_CONNECTIONS_PER_PEER, HEADER_READ_TIMEOUT, ListenerLimits,
+    MAX_REQUEST_HEAD_BYTES, PUBLIC_MAX_CONNECTIONS, PUBLIC_MAX_CONNECTIONS_PER_PEER, WRITE_TIMEOUT,
+    connection_budgets, raise_open_file_limit, serve_listener,
+};
 pub use store::{open_database, open_database_with_timeout};
+pub use supervisor::{
+    FIRST_RESTART_DELAY, JobReports, MAX_RESTART_DELAY, install_panic_hook, supervise,
+};
 pub use titles::TitleLookup;
 
 /// The source revision embedded at build time, if one was supplied.

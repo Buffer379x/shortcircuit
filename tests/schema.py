@@ -466,5 +466,142 @@ class LinkSchemaTests(unittest.TestCase):
         self.assertEqual(db.execute("SELECT count(*) FROM link_previews").fetchone(), (0,))
 
 
+    def audit_retention_database(self):
+        retention = MIGRATION.with_name("0030_audit_retention.sql")
+        self.assertTrue(retention.is_file(), "expected a versioned audit retention migration")
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        for migration in sorted(MIGRATION.parent.glob("*.sql")):
+            if migration < retention:
+                db.executescript(migration.read_text())
+        return db, retention
+
+    def test_audit_retention_keeps_entries_and_aggregates_refusals_and_bulk_changes(self):
+        # Schema 30: earlier actions and details carry forward; refused entries and protected
+        # successes are aggregated per action, outcome, actor, details, and minute.
+        db, retention = self.audit_retention_database()
+        columns = "id, created_at, action, actor, actor_id, object_id, outcome, details"
+        previous = db.execute("SELECT sql FROM sqlite_schema WHERE name = 'admin_audit'").fetchone()[0]
+        accepted = [item.strip().strip("'") for item in previous.split("action IN (", 1)[1].split(")", 1)[0].split(",")]
+        for action in accepted:
+            db.execute("INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES (?, 'admin', 1, 'success')", (action,))
+        db.execute(
+            "INSERT INTO admin_audit (action, actor, actor_id, outcome, details) "
+            "VALUES ('domain_delete', 'admin', 1, 'success', '{\"host\":\"old.example\"}')"
+        )
+        before = db.execute(f"SELECT {columns} FROM admin_audit ORDER BY id").fetchall()
+        db.executescript(retention.read_text())
+        self.assertEqual(db.execute(f"SELECT {columns} FROM admin_audit ORDER BY id").fetchall(), before)
+        for action in accepted + ["link_target_change", "link_history_purge"]:
+            db.execute("INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES (?, 'admin', 1, 'failed')", (action,))
+        self.assertGreater(db.execute("SELECT min(id) FROM admin_audit WHERE id > ?", (len(before),)).fetchone()[0], len(before))
+        db.execute("INSERT INTO admin_audit (action, actor, outcome) VALUES ('login', 'anonymous', 'rejected')")
+        for statement in [
+            "INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES ('login', 'anonymous', 1, 'rejected')",
+            "INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES ('link_purge', 'admin', 1, 'success')",
+            "INSERT INTO admin_audit (action, actor, actor_id, outcome, protected) VALUES ('login', 'admin', 1, 'success', 0)",
+        ]:
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.Error):
+                db.execute(statement)
+        db.execute("DELETE FROM admin_audit")
+        insert = ("INSERT INTO admin_audit (created_at, action, actor, actor_id, object_id, outcome, details) "
+                  "VALUES (?, ?, ?, ?, ?, ?, ?)")
+        for _ in range(5):
+            db.execute(insert, (6000, "key_rotate", "admin", 1, 4, "rejected", None))
+        db.execute(insert, (6060, "key_rotate", "admin", 1, 4, "rejected", None))
+        # A bulk destination change by one key: one entry per minute, with a count and the
+        # first 20 link IDs.
+        for link in range(1, 31):
+            db.execute(insert, (6000, "link_target_change", "api_key", 9, link, "success", None))
+        # Different details stay separate; unprotected successes are never aggregated.
+        for key, reason in [(2, "password_change"), (3, "password_change"), (2, "password_change"), (4, "account_recovery")]:
+            db.execute(insert, (6000, "key_revoke", "admin", 1, key, "success", f'{{"reason":"{reason}"}}'))
+        for _ in range(2):
+            db.execute(insert, (6000, "monitoring_update", "admin", 1, None, "success", None))
+        rows = db.execute(
+            "SELECT action, created_at, json_extract(details, '$.count'), json_array_length(details, '$.objects'), protected "
+            "FROM admin_audit ORDER BY id"
+        ).fetchall()
+        self.assertEqual(rows, [
+            ("key_rotate", 6000, 5, None, 0),
+            ("key_rotate", 6060, None, None, 0),
+            ("link_target_change", 6000, 30, 20, 1),
+            ("key_revoke", 6000, 3, 2, 1),
+            ("key_revoke", 6000, None, None, 1),
+            ("monitoring_update", 6000, None, None, 0),
+            ("monitoring_update", 6000, None, None, 0),
+        ])
+        self.assertEqual(
+            db.execute("SELECT json_extract(details, '$.objects') FROM admin_audit WHERE action = 'link_target_change'").fetchone(),
+            (str(list(range(1, 21))).replace(" ", ""),),
+        )
+
+    def test_audit_retention_protects_security_entries_within_bounds(self):
+        db, retention = self.audit_retention_database()
+        db.executescript(retention.read_text())
+        insert = ("INSERT INTO admin_audit (created_at, action, actor, actor_id, object_id, outcome) "
+                  "VALUES (coalesce(?, unixepoch()), ?, 'admin', 1, ?, ?)")
+        # Recent sign-ins, destination changes, and key creations outlive the 1,000-row trim;
+        # an expired one goes once 1,000 newer unprotected entries exist.
+        db.execute(insert, (None, "key_create", 3, "success"))
+        db.execute(insert, (None, "login", None, "success"))
+        db.execute(insert, (None, "link_target_change", 7, "success"))
+        db.execute(insert, (1, "key_create", 4, "success"))
+        for _ in range(1100):
+            db.execute(insert, (None, "monitoring_update", None, "success"))
+        self.assertEqual(
+            db.execute("SELECT action, object_id FROM admin_audit WHERE protected ORDER BY id").fetchall(),
+            [("key_create", 3), ("login", None), ("link_target_change", 7)],
+        )
+        self.assertEqual(db.execute("SELECT count(*) FROM admin_audit WHERE NOT protected").fetchone(), (1000,))
+        # In a quiet installation an expired protected entry stays.
+        db.execute("DELETE FROM admin_audit")
+        db.execute(insert, (1, "key_create", 4, "success"))
+        db.execute(insert, (None, "monitoring_update", None, "success"))
+        self.assertEqual(db.execute("SELECT count(*) FROM admin_audit").fetchone(), (2,))
+        # At most 10,000 protected entries are kept, newest first.
+        db.execute("DELETE FROM admin_audit")
+        for minute in range(10005):
+            db.execute(insert, (minute * 60 + 10**9, "link_target_change", minute + 1, "success"))
+        self.assertEqual(
+            db.execute("SELECT count(*), min(object_id) FROM admin_audit WHERE protected").fetchone(),
+            (10000, 6),
+        )
+        # The trims walk the protected index instead of the table.
+        for _, _, _, detail in db.execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM admin_audit WHERE protected = 1 ORDER BY id DESC LIMIT 1 OFFSET 10000"
+        ).fetchall():
+            self.assertIn("admin_audit_protected", detail)
+
+    def test_audit_retention_queues_notifications_with_the_entry(self):
+        db, retention = self.audit_retention_database()
+        db.executescript(retention.read_text())
+        insert = ("INSERT INTO admin_audit (created_at, action, actor, actor_id, outcome) "
+                  "VALUES (coalesce(?, unixepoch()), ?, ?, ?, ?)")
+        db.execute(insert, (None, "key_create", "admin", 1, "success"))
+        self.assertEqual(db.execute("SELECT count(*) FROM notification_outbox").fetchone(), (0,))
+        db.execute("UPDATE notification_state SET security_events = 1")
+        db.execute(insert, (7200, "key_create", "admin", 1, "success"))
+        db.execute(insert, (7200, "key_create", "admin", 1, "success"))
+        db.execute(insert, (7200, "monitoring_update", "admin", 1, "success"))
+        db.execute(insert, (7200, "login", "anonymous", None, "rejected"))
+        # Refused anonymous attempts in different minutes of one hour share one notification.
+        for minute in range(0, 3600, 60):
+            db.execute(insert, (7200 + minute, "account_recovery", "anonymous", None, "rejected"))
+        db.execute(insert, (10800, "account_recovery", "anonymous", None, "rejected"))
+        self.assertEqual(db.execute("SELECT count(*) FROM admin_audit WHERE action = 'account_recovery'").fetchone(), (61,))
+        self.assertEqual(
+            db.execute("SELECT event_key, json_extract(payload, '$.action') FROM notification_outbox ORDER BY id").fetchall(),
+            [
+                ("security:2", "key_create"),
+                ("security:2:2", "key_create"),
+                ("security:anonymous:account_recovery:2", "account_recovery"),
+                ("security:anonymous:account_recovery:3", "account_recovery"),
+            ],
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("UPDATE notification_state SET security_events = 2")
+
+
 if __name__ == "__main__":
     unittest.main()

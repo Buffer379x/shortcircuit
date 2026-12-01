@@ -1,6 +1,7 @@
 mod access;
 pub(crate) mod admin_security;
 mod assets;
+mod body_deadline;
 mod bulk;
 mod catalog;
 mod catalog_search;
@@ -18,7 +19,7 @@ mod public_pages;
 mod qr_templates;
 mod titles;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
@@ -35,14 +36,15 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::{
+    admin::admin_security::{AuditAction, AuditActor, AuditOutcome, audit_event},
     analytics::Analytics,
-    auth::{Auth, AuthError, IssuedSession, KeyMeta, Session},
+    auth::{Auth, AuthError, BootstrapKind, IssuedSession, KeyMeta, Session},
     domains,
     http::response_headers,
     input::{PublicHosts, normalize_host},
     monitor::Monitor,
     notifications::Notifier,
-    rate_limit::AttemptLimiter,
+    rate_limit::{AttemptLimiter, Reserve},
     runtime_settings::RuntimeSettings,
     titles::TitleLookup,
 };
@@ -58,9 +60,18 @@ struct AppState {
     auth: Auth,
     hosts: PublicHosts,
     config: Arc<AdminConfig>,
+    /// Sign-in attempts: only failed ones fill the shared ceiling.
     attempts: Arc<AttemptLimiter>,
+    /// Setup and recovery with a CLI token: a budget per client key only.
+    bootstrap_attempts: Arc<AttemptLimiter>,
     sensitive_attempts: Arc<AttemptLimiter>,
+    /// Admin API requests without valid credentials, per client key and process.
     api_attempts: Arc<AttemptLimiter>,
+    /// Authenticated admin API requests, per session or API key and process.
+    api_credentials: Arc<AttemptLimiter>,
+    /// The live database, when browser restores are available, to discard a staged restore
+    /// when the credentials are reset.
+    database: Option<PathBuf>,
 }
 
 /// Optional services that add routes to the admin listener.
@@ -114,10 +125,28 @@ pub fn admin_router_with(
         pool: pool.clone(),
         auth: Auth::new(pool.clone()),
         hosts,
-        attempts: Arc::new(AttemptLimiter::with_limit(config.entry_limit)),
-        sensitive_attempts: Arc::new(AttemptLimiter::with_limit(config.sensitive_limit)),
-        api_attempts: Arc::new(AttemptLimiter::with_limit(config.api_limit)),
+        attempts: Arc::new(
+            AttemptLimiter::with_limit("sign_in", config.entry_limit)
+                .with_reserve(Reserve::VERIFICATION),
+        ),
+        bootstrap_attempts: Arc::new(
+            AttemptLimiter::with_limit("setup_and_recovery", config.bootstrap_limit())
+                .with_reserve(Reserve::VERIFICATION),
+        ),
+        sensitive_attempts: Arc::new(AttemptLimiter::with_limit(
+            "password_confirmation",
+            config.sensitive_limit,
+        )),
+        api_attempts: Arc::new(
+            AttemptLimiter::with_limit("api_unauthenticated", config.api_limit)
+                .with_reserve(Reserve::REQUESTS),
+        ),
+        api_credentials: Arc::new(AttemptLimiter::with_limit(
+            "api_authenticated",
+            config.api_limit,
+        )),
         config: Arc::new(config),
+        database: operations.as_ref().map(Operations::database),
     };
 
     let settings_routes = match (&operations, runtime_settings) {
@@ -143,7 +172,9 @@ pub fn admin_router_with(
         .route("/api/v1/keys/{id}/rotate", post(admin_security::rotate_key))
         .route("/api/v1/audit", get(admin_security::list_audit))
         .merge(overview::routes(monitor.clone()))
-        .merge(operations.map_or_else(Router::new, operations::routes))
+        .merge(operations.map_or_else(Router::new, |operations| {
+            operations::routes(operations, analytics.as_ref().map(Analytics::health))
+        }))
         .merge(settings_routes)
         .merge(monitor.map_or_else(Router::new, monitoring::routes))
         .merge(qr_templates::routes())
@@ -210,6 +241,9 @@ pub fn admin_router_with(
         .merge(application)
         .fallback(move |request: axum::extract::Request| access::unrouted(state.clone(), request))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn(|request, next| {
+            body_deadline::limit_body_time(request, next, body_deadline::BODY_DEADLINE)
+        }))
         .layer(middleware::from_fn(assets::security_headers))
         .layer(middleware::from_fn(response_headers))
 }
@@ -240,21 +274,33 @@ struct SessionStatus {
 async fn session_status(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-) -> Result<Json<SessionStatus>, Problem> {
+) -> Result<Response, Problem> {
     let setup_required = !state.auth.has_account().await?;
+    let mut charged = None;
     let user = if let Some(token) = access::session_token(&headers, &state.config)? {
         match state.auth.session(&token).await {
-            Ok(session) => Some(session),
+            Ok(session) => {
+                match access::charge_session(&state, &token) {
+                    Ok(marker) => charged = Some(marker),
+                    Err(problem) => return Ok(access::charged(problem.into_response())),
+                }
+                Some(session)
+            }
             Err(AuthError::Unauthorized) => None,
             Err(error) => return Err(error.into()),
         }
     } else {
         None
     };
-    Ok(Json(SessionStatus {
+    let mut response = Json(SessionStatus {
         setup_required,
         user,
-    }))
+    })
+    .into_response();
+    if let Some(charged) = charged {
+        response.extensions_mut().insert(charged);
+    }
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -270,10 +316,27 @@ async fn setup(
     body: Result<Json<Setup>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let input = json_payload(body)?;
-    let issued = state
+    // Only a valid token sets a staged restore aside, so refused attempts never touch it.
+    let held = if state
         .auth
-        .setup(&input.token, &input.username, &input.password)
-        .await?;
+        .bootstrap_valid(BootstrapKind::Setup, &input.token)
+        .await
+    {
+        hold_staged_restore(&state).await
+    } else {
+        None
+    };
+    let result = state
+        .auth
+        .setup_with(
+            &input.token,
+            &input.username,
+            &input.password,
+            held.is_some(),
+        )
+        .await;
+    let result = finish_reset(&state, held, result, "account_setup").await;
+    let issued = refused_attempt(&state, AuditAction::AccountSetup, result).await?;
     Ok(session_response(&state.config, issued, StatusCode::CREATED))
 }
 
@@ -289,7 +352,12 @@ async fn login(
     body: Result<Json<Login>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let input = json_payload(body)?;
-    let issued = state.auth.login(&input.username, &input.password).await?;
+    let issued = refused_attempt(
+        &state,
+        AuditAction::Login,
+        state.auth.login(&input.username, &input.password).await,
+    )
+    .await?;
     Ok(session_response(&state.config, issued, StatusCode::OK))
 }
 
@@ -305,8 +373,45 @@ async fn recover(
     body: Result<Json<Recovery>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let input = json_payload(body)?;
-    let issued = state.auth.recover(&input.token, &input.password).await?;
+    let held = if state
+        .auth
+        .bootstrap_valid(BootstrapKind::Recovery, &input.token)
+        .await
+    {
+        hold_staged_restore(&state).await
+    } else {
+        None
+    };
+    let result = state
+        .auth
+        .recover_with(&input.token, &input.password, held.is_some())
+        .await;
+    let result = finish_reset(&state, held, result, "account_recovery").await;
+    let issued = refused_attempt(&state, AuditAction::AccountRecovery, result).await?;
     Ok(session_response(&state.config, issued, StatusCode::OK))
+}
+
+/// Records a refused sign-in, setup, or recovery attempt without the username or the client
+/// address. The schema aggregates repeated attempts into one entry per action and minute.
+async fn refused_attempt<T>(
+    state: &AppState,
+    action: AuditAction,
+    result: Result<T, AuthError>,
+) -> Result<T, AuthError> {
+    if matches!(result, Err(AuthError::Unauthorized))
+        && audit_event(
+            &state.pool,
+            action,
+            AuditActor::Anonymous,
+            None,
+            AuditOutcome::Rejected,
+        )
+        .await
+        .is_err()
+    {
+        tracing::warn!("could not record a refused sign-in attempt");
+    }
+    result
 }
 
 async fn logout(
@@ -326,6 +431,9 @@ async fn logout(
 struct PasswordChange {
     current_password: String,
     password: String,
+    /// Keeps the API keys. By default a password change revokes them.
+    #[serde(default)]
+    keep_keys: bool,
 }
 
 async fn change_password(
@@ -334,11 +442,103 @@ async fn change_password(
     body: Result<Json<PasswordChange>, JsonRejection>,
 ) -> Result<Response, Problem> {
     let input = json_payload(body)?;
-    let updated = state
+    let held = hold_staged_restore(&state).await;
+    let result = state
         .auth
-        .change_password(&token.0, &input.current_password, &input.password)
-        .await?;
+        .change_password_with(
+            &token.0,
+            &input.current_password,
+            &input.password,
+            input.keep_keys,
+            held.is_some(),
+        )
+        .await;
+    let updated = finish_reset(&state, held, result, "password_change").await?;
     Ok(session_response(&state.config, updated, StatusCode::OK))
+}
+
+/// Sets a staged browser restore aside before a credential reset commits, so that no crash can
+/// later activate it with the earlier credentials. A held restore is never applied, and the
+/// next start removes it.
+async fn hold_staged_restore(state: &AppState) -> Option<crate::restore::HeldRestore> {
+    let database = state.database.clone()?;
+    match tokio::task::spawn_blocking(move || crate::restore::hold_pending_restore(&database)).await
+    {
+        Ok(Ok(held)) => held,
+        _ => {
+            tracing::warn!("could not set the staged browser restore aside");
+            None
+        }
+    }
+}
+
+/// Discards a held restore after a successful reset, whose transaction recorded the discard, or
+/// stages it again after a failed one. A restore staged while the reset ran is discarded too.
+async fn finish_reset<T>(
+    state: &AppState,
+    held: Option<crate::restore::HeldRestore>,
+    result: Result<T, AuthError>,
+    reason: &'static str,
+) -> Result<T, AuthError> {
+    if let Some(held) = held {
+        let succeeded = result.is_ok();
+        let finished = tokio::task::spawn_blocking(move || {
+            if succeeded {
+                held.discard()
+            } else {
+                held.restage()
+            }
+        })
+        .await;
+        if !matches!(finished, Ok(Ok(()))) {
+            tracing::warn!("could not finish the set-aside browser restore");
+        }
+    }
+    if result.is_ok() {
+        discard_staged_restore(state, reason).await;
+    }
+    result
+}
+
+/// Discards a browser restore that was staged while the credentials were reset, so it cannot
+/// bring back earlier credentials at the next restart. The discard is audited as a
+/// `restore_cancel` entry with the reason. The upload route checks the session again after
+/// staging, which covers an upload that finishes after this point.
+async fn discard_staged_restore(state: &AppState, reason: &'static str) {
+    let Some(database) = state.database.clone() else {
+        return;
+    };
+    let result =
+        tokio::task::spawn_blocking(move || crate::restore::cancel_pending_restore(&database))
+            .await;
+    let outcome = match result {
+        Ok(Ok(())) => AuditOutcome::Success,
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => return,
+        _ => {
+            tracing::warn!("could not discard the staged browser restore");
+            AuditOutcome::Failed
+        }
+    };
+    let mut connection = match state.pool.acquire().await {
+        Ok(connection) => connection,
+        Err(_) => {
+            tracing::warn!("could not record the discarded browser restore");
+            return;
+        }
+    };
+    if admin_security::record_audit_details(
+        &mut connection,
+        AuditAction::RestoreCancel,
+        AuditActor::Admin,
+        None,
+        outcome,
+        Some(&serde_json::json!({ "reason": reason })),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("could not record the discarded browser restore");
+    }
 }
 
 fn session_response(config: &AdminConfig, input: IssuedSession, status: StatusCode) -> Response {
@@ -360,9 +560,12 @@ async fn list_keys(State(state): State<AppState>) -> Result<Json<KeyList>, Probl
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyInput {
+    /// The administrator password, verified like a key rotation.
+    current_password: String,
     name: String,
     scopes: Vec<String>,
     host: Option<String>,
+    /// At most `KEY_MAX_LIFETIME_SECONDS` ahead. Without it the key expires after 90 days.
     expires_at: Option<i64>,
 }
 
@@ -374,6 +577,7 @@ struct KeyCreated {
 
 async fn create_key(
     State(state): State<AppState>,
+    Extension(token): Extension<access::BrowserToken>,
     body: Result<Json<KeyInput>, JsonRejection>,
 ) -> Result<(StatusCode, Json<KeyCreated>), Problem> {
     let input = json_payload(body)?;
@@ -389,10 +593,36 @@ async fn create_key(
     } else {
         None
     };
-    let issued = state
+    let issued = match state
         .auth
-        .create_key(&input.name, input.scopes, host, input.expires_at)
-        .await?;
+        .create_key_for_session(
+            &token.0,
+            &input.current_password,
+            &input.name,
+            input.scopes,
+            host,
+            input.expires_at,
+        )
+        .await
+    {
+        Ok(issued) => issued,
+        Err(AuthError::Unauthorized) => {
+            if audit_event(
+                &state.pool,
+                AuditAction::KeyCreate,
+                AuditActor::Admin,
+                None,
+                AuditOutcome::Rejected,
+            )
+            .await
+            .is_err()
+            {
+                tracing::warn!("could not record a refused key creation");
+            }
+            return Err(Problem(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+        }
+        Err(error) => return Err(error.into()),
+    };
     Ok((
         StatusCode::CREATED,
         Json(KeyCreated {
@@ -457,6 +687,7 @@ impl From<AuthError> for Problem {
     fn from(error: AuthError) -> Self {
         match error {
             AuthError::Invalid => Self::invalid("invalid_auth_input"),
+            AuthError::InvalidExpiry => Self::invalid("invalid_expiration"),
             AuthError::Unauthorized => Self::unauthorized(),
             AuthError::NotFound => Self(StatusCode::NOT_FOUND, "not_found"),
             AuthError::Conflict => Self(StatusCode::CONFLICT, "auth_conflict"),

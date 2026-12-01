@@ -354,7 +354,7 @@ async fn the_notification_target_needs_a_password_and_is_never_returned() {
     // The confirmation is used once.
     let (status, _) = app.patch(json!({"notification_authorization": ""})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    // Settings that do not change the target need no confirmation.
+    // Settings that do not change the target and keep security events need no confirmation.
     let (status, events) = app
         .patch(json!({"notification_events": ["security", "backup_failed"]}))
         .await;
@@ -392,6 +392,15 @@ async fn the_notification_target_needs_a_password_and_is_never_returned() {
                 .starts_with("operations_settings")
         })
         .collect();
+    // Refused changes in the same minute share one entry that counts them.
+    let (refused, entries): (Vec<&Value>, Vec<&Value>) = entries.into_iter().partition(|item| {
+        item["action"] == "operations_settings_update" && item["outcome"] == "rejected"
+    });
+    let attempts: i64 = refused
+        .iter()
+        .map(|item| item["details"]["count"].as_i64().unwrap_or(1))
+        .sum();
+    assert_eq!(attempts, 2);
     let outcomes: Vec<(&str, &str)> = entries
         .iter()
         .map(|item| {
@@ -405,17 +414,47 @@ async fn the_notification_target_needs_a_password_and_is_never_returned() {
         outcomes,
         [
             ("operations_settings_update", "success"),
-            ("operations_settings_update", "rejected"),
             ("operations_settings_update", "success"),
             ("operations_settings_authorize", "success"),
             ("operations_settings_authorize", "rejected"),
-            ("operations_settings_update", "rejected"),
         ]
     );
     assert_eq!(
-        entries[2]["details"]["changed"],
+        entries[1]["details"]["changed"],
         json!(["notification_webhook_url", "notification_authorization"])
     );
+
+    // Removing security events would let a browser session hide its own later actions, so it
+    // needs the same one-use confirmation as a target change, and a refusal changes nothing.
+    let (status, refused) = app
+        .patch(json!({"notification_events": ["backup_failed"]}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refused["code"], "operation_authorization_required");
+    let (status, _) = app.patch(json!({"reset": ["notification_events"]})).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the default selection includes security"
+    );
+    let (status, _) = app
+        .patch(json!({"notification_events": ["backup_failed"]}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(app.authorize(PASSWORD).await, StatusCode::NO_CONTENT);
+    let (status, narrowed) = app
+        .patch(json!({"notification_events": ["backup_failed"]}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        narrowed["notification_events"]["value"],
+        json!(["backup_failed"])
+    );
+    // Adding them back needs no confirmation.
+    let (status, _) = app
+        .patch(json!({"notification_events": ["security", "backup_failed"]}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
 
     // Turning notifications off is a target change and also needs a confirmation.
     assert_eq!(app.authorize(PASSWORD).await, StatusCode::NO_CONTENT);
@@ -486,7 +525,7 @@ async fn invalid_changes_and_api_keys_are_refused() {
         app.call(
             Method::POST,
             "/api/v1/keys",
-            Some(json!({"name": "automation", "scopes": ["read", "write", "delete"]})),
+            Some(json!({"current_password": PASSWORD, "name": "automation", "scopes": ["read", "write", "delete"]})),
         )
         .await,
     )

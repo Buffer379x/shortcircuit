@@ -5,8 +5,11 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use sqlx::{
@@ -19,7 +22,10 @@ use crate::backup::MAX_SNAPSHOT_BYTES;
 mod pending;
 
 pub use pending::apply_pending_restore;
-pub(crate) use pending::{PendingUpload, RestoreStatus, cancel_pending_restore, restore_status};
+pub(crate) use pending::{
+    HeldRestore, PendingUpload, RestoreStatus, cancel_pending_restore, hold_pending_restore,
+    restore_status,
+};
 const MARKER_NAME: &str = "shortcircuit_backup_metadata";
 const MARKER_SQL: &str = "CREATE TABLE shortcircuit_backup_metadata (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -32,6 +38,18 @@ const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// Oldest snapshot schema this release restores and upgrades. 0.6.0-preview.1 wrote the first
 /// verified snapshots, at schema 6, in the format still used, and its migrations are unchanged.
 pub(crate) const MIN_RESTORE_SCHEMA: i64 = 6;
+
+/// SQLite work on one snapshot file in one restore step, such as validation, the upgrade, or
+/// the scrub, may take this long plus `BUDGET_PER_GIB` for each GiB of the file. The work stops
+/// when the budget expires, and also when the step is abandoned, for example because the
+/// upload request ended.
+const BUDGET_BASE: Duration = Duration::from_secs(120);
+const BUDGET_PER_GIB: Duration = Duration::from_secs(300);
+/// SQLite virtual machine steps between two budget checks.
+const BUDGET_STEPS: i32 = 1000;
+/// More schema objects than any supported schema defines.
+const MAX_SCHEMA_OBJECTS: i64 = 4096;
+const MIGRATIONS_TABLE: &str = "_sqlx_migrations";
 
 type RestoreError = Box<dyn Error + Send + Sync>;
 type SchemaRow = (String, String, String, Option<String>);
@@ -90,6 +108,163 @@ impl fmt::Display for SchemaRefusal {
 }
 
 impl Error for SchemaRefusal {}
+
+impl SchemaRefusal {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Newer { .. } => "schema_newer",
+            Self::Older { .. } => "schema_older",
+            Self::Mismatch => "migrations_mismatch",
+            Self::UpgradeFailed { .. } => "upgrade_failed",
+        }
+    }
+}
+
+/// A snapshot that validation refused. The code is fixed and carries no data, so it can be
+/// logged.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct Refusal {
+    code: &'static str,
+    message: &'static str,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl Error for Refusal {}
+
+const fn refusal(code: &'static str, message: &'static str) -> Refusal {
+    Refusal { code, message }
+}
+
+const UNSUPPORTED_OBJECTS: Refusal = refusal(
+    "unsupported_objects",
+    "snapshot contains views, virtual tables, statistics tables, or other schema objects that \
+     ShortCircuit does not create",
+);
+const MIGRATION_TABLE: Refusal = refusal(
+    "migration_table",
+    "snapshot migration history is not the table ShortCircuit creates",
+);
+const NO_MIGRATION_HISTORY: Refusal = refusal(
+    "no_migration_history",
+    "snapshot has no readable migration history",
+);
+const SCHEMA_MISMATCH: Refusal = refusal(
+    "schema_mismatch",
+    "snapshot schema does not match this ShortCircuit version",
+);
+const FORMAT_MARKER: Refusal = refusal(
+    "format_marker",
+    "snapshot format marker is missing or invalid",
+);
+const METADATA: Refusal = refusal(
+    "metadata",
+    "snapshot metadata does not describe a supported format for this schema",
+);
+const INTEGRITY: Refusal = refusal("integrity", "snapshot failed the SQLite integrity check");
+const FOREIGN_KEYS: Refusal = refusal(
+    "foreign_keys",
+    "snapshot failed the SQLite foreign-key check",
+);
+const TIME_LIMIT: Refusal = refusal("time_limit", "snapshot processing exceeded its time limit");
+const STOPPED: Refusal = refusal("stopped", "snapshot processing was stopped");
+
+/// A fixed, data-free code for why a restore failed, for logs.
+pub(crate) fn reason_code(error: &(dyn Error + Send + Sync + 'static)) -> &'static str {
+    if let Some(refusal) = error.downcast_ref::<Refusal>() {
+        return refusal.code;
+    }
+    if let Some(refusal) = error.downcast_ref::<SchemaRefusal>() {
+        return refusal.code();
+    }
+    if let Some(error) = error.downcast_ref::<io::Error>() {
+        return io_code(error);
+    }
+    if error.downcast_ref::<sqlx::Error>().is_some() {
+        return "database";
+    }
+    "internal"
+}
+
+fn io_code(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::InvalidData => "invalid_file",
+        io::ErrorKind::InvalidInput => "invalid_input",
+        io::ErrorKind::NotFound => "not_found",
+        io::ErrorKind::WouldBlock => "busy",
+        io::ErrorKind::StorageFull => "storage_full",
+        io::ErrorKind::PermissionDenied => "permission_denied",
+        _ => "io",
+    }
+}
+
+/// A wall-clock budget for SQLite work on an untrusted snapshot file. Connections opened
+/// through it interrupt their statement once the deadline passes or the budget is dropped.
+struct Budget {
+    state: Arc<BudgetState>,
+}
+
+struct BudgetState {
+    deadline: Instant,
+    dropped: AtomicBool,
+}
+
+impl BudgetState {
+    fn proceed(&self) -> bool {
+        !self.dropped.load(Ordering::Relaxed) && Instant::now() < self.deadline
+    }
+}
+
+impl Budget {
+    fn new(limit: Duration) -> Self {
+        Self {
+            state: Arc::new(BudgetState {
+                deadline: Instant::now() + limit,
+                dropped: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// The budget for one step on `path`, scaled by the file size.
+    fn for_file(path: &Path) -> io::Result<Self> {
+        let gib = fs::metadata(path)?.len() as f64 / f64::from(1_u32 << 30);
+        Ok(Self::new(BUDGET_BASE + BUDGET_PER_GIB.mul_f64(gib)))
+    }
+
+    async fn connect(
+        &self,
+        options: &SqliteConnectOptions,
+    ) -> Result<SqliteConnection, RestoreError> {
+        let mut connection = SqliteConnection::connect_with(options).await?;
+        let state = Arc::clone(&self.state);
+        connection
+            .lock_handle()
+            .await?
+            .set_progress_handler(BUDGET_STEPS, move || state.proceed());
+        Ok(connection)
+    }
+
+    /// Reports an error of work under this budget as a time limit once the budget has ended.
+    fn explain(&self, error: RestoreError) -> RestoreError {
+        if self.state.dropped.load(Ordering::Relaxed) {
+            STOPPED.into()
+        } else if Instant::now() >= self.state.deadline {
+            TIME_LIMIT.into()
+        } else {
+            error
+        }
+    }
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        self.state.dropped.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Hold this file for as long as the process uses the database.
 pub fn data_lock(database: &Path, exclusive: bool) -> io::Result<File> {
@@ -481,31 +656,50 @@ async fn read_canonical(pool: &SqlitePool) -> Result<Canonical, sqlx::Error> {
     Ok(Canonical { schema, migrations })
 }
 
-fn read_only(path: &Path) -> SqliteConnectOptions {
+/// A connection for checking a private copy of a snapshot, never the uploaded file or the live
+/// database. SQLite omits CHECK constraints from the schema of a read-only connection, so the
+/// file is opened read-write, and `query_only` refuses every write.
+fn private_check(path: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .filename(path)
-        .read_only(true)
-        .immutable(true)
+        .pragma("query_only", "ON")
         .pragma("trusted_schema", "OFF")
+        .pragma("cell_size_check", "ON")
 }
 
-/// Checks a snapshot at its own schema version: the migration rows must be an exact prefix of the
-/// embedded migrations, from `MIN_RESTORE_SCHEMA` up to the current version, and the schema must
-/// match what those migrations produce. Returns the snapshot's schema version and creation time.
+/// Checks a private copy of a snapshot at its own schema version: the migration rows must be
+/// an exact prefix of the embedded migrations, from `MIN_RESTORE_SCHEMA` up to the current
+/// version, the schema must match what those migrations produce, and the file must pass the
+/// SQLite integrity and foreign-key checks. Returns the snapshot's schema version and creation
+/// time.
 async fn validate_snapshot(
     incoming: &Path,
     schemas: &mut Schemas<'_>,
 ) -> Result<(i64, i64), RestoreError> {
-    let mut snapshot = SqliteConnection::connect_with(&read_only(incoming)).await?;
+    let budget = Budget::for_file(incoming)?;
+    let mut snapshot = budget.connect(&private_check(incoming)).await?;
     let result = check_snapshot(&mut snapshot, schemas).await;
     snapshot.close().await?;
-    result
+    result.map_err(|error| budget.explain(error))
 }
 
+/// The order matters: SQLite evaluates views, virtual tables, statistics, and the expressions
+/// of indexes and constraints that a file defines when their tables are read or checked. So
+/// the schema objects are inspected first, from `sqlite_schema` alone. Then only the migration
+/// table, proven to be the ordinary table sqlx creates, is checked and read, and the whole
+/// schema is compared with the reference before the integrity check reads every table.
 async fn check_snapshot(
     snapshot: &mut SqliteConnection,
     schemas: &mut Schemas<'_>,
 ) -> Result<(i64, i64), RestoreError> {
+    check_schema_objects(snapshot, &schemas.current.schema).await?;
+    let migrations_integrity: String =
+        sqlx::query_scalar("PRAGMA integrity_check(_sqlx_migrations)")
+            .fetch_one(&mut *snapshot)
+            .await?;
+    if migrations_integrity != "ok" {
+        return Err(INTEGRITY.into());
+    }
     let current = &schemas.current.migrations;
     let current_version = schemas.current_version();
     let actual_migrations = sqlx::query_as::<_, MigrationRow>(
@@ -515,12 +709,12 @@ async fn check_snapshot(
     .bind((current.len() + 1) as i64)
     .fetch_all(&mut *snapshot)
     .await
-    .map_err(|_| invalid_data("snapshot has no readable migration history"))?;
+    .map_err(|_| NO_MIGRATION_HISTORY)?;
     // Name both schema versions so an operator knows which release can restore the file.
     let found = actual_migrations
         .last()
         .map(|migration| migration.0)
-        .ok_or_else(|| invalid_data("snapshot has no migration history"))?;
+        .ok_or(NO_MIGRATION_HISTORY)?;
     if found > current_version {
         return Err(SchemaRefusal::Newer {
             found,
@@ -540,6 +734,7 @@ async fn check_snapshot(
     }
 
     check_schema(snapshot, &schemas.at(found).await?.schema).await?;
+    check_database(snapshot).await?;
     let versions: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT id, format_version, schema_version, created_at
          FROM shortcircuit_backup_metadata LIMIT 2",
@@ -547,14 +742,64 @@ async fn check_snapshot(
     .fetch_all(&mut *snapshot)
     .await?;
     let [(1, 1, schema_version, created_at)] = versions.as_slice() else {
-        return Err(invalid_data("snapshot metadata does not describe a supported format").into());
+        return Err(METADATA.into());
     };
     if *schema_version != found || *created_at < 0 {
-        return Err(invalid_data("snapshot metadata is incompatible with this schema").into());
+        return Err(METADATA.into());
     }
-
-    check_database(snapshot).await?;
     Ok((*schema_version, *created_at))
+}
+
+/// Refuses, from `sqlite_schema` alone, every object that ShortCircuit never creates and that
+/// SQLite would evaluate or interpret on a later read: views, virtual tables, statistics tables,
+/// and DDL in any other form than SQLite stores for ordinary tables, indexes, and triggers. The
+/// migration table and everything defined on it must equal the reference exactly.
+async fn check_schema_objects(
+    snapshot: &mut SqliteConnection,
+    reference: &[SchemaRow],
+) -> Result<(), RestoreError> {
+    let objects = sqlx::query_as::<_, SchemaRow>(
+        "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name LIMIT ?",
+    )
+    .bind(MAX_SCHEMA_OBJECTS + 1)
+    .fetch_all(&mut *snapshot)
+    .await?;
+    if objects.len() > MAX_SCHEMA_OBJECTS as usize {
+        return Err(UNSUPPORTED_OBJECTS.into());
+    }
+    for (kind, name, table, sql) in &objects {
+        let ddl = sql.as_deref();
+        let plain = match kind.as_str() {
+            "table" => ddl.is_some_and(|ddl| ddl.starts_with("CREATE TABLE ")),
+            "index" => ddl.is_none_or(|ddl| {
+                ddl.starts_with("CREATE INDEX ") || ddl.starts_with("CREATE UNIQUE INDEX ")
+            }),
+            "trigger" => ddl.is_some_and(|ddl| ddl.starts_with("CREATE TRIGGER ")),
+            _ => false,
+        };
+        let statistics = [name, table].iter().any(|value| {
+            value
+                .get(..11)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sqlite_stat"))
+        });
+        if !plain || statistics {
+            return Err(UNSUPPORTED_OBJECTS.into());
+        }
+    }
+    let on_migrations = |rows: &[SchemaRow]| -> Vec<SchemaRow> {
+        rows.iter()
+            .filter(|(_, name, table, _)| {
+                name.eq_ignore_ascii_case(MIGRATIONS_TABLE)
+                    || table.eq_ignore_ascii_case(MIGRATIONS_TABLE)
+            })
+            .cloned()
+            .collect()
+    };
+    let expected = on_migrations(reference);
+    if expected.is_empty() || on_migrations(&objects) != expected {
+        return Err(MIGRATION_TABLE.into());
+    }
+    Ok(())
 }
 
 /// Requires the snapshot marker plus exactly the reference schema objects.
@@ -578,12 +823,10 @@ async fn check_schema(
                     .as_deref()
                     .is_some_and(|ddl| ddl.split_whitespace().eq(MARKER_SQL.split_whitespace()))
         })
-        .ok_or_else(|| invalid_data("snapshot format marker is missing or invalid"))?;
+        .ok_or(FORMAT_MARKER)?;
     actual_schema.remove(marker);
     if actual_schema.as_slice() != schema {
-        return Err(
-            invalid_data("snapshot schema does not match this ShortCircuit version").into(),
-        );
+        return Err(SCHEMA_MISMATCH.into());
     }
     Ok(())
 }
@@ -597,21 +840,28 @@ async fn upgrade_snapshot(
 ) -> Result<(), RestoreError> {
     let current = schemas.current_version();
     let refusal = SchemaRefusal::UpgradeFailed { found, current };
-    let pool = single_connection(
-        SqliteConnectOptions::new()
-            .filename(path)
-            .journal_mode(SqliteJournalMode::Delete)
-            .synchronous(SqliteSynchronous::Full)
-            .foreign_keys(true),
-    )
-    .await?;
-    let migrated = schemas.migrator.run(&pool).await;
-    pool.close().await;
+    let budget = Budget::for_file(path)?;
+    let mut connection = budget
+        .connect(
+            &SqliteConnectOptions::new()
+                .filename(path)
+                .journal_mode(SqliteJournalMode::Delete)
+                .synchronous(SqliteSynchronous::Full)
+                .foreign_keys(true),
+        )
+        .await?;
+    // `run_direct` is what `run` calls; it takes the connection without the `Acquire` bound,
+    // whose lifetime would make this future not `Send`.
+    let migrated = schemas
+        .migrator
+        .run_direct(None, &mut connection, false)
+        .await;
+    connection.close().await?;
     if migrated.is_err() {
-        return Err(refusal.into());
+        return Err(budget.explain(refusal.into()));
     }
 
-    let mut upgraded = SqliteConnection::connect_with(&read_only(path)).await?;
+    let mut upgraded = budget.connect(&private_check(path)).await?;
     let result = async {
         let migrations = sqlx::query_as::<_, MigrationRow>(
             "SELECT version, description, CASE WHEN success = 1 THEN 1 ELSE 0 END, checksum
@@ -628,20 +878,28 @@ async fn upgrade_snapshot(
     }
     .await;
     upgraded.close().await?;
-    result
+    result.map_err(|error| budget.explain(error))
 }
 
 async fn scrub_snapshot(path: &Path) -> Result<(), RestoreError> {
-    let mut snapshot = SqliteConnection::connect_with(
-        &SqliteConnectOptions::new()
-            .filename(path)
-            .journal_mode(SqliteJournalMode::Delete)
-            .synchronous(SqliteSynchronous::Full)
-            .foreign_keys(true)
-            .pragma("trusted_schema", "OFF")
-            .pragma("secure_delete", "ON"),
-    )
-    .await?;
+    let budget = Budget::for_file(path)?;
+    let mut snapshot = budget
+        .connect(
+            &SqliteConnectOptions::new()
+                .filename(path)
+                .journal_mode(SqliteJournalMode::Delete)
+                .synchronous(SqliteSynchronous::Full)
+                .foreign_keys(true)
+                .pragma("trusted_schema", "OFF")
+                .pragma("secure_delete", "ON"),
+        )
+        .await?;
+    let result = scrub(&mut snapshot).await;
+    snapshot.close().await?;
+    result.map_err(|error| budget.explain(error))
+}
+
+async fn scrub(snapshot: &mut SqliteConnection) -> Result<(), RestoreError> {
     let mut transaction = snapshot.begin().await?;
     sqlx::raw_sql(
         "DELETE FROM admin_sessions;
@@ -654,27 +912,30 @@ async fn scrub_snapshot(path: &Path) -> Result<(), RestoreError> {
     crate::notifications::after_restore(&mut *transaction).await?;
     crate::titles::discard_pending(&mut *transaction).await?;
     crate::previews::discard_pending(&mut *transaction).await?;
+    // Outgoing integrations start only when the restoring installation turns them on, even if
+    // the file carries saved switches or webhook credentials.
+    crate::runtime_settings::scrub_snapshot(&mut transaction).await?;
     transaction.commit().await?;
     // Rebuild the file to discard free pages belonging to older temporary credentials.
-    sqlx::query("VACUUM").execute(&mut snapshot).await?;
-    check_database(&mut snapshot).await?;
-    snapshot.close().await?;
-    Ok(())
+    sqlx::query("VACUUM").execute(&mut *snapshot).await?;
+    check_database(snapshot).await
 }
 
+/// The full SQLite integrity check, which also compares every index with its table and checks
+/// UNIQUE, NOT NULL, and CHECK constraints, followed by the foreign-key check.
 async fn check_database(connection: &mut SqliteConnection) -> Result<(), RestoreError> {
-    let result: String = sqlx::query_scalar("PRAGMA quick_check(1)")
+    let result: String = sqlx::query_scalar("PRAGMA integrity_check(1)")
         .fetch_one(&mut *connection)
         .await?;
     if result != "ok" {
-        return Err(invalid_data("snapshot failed SQLite quick check").into());
+        return Err(INTEGRITY.into());
     }
     if sqlx::query("PRAGMA foreign_key_check")
         .fetch_optional(connection)
         .await?
         .is_some()
     {
-        return Err(invalid_data("snapshot failed SQLite foreign-key check").into());
+        return Err(FOREIGN_KEYS.into());
     }
     Ok(())
 }
@@ -929,6 +1190,150 @@ mod tests {
             assert_eq!(state, (current, 0, 0, "restored".to_owned()));
             assert!(!live.with_file_name("backups").exists());
         }
+    }
+
+    #[tokio::test]
+    async fn every_supported_schema_passes_validation_of_a_private_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        let migrator = crate::store::migrator();
+        let mut schemas = Schemas::new(directory.path(), migrator).await.unwrap();
+        for version in MIN_RESTORE_SCHEMA..=current_version() {
+            let snapshot = snapshot_at(directory.path(), version, "restored").await;
+            let original = fs::read(&snapshot).unwrap();
+            let (found, created_at) = validate_snapshot(&snapshot, &mut schemas).await.unwrap();
+            assert_eq!(found, version);
+            assert!(created_at > 0);
+            assert_eq!(fs::read(&snapshot).unwrap(), original, "schema {version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_work_stops_when_its_budget_expires_or_is_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("budget.sqlite");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let endless = "WITH RECURSIVE steps(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM steps)
+                       SELECT count(*) FROM steps";
+
+        let budget = Budget::new(Duration::from_millis(200));
+        let mut connection = budget.connect(&options).await.unwrap();
+        let started = Instant::now();
+        let error = sqlx::query_scalar::<_, i64>(endless)
+            .fetch_one(&mut connection)
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let error = budget.explain(error.into());
+        assert_eq!(error.downcast_ref::<Refusal>(), Some(&TIME_LIMIT));
+        assert_eq!(reason_code(error.as_ref()), "time_limit");
+        connection.close().await.unwrap();
+
+        // An abandoned step, such as an upload whose request ended, stops its statement.
+        let budget = Budget::new(Duration::from_secs(3600));
+        let state = Arc::downgrade(&budget.state);
+        let mut connection = budget.connect(&options).await.unwrap();
+        let running = async move {
+            let _budget = budget;
+            sqlx::query_scalar::<_, i64>(endless)
+                .fetch_one(&mut connection)
+                .await
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), running)
+                .await
+                .is_err()
+        );
+        let started = Instant::now();
+        while state.upgrade().is_some() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "statement kept running"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_objects_are_inspected_before_any_table_is_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let live = directory.path().join("data").join("live.sqlite");
+        database(&live, "live").await.close().await;
+        let original = fs::read(&live).unwrap();
+        let cases = [
+            (
+                "CREATE TABLE copied AS SELECT * FROM _sqlx_migrations;
+                 DROP TABLE _sqlx_migrations;
+                 CREATE VIEW _sqlx_migrations AS SELECT * FROM copied;",
+                "unsupported_objects",
+            ),
+            (
+                "CREATE VIEW endless AS WITH RECURSIVE steps(i) AS
+                     (SELECT 1 UNION ALL SELECT i + 1 FROM steps) SELECT count(*) FROM steps;",
+                "unsupported_objects",
+            ),
+            (
+                "CREATE VIRTUAL TABLE shapes USING rtree(id, x0, x1);",
+                "unsupported_objects",
+            ),
+            (
+                "CREATE INDEX links_by_slug ON links (slug); ANALYZE;",
+                "unsupported_objects",
+            ),
+            (
+                "CREATE INDEX costly ON _sqlx_migrations (length(zeroblob(1000000)));",
+                "migration_table",
+            ),
+            (
+                "CREATE TRIGGER noisy AFTER INSERT ON _sqlx_migrations BEGIN SELECT 1; END;",
+                "migration_table",
+            ),
+            (
+                "CREATE TABLE unexpected (id INTEGER PRIMARY KEY);",
+                "schema_mismatch",
+            ),
+        ];
+        for (index, (sql, code)) in cases.into_iter().enumerate() {
+            let snapshot =
+                snapshot_at(directory.path(), current_version(), &format!("case{index}")).await;
+            let mut connection =
+                SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&snapshot))
+                    .await
+                    .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&mut connection)
+                .await
+                .unwrap();
+            connection.close().await.unwrap();
+            let started = Instant::now();
+            let error = restore_snapshot(&live, &snapshot).await.unwrap_err();
+            assert_eq!(reason_code(error.as_ref()), code, "{sql}: {error}");
+            assert!(started.elapsed() < Duration::from_secs(60), "{sql}");
+            assert_eq!(fs::read(&live).unwrap(), original);
+            assert!(leftovers(live.parent().unwrap()).is_empty());
+            fs::remove_file(&snapshot).unwrap();
+        }
+    }
+
+    #[test]
+    fn reason_codes_carry_no_data() {
+        let refused: RestoreError = SchemaRefusal::Newer {
+            found: 40,
+            current: 29,
+        }
+        .into();
+        assert_eq!(reason_code(refused.as_ref()), "schema_newer");
+        let missing: RestoreError =
+            io::Error::new(io::ErrorKind::NotFound, "/private/path/file.sqlite").into();
+        assert_eq!(reason_code(missing.as_ref()), "not_found");
+        let corrupt: RestoreError =
+            invalid_data("snapshot is not a standalone SQLite backup").into();
+        assert_eq!(reason_code(corrupt.as_ref()), "invalid_file");
+        let database: RestoreError = sqlx::Error::PoolClosed.into();
+        assert_eq!(reason_code(database.as_ref()), "database");
+        let integrity: RestoreError = INTEGRITY.into();
+        assert_eq!(reason_code(integrity.as_ref()), "integrity");
     }
 
     #[tokio::test]

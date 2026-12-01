@@ -19,6 +19,8 @@ struct RestorePaths {
     pending: PathBuf,
     applying: PathBuf,
     result: PathBuf,
+    /// A staged restore set aside during a credential reset. It is never applied.
+    held: PathBuf,
 }
 
 impl RestorePaths {
@@ -27,6 +29,7 @@ impl RestorePaths {
             pending: sibling(database, ".restore-pending.sqlite")?,
             applying: sibling(database, ".restore-applying.sqlite")?,
             result: sibling(database, ".restore-result")?,
+            held: sibling(database, ".restore-held.sqlite")?,
         })
     }
 
@@ -91,24 +94,30 @@ impl PendingUpload {
         check_snapshot_header(&mut incoming, &metadata)?;
         drop(incoming);
         let mut schemas = Schemas::new(&self.stage.directory, migrator).await?;
-        let (schema_version, created_at) = validate_snapshot(self.path(), &mut schemas).await?;
-        let target_schema_version = schemas.current_version();
-        if schema_version < target_schema_version {
-            // Prove the upgrade on a private copy. The upload itself stays at its own schema
-            // until startup activates it, which repeats the upgrade on its staged copy.
-            let source = self.path().to_owned();
-            let trial = self.stage.directory.join("upgrade-trial.sqlite");
-            let copy = trial.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut source = open_regular(&source)?;
-                let metadata = source.metadata()?;
-                copy_private(&mut source, &metadata, &copy)
-            })
-            .await??;
-            let upgraded = upgrade_snapshot(&trial, schema_version, &schemas).await;
-            let _ = fs::remove_file(&trial);
-            upgraded?;
+        // Check a private copy: the checks open it read-write, and the upload itself stays
+        // byte-identical, at its own schema, until startup activates it. Startup repeats the
+        // checks and the upgrade on its own staged copy.
+        let source = self.path().to_owned();
+        let trial = self.stage.directory.join("validation.sqlite");
+        let copy = trial.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut source = open_regular(&source)?;
+            let metadata = source.metadata()?;
+            copy_private(&mut source, &metadata, &copy)
+        })
+        .await??;
+        let checked = async {
+            let (schema_version, created_at) = validate_snapshot(&trial, &mut schemas).await?;
+            if schema_version < schemas.current_version() {
+                // Prove the upgrade on the same private copy.
+                upgrade_snapshot(&trial, schema_version, &schemas).await?;
+            }
+            Ok::<_, RestoreError>((schema_version, created_at))
         }
+        .await;
+        let _ = fs::remove_file(&trial);
+        let (schema_version, created_at) = checked?;
+        let target_schema_version = schemas.current_version();
         Ok(ValidatedUpload {
             pending: self,
             schema_version,
@@ -161,6 +170,57 @@ pub(crate) fn cancel_pending_restore(database: &Path) -> io::Result<()> {
     directory.sync_all()
 }
 
+/// A staged restore set aside while the credentials are reset. Setting it aside before the reset
+/// commits means a crash at any point can never activate it with the earlier credentials: a held
+/// file is discarded at the next start.
+pub(crate) struct HeldRestore {
+    paths: RestorePaths,
+}
+
+/// Sets a staged browser restore aside, or returns `None` when none is staged.
+pub(crate) fn hold_pending_restore(database: &Path) -> io::Result<Option<HeldRestore>> {
+    let paths = RestorePaths::new(database)?;
+    if regular_metadata(&paths.pending)?.is_none() {
+        return Ok(None);
+    }
+    let directory = File::open(parent(&paths.pending))?;
+    fs::rename(&paths.pending, &paths.held)?;
+    directory.sync_all()?;
+    Ok(Some(HeldRestore { paths }))
+}
+
+impl HeldRestore {
+    /// Discards the restore after the reset committed.
+    pub(crate) fn discard(self) -> io::Result<()> {
+        let directory = File::open(parent(&self.paths.held))?;
+        fs::remove_file(&self.paths.held)?;
+        directory.sync_all()
+    }
+
+    /// Stages the restore again after the reset failed. If another restore was staged in the
+    /// meantime, that one stays and this one is discarded.
+    pub(crate) fn restage(self) -> io::Result<()> {
+        let directory = File::open(parent(&self.paths.held))?;
+        if self.paths.ensure_can_stage().is_ok() {
+            fs::hard_link(&self.paths.held, &self.paths.pending)?;
+        }
+        fs::remove_file(&self.paths.held)?;
+        directory.sync_all()
+    }
+}
+
+/// Removes a restore that a credential reset set aside but could not finish discarding.
+fn discard_held(database: &Path) -> io::Result<()> {
+    let paths = RestorePaths::new(database)?;
+    if regular_metadata(&paths.held)?.is_some() {
+        let directory = File::open(parent(&paths.held))?;
+        fs::remove_file(&paths.held)?;
+        directory.sync_all()?;
+        tracing::info!("discarded a browser restore that was set aside by a credential reset");
+    }
+    Ok(())
+}
+
 pub(crate) fn restore_status(database: &Path) -> RestoreStatus {
     read_status(database).unwrap_or(RestoreStatus::Unavailable)
 }
@@ -191,11 +251,17 @@ fn read_status(database: &Path) -> io::Result<RestoreStatus> {
 /// Take the server's shared lock after processing a staged activation offline.
 pub async fn apply_pending_restore(database: &Path) -> io::Result<(File, Option<bool>)> {
     let shared = data_lock(database, false)?;
+    if discard_held(database).is_err() {
+        tracing::warn!("could not remove a browser restore set aside by a credential reset");
+    }
     match has_pending_work(database) {
         Ok(true) => {}
         Ok(false) => return Ok((shared, None)),
-        Err(_) => {
-            tracing::warn!("could not inspect pending browser restore");
+        Err(error) => {
+            tracing::warn!(
+                reason_code = io_code(&error),
+                "could not inspect pending browser restore"
+            );
             return Ok((shared, None));
         }
     }
@@ -205,8 +271,11 @@ pub async fn apply_pending_restore(database: &Path) -> io::Result<(File, Option<
         Ok(exclusive) => {
             match apply_offline(database, Arc::new(exclusive), crate::store::migrator()).await {
                 Ok(outcome) => outcome,
-                Err(_) => {
-                    tracing::warn!("could not finish pending browser restore");
+                Err(error) => {
+                    tracing::warn!(
+                        reason_code = io_code(&error),
+                        "could not finish pending browser restore"
+                    );
                     Some(false)
                 }
             }
@@ -224,6 +293,10 @@ async fn apply_offline(
 ) -> io::Result<Option<bool>> {
     let paths = RestorePaths::new(database)?;
     if regular_metadata(&paths.applying)?.is_some() {
+        tracing::warn!(
+            reason_code = "interrupted",
+            "pending browser restore was interrupted"
+        );
         paths.finish(b"interrupted\n")?;
         return Ok(Some(false));
     }
@@ -247,12 +320,17 @@ async fn apply_offline(
                 (true, b"applied\n")
             }
             Err(error) => {
-                // Schema refusals carry no paths or data, so they can be logged.
+                // Reason codes and schema refusals carry no paths or data, so they can be logged.
+                let code = reason_code(error.as_ref());
                 match error.downcast_ref::<SchemaRefusal>() {
                     Some(refusal) => {
-                        tracing::warn!(reason = %refusal, "pending browser restore failed");
+                        tracing::warn!(
+                            reason_code = code,
+                            reason = %refusal,
+                            "pending browser restore failed"
+                        );
                     }
-                    None => tracing::warn!("pending browser restore failed"),
+                    None => tracing::warn!(reason_code = code, "pending browser restore failed"),
                 }
                 (false, b"failed\n")
             }

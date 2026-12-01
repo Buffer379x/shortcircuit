@@ -387,14 +387,13 @@ async fn domain_root_requests_are_counted_separately_without_changing_the_respon
         })
         .collect();
     kinds.sort();
+    // Unmatched paths and root requests without a destination are counted above but have no
+    // visit details.
     assert_eq!(
         kinds,
         [
-            ("go.example".into(), "missing".into(), true),
             ("go.example".into(), "redirect".into(), false),
             ("go.example".into(), "root_fallback".into(), true),
-            ("loop.example".into(), "root_missing".into(), true),
-            ("s.example".into(), "root_missing".into(), true),
         ]
     );
 
@@ -437,7 +436,7 @@ async fn domain_root_requests_are_counted_separately_without_changing_the_respon
         .unwrap()
         .unwrap();
     let count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM analytics_events WHERE kind LIKE 'root_%'",
+        "SELECT SUM(total) FROM analytics_daily WHERE kind LIKE 'root_%'",
     )
     .fetch_one(&pool)
     .await

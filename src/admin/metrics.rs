@@ -245,6 +245,9 @@ struct Summary {
     breakdowns: Breakdowns,
     /// Process-wide queue overflow. Host-bound keys receive null because drops have no host.
     dropped: Option<u64>,
+    /// Process-wide count of visit details not stored because a detail budget was used up or
+    /// storage was low. The visits are in the totals. Null for host-bound keys.
+    detail_skipped: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -260,7 +263,7 @@ async fn summary(
     period: Result<Query<Period>, QueryRejection>,
 ) -> Result<Json<Summary>, Problem> {
     let Query(period) = period.map_err(|error| Problem(error.status(), "invalid_query"))?;
-    let scope = ReportScope::new(&access, state.analytics.dropped());
+    let scope = ReportScope::new(&access, &state.analytics);
     read_summary(&state.pool, period, scope).await.map(Json)
 }
 
@@ -270,7 +273,7 @@ async fn export(
     period: Result<Query<Period>, QueryRejection>,
 ) -> Result<impl IntoResponse, Problem> {
     let Query(period) = period.map_err(|error| Problem(error.status(), "invalid_query"))?;
-    let scope = ReportScope::new(&access, state.analytics.dropped());
+    let scope = ReportScope::new(&access, &state.analytics);
     let report = read_summary(&state.pool, period, scope).await?;
     Ok((
         [(
@@ -289,13 +292,15 @@ async fn export(
 struct ReportScope<'a> {
     host: Option<&'a str>,
     dropped: u64,
+    detail_skipped: u64,
 }
 
 impl<'a> ReportScope<'a> {
-    fn new(access: &'a ReportAccess, dropped: u64) -> Self {
+    fn new(access: &'a ReportAccess, analytics: &Analytics) -> Self {
         Self {
             host: access.host.as_deref(),
-            dropped,
+            dropped: analytics.dropped(),
+            detail_skipped: analytics.detail_skipped(),
         }
     }
 
@@ -304,6 +309,7 @@ impl<'a> ReportScope<'a> {
         Self {
             host: None,
             dropped,
+            detail_skipped: 0,
         }
     }
 }
@@ -326,7 +332,11 @@ async fn read_summary(
         (Some(bound), _) => Some(bound.to_owned()),
         (None, requested) => requested,
     };
-    let dropped = scope.host.is_none().then_some(scope.dropped);
+    let instance = scope.host.is_none();
+    let counters = Counters {
+        dropped: instance.then_some(scope.dropped),
+        detail_skipped: instance.then_some(scope.detail_skipped),
+    };
 
     let mut transaction = pool.begin().await.map_err(|_| Problem::unavailable())?;
     // The modifier normalizes invalid calendar dates, so only canonical UTC dates compare equal.
@@ -375,7 +385,7 @@ async fn read_summary(
         host,
         link: period.link,
     };
-    let report = query_summary(&mut transaction, first, last, today, filter, dropped)
+    let report = query_summary(&mut transaction, first, last, today, filter, counters)
         .await
         .map_err(|_| Problem::unavailable())?;
     transaction
@@ -383,6 +393,12 @@ async fn read_summary(
         .await
         .map_err(|_| Problem::unavailable())?;
     Ok(report)
+}
+
+/// Instance-wide counters, or None for a host-bound caller.
+struct Counters {
+    dropped: Option<u64>,
+    detail_skipped: Option<u64>,
 }
 
 /// Restricts every part of a summary to a host, a link, or both.
@@ -397,7 +413,7 @@ async fn query_summary(
     last: i64,
     today: i64,
     filter: Filter,
-    dropped: Option<u64>,
+    counters: Counters,
 ) -> Result<Summary, sqlx::Error> {
     let Filter { host, link } = filter;
     let days = (last - first + 1) as u16;
@@ -545,7 +561,8 @@ async fn query_summary(
             device,
             traffic_source,
         },
-        dropped,
+        dropped: counters.dropped,
+        detail_skipped: counters.detail_skipped,
     })
 }
 
@@ -812,6 +829,7 @@ mod tests {
         assert_eq!(summary.daily[6].redirect, 6);
         assert_eq!(summary.top_links[0].total, 6);
         assert_eq!(summary.dropped, Some(2));
+        assert_eq!(summary.detail_skipped, Some(0));
 
         let event: i64 = sqlx::query_scalar(
             "INSERT INTO analytics_events (occurred_at, link_id, host, kind, visit_class, source)

@@ -1,14 +1,14 @@
 # Unraid installation
 
-ShortCircuit runs in one container on `linux/amd64`. Docker Manager pulls `ghcr.io/buffer379x/shortcircuit:0.9.0-preview.3` and creates a persistent Docker volume on first start. The image uses UID and GID 10001, public port 8080, and admin port 8081. [Download the template](https://github.com/Buffer379x/shortcircuit/releases/download/v0.6.0-preview.2/my-shortcircuit.xml) · [Docker icon](../assets/branding/unraid-docker.png) · [SVG favicon](../assets/branding/favicon.svg) · [PNG favicon](../assets/branding/favicon.png)
+ShortCircuit runs in one container on `linux/amd64`. Docker Manager pulls `ghcr.io/buffer379x/shortcircuit:0.9.0-preview.3` and creates a persistent Docker volume on first start. The image uses UID and GID 10001, public port 8080, and admin port 8081. [Download the template](https://github.com/Buffer379x/shortcircuit/releases/download/v0.9.0-preview.3/my-shortcircuit.xml) · [Docker icon](../assets/branding/unraid-docker.png) · [SVG favicon](../assets/branding/favicon.svg) · [PNG favicon](../assets/branding/favicon.png)
 
 ## Install with Docker Manager
 
 1. Copy `my-shortcircuit.xml` to `/boot/config/plugins/dockerMan/templates-user/` using the Unraid file manager or an existing flash share. In **Docker → Add Container**, select the `shortcircuit` user template. [Unraid templates](https://docs.unraid.net/community-applications/)
-2. For Nginx Proxy Manager, select the Docker bridge shared with the proxy and remove both `--publish` entries from **Extra Parameters**. Set **Admin origin** and **WebUI** to your exact HTTPS admin URL, and **Public hosts** to your redirect hostnames. Limit the admin hostname to your LAN or VPN. If the container has its own LAN IP, follow the next section instead. [Proxy host configuration](REVERSE_PROXY.md)
+2. For Nginx Proxy Manager, select a dedicated Docker network that holds only the proxy and ShortCircuit (see [Network isolation](#network-isolation)) and remove both `--publish` entries from **Extra Parameters**. Set **Admin origin** and **WebUI** to your exact HTTPS admin URL, and **Public hosts** to your redirect hostnames. Limit the admin hostname to your LAN or VPN. If the container has its own LAN IP, follow the next section instead. [Proxy host configuration](REVERSE_PROXY.md)
 3. Click **Apply**. Docker Manager downloads the image and starts the container. Follow the first sign-in steps below.
 
-For an isolated install, keep the default bridge and IPv4 loopback bindings. Use Docker Engine 28.0.0 or newer with these bindings. Forward the two ports from your client with an SSH tunnel, then open `http://localhost:8081`. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+For a tunnel-only install, keep the IPv4 loopback bindings. Use Docker Engine 28.0.0 or newer with these bindings. Forward the two ports from your client with an SSH tunnel, then open `http://localhost:8081`. The loopback bindings only keep the ports off the host's network interfaces: every container on the same Docker network, including the default `bridge`, still reaches both ports directly. Select a dedicated network when other containers run on the host. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
 ~~~sh
 ssh -N -L 8081:127.0.0.1:8081 -L 8080:127.0.0.1:8080 root@unraid
@@ -21,6 +21,31 @@ ssh -N -L 8081:127.0.0.1:8081 -L 8080:127.0.0.1:8080 root@unraid
 3. In Unraid, set **Admin origin** and **WebUI** to the exact browser address, such as `https://shortcircuit.example.com`. Apply the changes and open that address. For public redirects, forward the public hostname to port `8080` and include the hostname in **Public hosts**.
 
 Plain HTTP in **Admin origin** is allowed only for loopback addresses. An `http://` LAN address there causes startup to fail with `ADMIN_ORIGIN requires HTTPS outside loopback`. The default `http://localhost:8081` is for local or tunneled access. From a LAN client, `http://<container-ip>:8081/readyz` tests the backend connection without opening the admin interface. If the proxy returns `502`, check whether it can reach the custom network. A shared user-defined Docker bridge is an alternative when the proxy cannot reach the LAN IP. [Unraid container networking](https://docs.unraid.net/unraid-os/using-unraid-to/run-docker-containers/managing-and-customizing-containers/) · [Proxy host configuration](REVERSE_PROXY.md)
+
+## Network isolation
+
+Docker lets every container on a network reach the others' ports, regardless of `--publish`. A container on the same network as ShortCircuit can therefore reach the admin listener and the public listener directly. It bypasses the proxy's access lists, TLS, and request buffering. The application still requires authentication, but the exposure is unnecessary. Give ShortCircuit a network of its own:
+
+1. In **Settings › Docker**, enable **Preserve user defined networks** (stop the Docker service to change it).
+2. On the Unraid console, create a small network:
+
+   ~~~sh
+   docker network create --driver bridge --subnet 172.31.53.0/29 --gateway 172.31.53.1 sc-proxy
+   ~~~
+
+   In the Nginx Proxy Manager container editor, select **Network type** `sc-proxy` and the fixed IP `172.31.53.2`, and keep its published ports for 80 and 443. Unraid keeps this setting when it updates or re-creates the container. If NPM must stay on another network as well, attach it with `docker network connect --ip 172.31.53.2 sc-proxy <npm-container>` instead, and repeat that command after every NPM update, for example with a User Scripts entry at array start: Unraid does not re-apply a manual `docker network connect`, and the proxy then cannot reach ShortCircuit.
+
+3. In the ShortCircuit container editor, select **Network type** `sc-proxy`, set the fixed IP `172.31.53.3`, remove both `--publish` entries, and set `TRUSTED_PROXIES=172.31.53.2`.
+4. In Nginx Proxy Manager, forward the public host to `http://172.31.53.3:8080` and the admin host to `http://172.31.53.3:8081`.
+5. Verify from a container on another network that `curl --max-time 5 http://172.31.53.3:8081/readyz` fails.
+
+Optional limits keep a misbehaving client or a flood from affecting the host. Add them to **Extra Parameters**:
+
+~~~text
+--pids-limit=256 --memory=512m --memory-swap=512m --ulimit nofile=65536:65536 --log-opt max-size=10m --log-opt max-file=3
+~~~
+
+If you turn on health checks, title lookup, preview images, or notifications, ShortCircuit refuses private and local addresses by itself. A host firewall rule that allows the container only internet traffic on ports 80 and 443 also covers addresses that look public but stay inside your network, such as your LAN's IPv6 prefix or your router's own WAN address.
 
 ## First sign-in
 
@@ -51,7 +76,7 @@ From 0.9.0 on, a release also restores backups from older releases back to 0.6.0
 | `LOG_LEVEL` | Default `info`. |
 | `SHORTCODE_LENGTH` | Generated shortcode length from 8 to 32. Defaults to 10. Added after preview.2. |
 | `SQLITE_BUSY_TIMEOUT_MS` | SQLite writer wait in milliseconds from 1 to 10,000. Defaults to 2,000. |
-| `TRUSTED_PROXIES` | Comma-separated trusted proxy IP addresses or CIDR networks. Empty by default. |
+| `TRUSTED_PROXIES` | Comma-separated IP addresses (or CIDR networks) of trusted proxies. Empty by default. Enter only the proxy's exact address. A network range trusts every container in it. |
 | `MONITOR_ENABLED` | Start value for **Allow health checks** in Settings › Operations. Defaults to `false`. |
 | `MONITOR_INTERVAL_HOURS` | Start value for the stable interval, 1–720 hours. Defaults to 24. |
 | `MONITOR_PRIORITY_HOURS` | Start value for the priority interval. Defaults to 6 hours or the regular interval if shorter. |
@@ -74,7 +99,7 @@ Settings marked as added after preview.2, and the monitor, notification, title l
 ## Storage, proxy, and ports
 
 - **Keep data outside `docker.img`.** The template stores `/data`, every backup, and every rollback copy in the named volume `shortcircuit-data` inside Docker's data store. Recreating `docker.img` deletes all of them. Map `/data` to a local appdata path such as `/mnt/<pool>/appdata/shortcircuit` owned by UID and GID 10001, or copy backups from `/data/backups` to other storage regularly. Scheduled backups run daily by default; change them in Settings › Operations.
-- **Trust the proxy.** Behind Nginx Proxy Manager, add the variable `TRUSTED_PROXIES` with the proxy container address or its bridge network, for example `172.18.0.0/16`. Without it, every client shares the proxy's rate-limit budget for sign-in and protected links.
+- **Trust the proxy, and only the proxy.** Behind Nginx Proxy Manager, set `TRUSTED_PROXIES` to the exact address ShortCircuit sees for the proxy: NPM's fixed IP on the dedicated network, or the Unraid host address when NPM runs in host mode. Without it, every client shares the proxy's rate-limit budget for sign-in and protected links. Never enter a whole Docker network: every other container in that network could then send its own `X-Forwarded-For` header and choose the client address that rate limits use.
 - **Changed ports.** If you publish other host ports, set **Admin origin** and **WebUI** to the same address, and set the domain origin on **Domains**, so copied and QR short URLs use the published port.
 
 - **Admin page says the administration isn't available at this address.** The browser address must match **Admin origin** exactly, including `localhost` versus `127.0.0.1` and the port. The log records the first mismatched request with the expected origin.

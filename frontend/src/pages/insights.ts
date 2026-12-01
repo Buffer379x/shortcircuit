@@ -32,6 +32,8 @@ export interface Summary {
   top_tags: { tag: string; total: number }[];
   breakdowns: Record<Dimension, { category: Category; total: number }[]>;
   dropped: number | null;
+  /** Visits counted in the totals whose detail row was not stored. Null for host-bound keys. */
+  detail_skipped: number | null;
 }
 
 export type Period = { days: number } | { start: string; end: string };
@@ -119,6 +121,7 @@ export function reportCsv(exported: { version: number; granularity: string; repo
   for (const [key, value] of Object.entries(report.totals)) add('totals', key, value);
   add('totals', 'previous_redirects', report.previous_redirects);
   if (report.dropped != null) add('totals', 'dropped', report.dropped);
+  if (report.detail_skipped != null) add('totals', 'detail_skipped', report.detail_skipped);
   for (const point of report.daily) add('daily', isoDay(point.day), point.redirect);
   for (const link of report.top_links) add('top_links', `${link.host}/${link.slug}`, link.total);
   for (const domain of report.top_domains) add('top_domains', domain.host, domain.total);

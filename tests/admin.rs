@@ -1322,7 +1322,7 @@ async fn scoped_api_keys_cannot_manage_keys_or_access_another_domain() {
         Method::POST,
         "/api/v1/keys",
         &session,
-        Some(json!({"name":"Scoped Key","scopes":["read","write"],"host":"s.example"})),
+        Some(json!({"current_password":PASSWORD,"name":"Scoped Key","scopes":["read","write"],"host":"s.example"})),
     )
     .await;
     assert_eq!(key.status(), StatusCode::CREATED);

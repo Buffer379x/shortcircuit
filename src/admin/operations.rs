@@ -102,6 +102,11 @@ impl Operations {
         }
     }
 
+    /// The live database path.
+    pub(super) fn database(&self) -> PathBuf {
+        self.shared.database.clone()
+    }
+
     /// Reports the effective operational settings in diagnostics.
     pub fn with_settings(mut self, settings: RuntimeSettings) -> Self {
         self.settings = Some(settings);
@@ -112,7 +117,7 @@ impl Operations {
     pub fn sample_resources(
         &self,
         stop: tokio::sync::watch::Receiver<bool>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = ()> + Send + use<> {
         self.shared.cpu.clone().run(stop)
     }
 
@@ -194,7 +199,10 @@ impl Operations {
     }
 }
 
-pub(super) fn routes(operations: Operations) -> Router<AppState> {
+pub(super) fn routes(
+    operations: Operations,
+    analytics: Option<crate::analytics::HealthReader>,
+) -> Router<AppState> {
     Router::new()
         .route("/api/v1/system", get(diagnostics))
         .route("/api/v1/system/backups", get(stored_backups))
@@ -203,6 +211,7 @@ pub(super) fn routes(operations: Operations) -> Router<AppState> {
         .route("/api/v1/system/backup", get(download))
         .route("/api/v1/system/restore", post(upload).delete(cancel))
         .layer(Extension(operations))
+        .layer(Extension(analytics))
 }
 
 #[derive(Serialize)]
@@ -233,6 +242,10 @@ struct Diagnostics {
     storage: crate::resources::Storage,
     cpu: crate::resources::Cpu,
     container_memory: crate::resources::ContainerMemory,
+    /// Analytics recording status: skipped detail rows, the storage pause, and retention
+    /// backlog. Absent when the process runs without analytics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analytics_recording: Option<crate::analytics::Health>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -248,6 +261,7 @@ struct DatabaseDiagnostics {
 async fn diagnostics(
     State(state): State<AppState>,
     Extension(operations): Extension<Operations>,
+    Extension(analytics): Extension<Option<crate::analytics::HealthReader>>,
 ) -> Result<Json<Diagnostics>, Problem> {
     let metrics: DatabaseDiagnostics = sqlx::query_as(
         "SELECT sqlite_version() AS sqlite_version,
@@ -314,6 +328,7 @@ async fn diagnostics(
         storage,
         cpu,
         container_memory,
+        analytics_recording: analytics.as_ref().map(crate::analytics::HealthReader::read),
     }))
 }
 
@@ -589,6 +604,14 @@ async fn upload(
         let problem = stage_problem(error);
         audit(&state, AuditAction::RestoreStage, error_outcome(&problem)).await;
         return Err(problem);
+    }
+    // A password change or recovery that finished while staging discards a staged restore. If it
+    // finished after that discard looked, the session is gone now, so withdraw the file here.
+    if let Err(error) = state.auth.session(&token.0).await {
+        let database = operations.shared.database.clone();
+        let _ = tokio::task::spawn_blocking(move || cancel_pending_restore(&database)).await;
+        audit(&state, AuditAction::RestoreStage, AuditOutcome::Rejected).await;
+        return Err(error.into());
     }
     audit(&state, AuditAction::RestoreStage, AuditOutcome::Success).await;
     Ok((StatusCode::CREATED, Json(report)))

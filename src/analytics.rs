@@ -1,8 +1,10 @@
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
     io,
+    path::PathBuf,
     sync::{
         Arc, PoisonError, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -17,17 +19,31 @@ use tokio::{
 };
 use url::{Host, Url};
 
-use crate::{history, input::normalize_host};
+use crate::{
+    history,
+    input::normalize_host,
+    resources::{self, StorageStatus},
+};
 
 const QUEUE_CAPACITY: usize = 1024;
 // Larger batches amortize the synchronous commit when a burst fills the queue.
 const BATCH_SIZE: usize = 256;
 const BATCH_WINDOW: Duration = Duration::from_millis(25);
+/// Detail rows stored per UTC minute across all hosts. Further events in that minute still
+/// count in the daily totals.
+pub(crate) const DETAIL_ROWS_PER_MINUTE: u64 = 600;
+/// Detail rows stored per UTC day across all hosts.
+pub(crate) const DETAIL_ROWS_PER_DAY: u64 = 200_000;
+/// How often the writer rechecks free space on the data filesystem.
+const STORAGE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
+/// The pause before the next retention run when a run ended with expired rows left.
+const RETENTION_BACKLOG_PAUSE: Duration = Duration::from_secs(60);
+/// Deletion time of one retention run. A larger backlog continues after the backlog pause.
+const RETENTION_RUN_BUDGET: Duration = Duration::from_secs(20);
 const PRUNE_BATCH_SIZE: u64 = 512;
-const MAX_PRUNE_BATCHES: usize = 64;
 /// Pause between retention chunks, so the writer can take the write lock in between.
-const PRUNE_PAUSE: Duration = Duration::from_millis(10);
+pub(crate) const PRUNE_PAUSE: Duration = Duration::from_millis(10);
 const MAX_HEADER_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -56,6 +72,14 @@ struct Shared {
     failed: AtomicU64,
     /// Unix seconds of the last loss warning, to log at most once a minute.
     warned_at: AtomicU64,
+    /// Detail rows not stored because a detail budget was used up or storage was low. Their
+    /// visits are still in the daily totals.
+    detail_skipped: AtomicU64,
+    /// Set while free space on the data filesystem is below the low-storage threshold. Detail
+    /// rows pause; daily totals continue.
+    storage_low: AtomicBool,
+    /// Set while the last retention run ended with expired rows left.
+    retention_behind: AtomicBool,
 }
 
 impl Shared {
@@ -80,6 +104,19 @@ impl Shared {
 }
 
 impl Shared {
+    fn new(snapshot: Snapshot) -> Self {
+        Self {
+            snapshot: RwLock::new(snapshot),
+            changes: Mutex::new(()),
+            dropped: Arc::new(AtomicU64::new(0)),
+            failed: AtomicU64::new(0),
+            warned_at: AtomicU64::new(0),
+            detail_skipped: AtomicU64::new(0),
+            storage_low: AtomicBool::new(false),
+            retention_behind: AtomicBool::new(false),
+        }
+    }
+
     fn snapshot(&self) -> Snapshot {
         *self.snapshot.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -101,6 +138,39 @@ pub struct DroppedCounter(Arc<AtomicU64>);
 impl DroppedCounter {
     pub fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Instance-wide recording status for authenticated diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Health {
+    /// Events dropped since startup because the queue was full or a write failed.
+    pub(crate) dropped: u64,
+    /// Detail rows not stored since startup; their visits are in the daily totals.
+    pub(crate) detail_skipped: u64,
+    /// True while low free storage pauses detail rows.
+    pub(crate) detail_paused: bool,
+    /// True while expired rows remain and retention runs again after a short pause.
+    pub(crate) retention_behind: bool,
+    pub(crate) detail_limit_per_minute: u64,
+    pub(crate) detail_limit_per_day: u64,
+}
+
+/// A read-only view of the recording status that does not keep the writer alive.
+#[derive(Clone)]
+pub(crate) struct HealthReader(Arc<Shared>);
+
+impl HealthReader {
+    pub(crate) fn read(&self) -> Health {
+        let shared = &self.0;
+        Health {
+            dropped: shared.dropped.load(Ordering::Relaxed),
+            detail_skipped: shared.detail_skipped.load(Ordering::Relaxed),
+            detail_paused: shared.storage_low.load(Ordering::Relaxed),
+            retention_behind: shared.retention_behind.load(Ordering::Relaxed),
+            detail_limit_per_minute: DETAIL_ROWS_PER_MINUTE,
+            detail_limit_per_day: DETAIL_ROWS_PER_DAY,
+        }
     }
 }
 
@@ -131,6 +201,12 @@ impl Kind {
             Self::RootFallback => "root_fallback",
             Self::RootMissing => "root_missing",
         }
+    }
+
+    /// Unmatched requests carry no link and have unbounded cardinality, so they are only
+    /// counted in the daily totals and never stored as detail rows.
+    fn keeps_detail(self) -> bool {
+        !matches!(self, Self::Missing | Self::RootMissing)
     }
 }
 
@@ -174,24 +250,32 @@ enum Change {
 impl Analytics {
     pub async fn start(pool: SqlitePool) -> Result<(Self, JoinHandle<()>), sqlx::Error> {
         let snapshot = load_snapshot(&pool).await?;
-        let shared = Arc::new(Shared {
-            snapshot: RwLock::new(snapshot),
-            changes: Mutex::new(()),
-            dropped: Arc::new(AtomicU64::new(0)),
-            failed: AtomicU64::new(0),
-            warned_at: AtomicU64::new(0),
-        });
+        let shared = Arc::new(Shared::new(snapshot));
         let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
-        // Retention runs in its own task, so a long cleanup never holds up event ingestion. The
-        // returned handle covers both: the writer drains the queue, then stops retention.
-        let (stop_retention, retention_stopped) = watch::channel(false);
-        let retention = AbortOnDrop(tokio::spawn(run_retention(pool.clone(), retention_stopped)));
-        let writer = run_writer(pool.clone(), Arc::clone(&shared), receiver);
+        // Retention and the storage check run in their own tasks, so a long cleanup never holds
+        // up event ingestion. The returned handle covers all of them: the writer drains the
+        // queue, then stops the others.
+        let (stop_background, background_stopped) = watch::channel(false);
+        let retention = AbortOnDrop(tokio::spawn(run_retention(
+            pool.clone(),
+            Arc::clone(&shared),
+            RetentionTiming::DEFAULT,
+            background_stopped.clone(),
+        )));
+        let storage = AbortOnDrop(tokio::spawn(run_storage_check(
+            pool.clone(),
+            data_directory(&pool),
+            Arc::clone(&shared),
+            background_stopped,
+        )));
+        let budget = DetailBudget::resume(&pool).await;
+        let writer = run_writer(pool.clone(), Arc::clone(&shared), budget, receiver);
         let worker = tokio::spawn(async move {
-            let mut retention = retention;
+            let (mut retention, mut storage) = (retention, storage);
             writer.await;
-            stop_retention.send_replace(true);
+            stop_background.send_replace(true);
             let _ = (&mut retention.0).await;
+            let _ = (&mut storage.0).await;
         });
         Ok((
             Self {
@@ -281,6 +365,29 @@ impl Analytics {
     pub fn dropped_counter(&self) -> DroppedCounter {
         DroppedCounter(Arc::clone(&self.shared.dropped))
     }
+
+    /// Detail rows not stored since startup because a budget was used up or storage was low.
+    pub(crate) fn detail_skipped(&self) -> u64 {
+        self.shared.detail_skipped.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn health(&self) -> HealthReader {
+        HealthReader(Arc::clone(&self.shared))
+    }
+}
+
+/// The directory that holds the database file, for the free-space check.
+fn data_directory(pool: &SqlitePool) -> Option<PathBuf> {
+    let options = pool.connect_options();
+    let file = options.get_filename();
+    if file.as_os_str().is_empty() || file.as_os_str() == ":memory:" {
+        return None;
+    }
+    Some(
+        file.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), PathBuf::from),
+    )
 }
 
 async fn load_snapshot<'e>(
@@ -469,7 +576,88 @@ fn preview_hint(headers: &HeaderMap) -> bool {
     })
 }
 
-async fn run_writer(pool: SqlitePool, shared: Arc<Shared>, mut receiver: mpsc::Receiver<Event>) {
+/// Global detail-row budget per UTC minute and UTC day. The writer is the only user, so the
+/// counters need no synchronization.
+struct DetailBudget {
+    per_minute: u64,
+    per_day: u64,
+    minute: i64,
+    minute_used: u64,
+    day: i64,
+    day_used: u64,
+}
+
+impl DetailBudget {
+    fn new(per_minute: u64, per_day: u64) -> Self {
+        Self {
+            per_minute,
+            per_day,
+            minute: -1,
+            minute_used: 0,
+            day: -1,
+            day_used: 0,
+        }
+    }
+
+    /// Continues the current minute and day from the stored rows, so a restart does not reset
+    /// the budget.
+    async fn resume(pool: &SqlitePool) -> Self {
+        let mut budget = Self::new(DETAIL_ROWS_PER_MINUTE, DETAIL_ROWS_PER_DAY);
+        let used = sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT unixepoch() / 60, unixepoch() / 86400,
+                    count(*) FILTER (WHERE occurred_at >= unixepoch() / 60 * 60),
+                    count(*)
+             FROM analytics_events WHERE occurred_at >= unixepoch() / 86400 * 86400",
+        )
+        .fetch_one(pool)
+        .await;
+        if let Ok((minute, day, minute_used, day_used)) = used {
+            budget.minute = minute;
+            budget.day = day;
+            budget.minute_used = u64::try_from(minute_used).unwrap_or_default();
+            budget.day_used = u64::try_from(day_used).unwrap_or_default();
+        }
+        budget
+    }
+
+    /// Takes one detail row for an event at `occurred_at`, or returns false when the minute or
+    /// the day is used up. A late event counts against the current window. An event more than an
+    /// hour before the current window means the clock was set back, so the windows start over
+    /// instead of staying in the future until the clock catches up.
+    fn take(&mut self, occurred_at: i64) -> bool {
+        let (minute, day) = (occurred_at.div_euclid(60), occurred_at.div_euclid(86_400));
+        if minute < self.minute - CLOCK_STEP_MINUTES {
+            self.minute = minute;
+            self.minute_used = 0;
+            self.day = day;
+            self.day_used = 0;
+        }
+        if day > self.day {
+            self.day = day;
+            self.day_used = 0;
+        }
+        if minute > self.minute {
+            self.minute = minute;
+            self.minute_used = 0;
+        }
+        if self.minute_used >= self.per_minute || self.day_used >= self.per_day {
+            return false;
+        }
+        self.minute_used += 1;
+        self.day_used += 1;
+        true
+    }
+}
+
+/// A backward jump of the event clock beyond this many minutes is treated as a clock change.
+const CLOCK_STEP_MINUTES: i64 = 60;
+
+async fn run_writer(
+    pool: SqlitePool,
+    shared: Arc<Shared>,
+    mut budget: DetailBudget,
+    mut receiver: mpsc::Receiver<Event>,
+) {
     let mut batch = Vec::with_capacity(BATCH_SIZE);
     loop {
         let received = receiver.recv_many(&mut batch, BATCH_SIZE).await;
@@ -486,7 +674,7 @@ async fn run_writer(pool: SqlitePool, shared: Arc<Shared>, mut receiver: mpsc::R
             }
         }
 
-        if let Err(error) = write_batch(&pool, &shared, &batch).await {
+        if let Err(error) = write_batch(&pool, &shared, &mut budget, &batch).await {
             let lost = batch.len() as u64;
             shared.dropped.fetch_add(lost, Ordering::Relaxed);
             shared.failed.fetch_add(lost, Ordering::Relaxed);
@@ -497,9 +685,24 @@ async fn run_writer(pool: SqlitePool, shared: Arc<Shared>, mut receiver: mpsc::R
     }
 }
 
+type RollupKey<'a> = (
+    i64,
+    i64,
+    &'a str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+/// Writes one batch in one transaction: every event into the daily totals, and detail rows only
+/// for kinds that keep them, within the detail budget, and while storage is not low.
 async fn write_batch(
     pool: &SqlitePool,
     shared: &Shared,
+    budget: &mut DetailBudget,
     batch: &[Event],
 ) -> Result<(), sqlx::Error> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -516,61 +719,114 @@ async fn write_batch(
         return transaction.commit().await;
     }
 
-    let mut details = QueryBuilder::<Sqlite>::new(
-        "WITH pending (occurred_at, link_id, host, kind, visit_class, source, referrer,
-                       browser, os, device, traffic_source) AS (",
-    );
-    details.push_values(current, |mut values, event| {
-        values
-            .push_bind(event.occurred_at)
-            .push_bind(event.link_id)
-            .push_bind(event.host.as_str())
-            .push_bind(event.kind.as_str())
-            .push_bind(event.client.visit_class)
-            .push_bind(event.client.source)
-            .push_bind(event.referrer.as_deref())
-            .push_bind(event.client.browser)
-            .push_bind(event.client.os)
-            .push_bind(event.client.device)
-            .push_bind(event.client.traffic_source);
-    });
-    details.push(
-        ") INSERT INTO analytics_events (occurred_at, link_id, host, kind, visit_class, source,
-                                        referrer, browser, os, device, traffic_source)
-         SELECT occurred_at, link_id, host, kind, visit_class, source, referrer,
-                browser, os, device, traffic_source
-         FROM pending
-         WHERE link_id IS NULL OR EXISTS (
-             SELECT 1 FROM links WHERE links.id = pending.link_id
-             AND links.host = pending.host AND links.analytics_enabled = 1
-         )
-         RETURNING id",
-    );
-    let inserted = details
-        .build_query_scalar::<i64>()
-        .fetch_all(&mut *transaction)
-        .await?;
-    if !inserted.is_empty() {
-        let mut rollups = QueryBuilder::<Sqlite>::new(
-            "INSERT INTO analytics_daily (day, link_id, host, kind, visit_class, browser, os,
-                                          device, traffic_source, total)
-             SELECT occurred_at / 86400, COALESCE(link_id, 0), host, kind, visit_class,
-                    browser, os, device, traffic_source, count(*)
-             FROM analytics_events WHERE id IN (",
+    // A link may have been deleted, moved, or opted out since its request was answered.
+    let link_ids: BTreeSet<i64> = current.iter().filter_map(|event| event.link_id).collect();
+    let tracked: HashMap<i64, String> = if link_ids.is_empty() {
+        HashMap::new()
+    } else {
+        let mut links = QueryBuilder::<Sqlite>::new(
+            "SELECT id, host FROM links WHERE analytics_enabled = 1 AND id IN (",
         );
-        let mut ids = rollups.separated(", ");
-        for id in inserted {
+        let mut ids = links.separated(", ");
+        for id in link_ids {
             ids.push_bind(id);
         }
-        rollups.push(
-            ") GROUP BY occurred_at / 86400, COALESCE(link_id, 0), host, kind, visit_class,
-                        browser, os, device, traffic_source
-             ON CONFLICT(day, host, link_id, kind, visit_class, browser, os, device, traffic_source)
-             DO UPDATE SET total = total + excluded.total",
-        );
-        rollups.build().execute(&mut *transaction).await?;
+        links.push(")");
+        links
+            .build_query_as::<(i64, String)>()
+            .fetch_all(&mut *transaction)
+            .await?
+            .into_iter()
+            .collect()
+    };
+    let current: Vec<_> = current
+        .into_iter()
+        .filter(|event| {
+            event
+                .link_id
+                .is_none_or(|id| tracked.get(&id).is_some_and(|host| *host == event.host))
+        })
+        .collect();
+    if current.is_empty() {
+        return transaction.commit().await;
     }
-    transaction.commit().await
+
+    let mut totals: BTreeMap<RollupKey<'_>, i64> = BTreeMap::new();
+    for event in &current {
+        let key = (
+            event.occurred_at.div_euclid(86_400),
+            event.link_id.unwrap_or(0),
+            event.host.as_str(),
+            event.kind.as_str(),
+            event.client.visit_class,
+            event.client.browser,
+            event.client.os,
+            event.client.device,
+            event.client.traffic_source,
+        );
+        *totals.entry(key).or_default() += 1;
+    }
+    let mut rollups = QueryBuilder::<Sqlite>::new(
+        "INSERT INTO analytics_daily (day, link_id, host, kind, visit_class, browser, os,
+                                      device, traffic_source, total) ",
+    );
+    rollups.push_values(totals, |mut values, (key, total)| {
+        let (day, link_id, host, kind, visit_class, browser, os, device, traffic_source) = key;
+        values
+            .push_bind(day)
+            .push_bind(link_id)
+            .push_bind(host)
+            .push_bind(kind)
+            .push_bind(visit_class)
+            .push_bind(browser)
+            .push_bind(os)
+            .push_bind(device)
+            .push_bind(traffic_source)
+            .push_bind(total);
+    });
+    rollups.push(
+        " ON CONFLICT(day, host, link_id, kind, visit_class, browser, os, device, traffic_source)
+          DO UPDATE SET total = total + excluded.total",
+    );
+    rollups.build().execute(&mut *transaction).await?;
+
+    let paused = shared.storage_low.load(Ordering::Relaxed);
+    let mut skipped = 0_u64;
+    let details: Vec<_> = current
+        .into_iter()
+        .filter(|event| event.kind.keeps_detail())
+        .filter(|event| {
+            let kept = !paused && budget.take(event.occurred_at);
+            skipped += u64::from(!kept);
+            kept
+        })
+        .collect();
+    if !details.is_empty() {
+        let mut rows = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO analytics_events (occurred_at, link_id, host, kind, visit_class, source,
+                                           referrer, browser, os, device, traffic_source) ",
+        );
+        rows.push_values(details, |mut values, event| {
+            values
+                .push_bind(event.occurred_at)
+                .push_bind(event.link_id)
+                .push_bind(event.host.as_str())
+                .push_bind(event.kind.as_str())
+                .push_bind(event.client.visit_class)
+                .push_bind(event.client.source)
+                .push_bind(event.referrer.as_deref())
+                .push_bind(event.client.browser)
+                .push_bind(event.client.os)
+                .push_bind(event.client.device)
+                .push_bind(event.client.traffic_source);
+        });
+        rows.build().execute(&mut *transaction).await?;
+    }
+    transaction.commit().await?;
+    if skipped > 0 {
+        shared.detail_skipped.fetch_add(skipped, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Aborts the task when the owner is dropped, for example when shutdown aborts the writer.
@@ -582,9 +838,18 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Applies analytics and link history retention at startup and then hourly until `stop` is set.
-async fn run_retention(pool: SqlitePool, mut stop: watch::Receiver<bool>) {
-    let mut timer = time::interval(RETENTION_INTERVAL);
+/// Rechecks free space on the data filesystem until `stop` is set. Below the low-storage
+/// threshold of diagnostics, detail rows pause and daily totals continue.
+async fn run_storage_check(
+    pool: SqlitePool,
+    directory: Option<PathBuf>,
+    shared: Arc<Shared>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let Some(directory) = directory else {
+        return;
+    };
+    let mut timer = time::interval(STORAGE_CHECK_INTERVAL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -592,24 +857,113 @@ async fn run_retention(pool: SqlitePool, mut stop: watch::Receiver<bool>) {
             _ = stop.wait_for(|stopped| *stopped) => return,
             _ = timer.tick() => {}
         }
-        let stopped = || *stop.borrow();
-        if prune(&pool, &stopped).await.is_err() {
-            tracing::warn!("analytics retention failed");
-        }
-        if stopped() {
-            return;
-        }
-        if history::prune(&pool).await.is_err() {
-            tracing::warn!("link history retention failed");
+        let Some(low) = storage_is_low(&pool, &directory).await else {
+            continue;
+        };
+        let was_low = shared.storage_low.swap(low, Ordering::Relaxed);
+        if low && !was_low {
+            tracing::warn!("free storage is low; visit details are paused, daily totals continue");
+        } else if was_low && !low {
+            tracing::info!("free storage recovered; visit details resume");
         }
     }
 }
 
+/// Whether the data filesystem is below the low-storage threshold, or None if unknown.
+async fn storage_is_low(pool: &SqlitePool, directory: &std::path::Path) -> Option<bool> {
+    let database_bytes: i64 = sqlx::query_scalar(
+        "SELECT (SELECT page_count FROM pragma_page_count()) *
+                (SELECT page_size FROM pragma_page_size())",
+    )
+    .fetch_one(pool)
+    .await
+    .ok()?;
+    let directory = directory.to_owned();
+    let storage = tokio::task::spawn_blocking(move || {
+        resources::storage(
+            &directory,
+            u64::try_from(database_bytes).unwrap_or_default(),
+        )
+    })
+    .await
+    .ok()?;
+    match storage.status {
+        StorageStatus::Low => Some(true),
+        StorageStatus::Healthy => Some(false),
+        StorageStatus::Unavailable => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RetentionTiming {
+    interval: Duration,
+    backlog_pause: Duration,
+    run_budget: Duration,
+}
+
+impl RetentionTiming {
+    const DEFAULT: Self = Self {
+        interval: RETENTION_INTERVAL,
+        backlog_pause: RETENTION_BACKLOG_PAUSE,
+        run_budget: RETENTION_RUN_BUDGET,
+    };
+}
+
+/// Applies analytics and link history retention at startup and then hourly until `stop` is set.
+/// A run that ends with expired rows left is followed by the next one after a short pause, until
+/// the backlog is gone.
+async fn run_retention(
+    pool: SqlitePool,
+    shared: Arc<Shared>,
+    timing: RetentionTiming,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut next = Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => return,
+            () = time::sleep_until(next) => {}
+        }
+        let stopped = || *stop.borrow();
+        let deadline = Instant::now() + timing.run_budget;
+        let analytics = prune(&pool, deadline, &stopped).await.unwrap_or_else(|_| {
+            tracing::warn!("analytics retention failed");
+            true
+        });
+        if stopped() {
+            return;
+        }
+        let links = history::prune(&pool, deadline, &stopped)
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!("link history retention failed");
+                true
+            });
+        let behind = !(analytics && links);
+        if behind && !shared.retention_behind.load(Ordering::Relaxed) {
+            tracing::info!("retention has a backlog and continues after a short pause");
+        }
+        shared.retention_behind.store(behind, Ordering::Relaxed);
+        next = Instant::now()
+            + if behind {
+                timing.backlog_pause
+            } else {
+                timing.interval
+            };
+    }
+}
+
 /// Deletes expired detail rows and daily totals in short single-statement transactions of at
-/// most `PRUNE_BATCH_SIZE` rows each, pausing between chunks, and at most `MAX_PRUNE_BATCHES`
-/// chunks per run. A larger backlog continues in the next run.
-async fn prune(pool: &SqlitePool, stopped: impl Fn() -> bool) -> Result<(), sqlx::Error> {
-    for _ in 0..MAX_PRUNE_BATCHES {
+/// most `PRUNE_BATCH_SIZE` rows each, pausing between chunks, until no expired rows are left,
+/// `deadline` passes, or `stopped` returns true. At least one chunk runs. Returns whether the
+/// backlog is cleared.
+async fn prune(
+    pool: &SqlitePool,
+    deadline: Instant,
+    stopped: impl Fn() -> bool,
+) -> Result<bool, sqlx::Error> {
+    loop {
         let expired_details = sqlx::query(
             "DELETE FROM analytics_events WHERE id IN (
                 SELECT id FROM analytics_events
@@ -639,12 +993,14 @@ async fn prune(pool: &SqlitePool, stopped: impl Fn() -> bool) -> Result<(), sqlx
         .execute(pool)
         .await?
         .rows_affected();
-        if (expired_details < PRUNE_BATCH_SIZE && expired_rollups < PRUNE_BATCH_SIZE) || stopped() {
-            break;
+        if expired_details < PRUNE_BATCH_SIZE && expired_rollups < PRUNE_BATCH_SIZE {
+            return Ok(true);
+        }
+        if stopped() || Instant::now() >= deadline {
+            return Ok(false);
         }
         time::sleep(PRUNE_PAUSE).await;
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -677,13 +1033,24 @@ mod tests {
         headers
     }
 
+    fn unlimited() -> DetailBudget {
+        DetailBudget::new(u64::MAX, u64::MAX)
+    }
+
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
     #[tokio::test]
     async fn worker_drains_sanitized_events_and_groups_outcomes() {
         let (_directory, pool) = database().await;
         let (analytics, worker) = Analytics::start(pool.clone()).await.unwrap();
         let mut headers = request_headers();
+        analytics.record(HOST, None, Kind::Blocked, &headers);
+        analytics.record(HOST, None, Kind::Blocked, &headers);
+        // Unmatched requests count in the daily totals only.
         analytics.record(HOST, None, Kind::Missing, &headers);
-        analytics.record(HOST, None, Kind::Missing, &headers);
+        analytics.record(HOST, None, Kind::RootMissing, &headers);
         headers.insert("dnt", axum::http::HeaderValue::from_static("1"));
         analytics.record(HOST, None, Kind::Blocked, &headers);
 
@@ -709,12 +1076,19 @@ mod tests {
             ]
         );
         let totals = sqlx::query_as::<_, (i64, String, i64)>(
-            "SELECT link_id, kind, total FROM analytics_daily",
+            "SELECT link_id, kind, total FROM analytics_daily ORDER BY kind",
         )
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(totals, [(0, "missing".to_owned(), 2)]);
+        assert_eq!(
+            totals,
+            [
+                (0, "blocked".to_owned(), 2),
+                (0, "missing".to_owned(), 1),
+                (0, "root_missing".to_owned(), 1)
+            ]
+        );
     }
 
     #[tokio::test]
@@ -722,13 +1096,20 @@ mod tests {
         let (_directory, pool) = database().await;
         let (analytics, worker) = Analytics::start(pool.clone()).await.unwrap();
         let before_clear = analytics.shared.snapshot();
-        let old = capture(before_clear, HOST, None, Kind::Missing, &request_headers()).unwrap();
-        write_batch(&pool, &analytics.shared, std::slice::from_ref(&old))
-            .await
-            .unwrap();
+        let old = capture(before_clear, HOST, None, Kind::Blocked, &request_headers()).unwrap();
+        write_batch(
+            &pool,
+            &analytics.shared,
+            &mut unlimited(),
+            std::slice::from_ref(&old),
+        )
+        .await
+        .unwrap();
 
         analytics.clear().await.unwrap();
-        write_batch(&pool, &analytics.shared, &[old]).await.unwrap();
+        write_batch(&pool, &analytics.shared, &mut unlimited(), &[old])
+            .await
+            .unwrap();
         let (details, daily) = sqlx::query_as::<_, (i64, i64)>(
             "SELECT (SELECT count(*) FROM analytics_events), (SELECT count(*) FROM analytics_daily)",
         )
@@ -768,7 +1149,7 @@ mod tests {
             &request_headers(),
         )
         .unwrap();
-        write_batch(&pool, &analytics.shared, &[event])
+        write_batch(&pool, &analytics.shared, &mut unlimited(), &[event])
             .await
             .unwrap();
 
@@ -779,7 +1160,7 @@ mod tests {
         assert_eq!(analytics.save_settings(settings).await.unwrap(), settings);
         let mut headers = request_headers();
         headers.insert("dnt", axum::http::HeaderValue::from_static("1"));
-        analytics.record(HOST, None, Kind::Missing, &headers);
+        analytics.record(HOST, None, Kind::Blocked, &headers);
         drop(analytics);
         worker.await.unwrap();
 
@@ -792,7 +1173,7 @@ mod tests {
         assert_eq!(
             details,
             [(
-                "missing".to_owned(),
+                "blocked".to_owned(),
                 "unknown".to_owned(),
                 "unknown".to_owned(),
                 None,
@@ -814,6 +1195,155 @@ mod tests {
         worker.await.unwrap();
     }
 
+    async fn stored(pool: &SqlitePool) -> (i64, Vec<(String, i64)>) {
+        let details = sqlx::query_scalar("SELECT count(*) FROM analytics_events")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let totals = sqlx::query_as(
+            "SELECT kind, SUM(total) FROM analytics_daily GROUP BY kind ORDER BY kind",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        (details, totals)
+    }
+
+    #[tokio::test]
+    async fn the_detail_budget_caps_rows_while_daily_totals_stay_exact() {
+        let (_directory, pool) = database().await;
+        let (analytics, worker) = Analytics::start(pool.clone()).await.unwrap();
+        let snapshot = analytics.shared.snapshot();
+        let headers = request_headers();
+        let mut events: Vec<_> = (0..40)
+            .map(|_| capture(snapshot, HOST, None, Kind::Blocked, &headers).unwrap())
+            .chain((0..40).map(|_| capture(snapshot, HOST, None, Kind::Missing, &headers).unwrap()))
+            .collect();
+        // Pin the events to one UTC minute, so the minute budget applies to all of them.
+        for event in &mut events {
+            event.occurred_at = event.occurred_at / 60 * 60;
+        }
+        let mut budget = DetailBudget::new(10, 15);
+        write_batch(&pool, &analytics.shared, &mut budget, &events)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored(&pool).await,
+            (
+                10,
+                vec![("blocked".to_owned(), 40), ("missing".to_owned(), 40)]
+            )
+        );
+        assert_eq!(analytics.detail_skipped(), 30);
+
+        // The next minute has a fresh minute budget, but the day budget still applies.
+        for event in &mut events {
+            event.occurred_at += 60;
+        }
+        write_batch(&pool, &analytics.shared, &mut budget, &events)
+            .await
+            .unwrap();
+        assert_eq!(stored(&pool).await.0, 15);
+        assert_eq!(analytics.detail_skipped(), 30 + 35);
+        assert_eq!(analytics.health().read().detail_skipped, 65);
+        drop(analytics);
+        worker.await.unwrap();
+    }
+
+    #[test]
+    fn the_detail_budget_resets_per_minute_and_per_day() {
+        let mut budget = DetailBudget::new(2, 3);
+        let day = 20_000 * 86_400;
+        assert!(budget.take(day));
+        assert!(budget.take(day + 59));
+        assert!(!budget.take(day + 59));
+        assert!(budget.take(day + 60));
+        // The day is used up, so the next minute stays closed until the next day.
+        assert!(!budget.take(day + 120));
+        // A late event counts against the current window.
+        assert!(!budget.take(day - 1));
+        assert!(budget.take(day + 86_400));
+    }
+
+    #[test]
+    fn the_detail_budget_starts_over_after_the_clock_is_set_back() {
+        let mut budget = DetailBudget::new(2, 2);
+        let later = 20_000 * 86_400 + 3_600;
+        assert!(budget.take(later));
+        assert!(budget.take(later));
+        assert!(!budget.take(later));
+        // Slightly late events stay in the current window.
+        assert!(!budget.take(later - 30 * 60));
+        // A clock set back by a day is a new window, not a full one in the future.
+        assert!(budget.take(later - 86_400));
+        assert!(budget.take(later - 86_400));
+        assert!(!budget.take(later - 86_400));
+    }
+
+    #[tokio::test]
+    async fn the_budget_continues_from_rows_already_stored_today() {
+        let (_directory, pool) = database().await;
+        sqlx::raw_sql(
+            "INSERT INTO analytics_events (occurred_at, host, kind, visit_class, source)
+                 VALUES (unixepoch(), 'go.example', 'blocked', 'unknown', 'unknown'),
+                        (unixepoch(), 'go.example', 'blocked', 'unknown', 'unknown'),
+                        (unixepoch() - 2 * 86400, 'go.example', 'blocked', 'unknown', 'unknown');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let budget = DetailBudget::resume(&pool).await;
+        assert_eq!(budget.day_used, 2);
+        assert!(budget.minute_used <= 2);
+        assert_eq!(
+            (budget.per_minute, budget.per_day),
+            (DETAIL_ROWS_PER_MINUTE, DETAIL_ROWS_PER_DAY)
+        );
+    }
+
+    #[tokio::test]
+    async fn low_storage_pauses_detail_rows_and_keeps_daily_totals() {
+        let (_directory, pool) = database().await;
+        // Without the background check, so only this test sets the storage reading.
+        let shared = Arc::new(Shared::new(load_snapshot(&pool).await.unwrap()));
+        let health = HealthReader(Arc::clone(&shared));
+        let snapshot = shared.snapshot();
+        let event = || capture(snapshot, HOST, None, Kind::Blocked, &request_headers()).unwrap();
+        shared.storage_low.store(true, Ordering::Relaxed);
+        assert!(health.read().detail_paused);
+        let mut budget = unlimited();
+        write_batch(&pool, &shared, &mut budget, &[event(), event()])
+            .await
+            .unwrap();
+        assert_eq!(stored(&pool).await, (0, vec![("blocked".to_owned(), 2)]));
+        assert_eq!(health.read().detail_skipped, 2);
+
+        shared.storage_low.store(false, Ordering::Relaxed);
+        write_batch(&pool, &shared, &mut budget, &[event()])
+            .await
+            .unwrap();
+        assert_eq!(stored(&pool).await, (1, vec![("blocked".to_owned(), 3)]));
+        assert!(!health.read().detail_paused);
+    }
+
+    #[tokio::test]
+    async fn the_storage_check_uses_the_low_storage_threshold_of_diagnostics() {
+        let (directory, pool) = database().await;
+        assert_eq!(data_directory(&pool).as_deref(), Some(directory.path()));
+        let healthy = storage_is_low(&pool, directory.path()).await;
+        let expected = resources::storage(directory.path(), 0).status;
+        // The test filesystem decides the reading; it must agree with diagnostics.
+        match expected {
+            StorageStatus::Low => assert_eq!(healthy, Some(true)),
+            StorageStatus::Healthy => assert_eq!(healthy, Some(false)),
+            StorageStatus::Unavailable => assert_eq!(healthy, None),
+        }
+        assert_eq!(
+            resources::classify_storage(Some((1024, 1 << 40)), 0).status,
+            StorageStatus::Low
+        );
+    }
+
     #[tokio::test]
     async fn shrinking_detail_retention_keeps_daily_counts_until_their_own_cutoff() {
         let (_directory, pool) = database().await;
@@ -831,7 +1361,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        prune(&pool, || false).await.unwrap();
+        assert!(prune(&pool, later(), || false).await.unwrap());
 
         let details: i64 = sqlx::query_scalar("SELECT count(*) FROM analytics_events")
             .fetch_one(&pool)
@@ -880,24 +1410,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retention_is_bounded_per_run_and_stops_between_chunks() {
+    async fn retention_runs_in_bounded_chunks_until_the_backlog_is_gone() {
         let (_directory, pool) = database().await;
-        let per_run = MAX_PRUNE_BATCHES as i64 * PRUNE_BATCH_SIZE as i64;
-        seed_expired_events(&pool, per_run + 100).await;
-        // One run deletes at most MAX_PRUNE_BATCHES chunks; the rest waits for the next run.
-        prune(&pool, || false).await.unwrap();
-        assert_eq!(expired_events(&pool).await, 100);
-
-        seed_expired_events(&pool, 2000).await;
-        let checks = std::sync::atomic::AtomicUsize::new(0);
+        let chunk = PRUNE_BATCH_SIZE as i64;
+        seed_expired_events(&pool, 100_000).await;
+        // A spent budget still deletes one chunk and reports the remaining backlog.
+        assert!(!prune(&pool, Instant::now(), || false).await.unwrap());
+        assert_eq!(expired_events(&pool).await, 100_000 - chunk);
         // The stop request is checked after each chunk.
-        prune(&pool, || checks.fetch_add(1, Ordering::Relaxed) >= 1)
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        assert!(
+            !prune(&pool, later(), || checks.fetch_add(1, Ordering::Relaxed)
+                >= 1)
             .await
-            .unwrap();
-        assert_eq!(
-            expired_events(&pool).await,
-            2100 - 2 * PRUNE_BATCH_SIZE as i64
+            .unwrap()
         );
+        assert_eq!(expired_events(&pool).await, 100_000 - 3 * chunk);
+        // With time left, one run removes the whole backlog, far beyond the former hourly cap.
+        assert!(prune(&pool, later(), || false).await.unwrap());
+        assert_eq!(expired_events(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_hits_its_budget_resumes_after_the_backlog_pause() {
+        let (_directory, pool) = database().await;
+        seed_expired_events(&pool, 4 * PRUNE_BATCH_SIZE as i64 + 10).await;
+        let shared = Arc::new(Shared::new(load_snapshot(&pool).await.unwrap()));
+        let (stop, stopped) = watch::channel(false);
+        // Each run deletes one chunk; the next run follows after the short pause, not the hour.
+        let timing = RetentionTiming {
+            interval: Duration::from_secs(3600),
+            backlog_pause: Duration::from_millis(20),
+            run_budget: Duration::ZERO,
+        };
+        let task = tokio::spawn(run_retention(
+            pool.clone(),
+            Arc::clone(&shared),
+            timing,
+            stopped,
+        ));
+        let started = Instant::now();
+        let mut saw_behind = false;
+        while expired_events(&pool).await > 0 {
+            saw_behind |= shared.retention_behind.load(Ordering::Relaxed);
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "retention did not catch up"
+            );
+            time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(saw_behind, "the backlog is reported while it lasts");
+        while shared.retention_behind.load(Ordering::Relaxed) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            time::sleep(Duration::from_millis(2)).await;
+        }
+        stop.send_replace(true);
+        task.await.unwrap();
     }
 
     #[tokio::test]
@@ -915,7 +1483,7 @@ mod tests {
             );
             time::sleep(Duration::from_millis(1)).await;
         }
-        analytics.record(HOST, None, Kind::Missing, &request_headers());
+        analytics.record(HOST, None, Kind::Blocked, &request_headers());
         while fresh_events(&pool).await == 0 {
             assert!(
                 started.elapsed() < Duration::from_secs(10),
@@ -1000,11 +1568,11 @@ mod tests {
             analytics.shared.snapshot(),
             HOST,
             None,
-            Kind::RootMissing,
+            Kind::RootFallback,
             &request_headers(),
         )
         .unwrap();
-        write_batch(&pool, &analytics.shared, &[event])
+        write_batch(&pool, &analytics.shared, &mut unlimited(), &[event])
             .await
             .unwrap();
         drop(analytics);
@@ -1025,7 +1593,7 @@ mod tests {
             [
                 ("blocked".to_owned(), 1),
                 ("missing".to_owned(), 2),
-                ("root_missing".to_owned(), 1)
+                ("root_fallback".to_owned(), 1)
             ]
         );
         assert!(
