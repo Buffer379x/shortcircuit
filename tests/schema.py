@@ -466,8 +466,8 @@ class LinkSchemaTests(unittest.TestCase):
         self.assertEqual(db.execute("SELECT count(*) FROM link_previews").fetchone(), (0,))
 
     def test_preview_holds_keep_existing_links_and_follow_the_link(self):
-        # Schema 34: holds start empty, so existing links keep automatic previews; one row per link.
-        holds = MIGRATION.with_name("0034_link_preview_holds.sql")
+        # Schema 32: holds start empty, so existing links keep automatic previews; one row per link.
+        holds = MIGRATION.with_name("0032_link_preview_holds.sql")
         self.assertTrue(holds.is_file(), "expected a versioned preview hold migration")
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
