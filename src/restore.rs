@@ -429,6 +429,13 @@ async fn restore_with(
     {
         return Err(invalid_input("restore source must differ from the live database").into());
     }
+    // Activation writes the staged copy, the copy that the final `VACUUM` makes, and a rollback
+    // snapshot of the live database, all on the data volume.
+    let snapshot_bytes = fs::metadata(source)?.len();
+    crate::resources::ensure_space(
+        &directory,
+        activation_bytes(snapshot_bytes, live_bytes(&database)),
+    )?;
     let source = source.to_owned();
     let staged =
         tokio::task::spawn_blocking(move || Stage::copy_source(&directory, &source)).await??;
@@ -469,6 +476,34 @@ async fn restore_with(
         upgraded_to,
         created_at,
     })
+}
+
+/// Bytes a restore writes while it takes effect for a snapshot of `snapshot` bytes and a live
+/// database of `live` bytes: the staged copy, the copy that the final `VACUUM` makes, and the
+/// rollback snapshot.
+fn activation_bytes(snapshot: u64, live: u64) -> u64 {
+    snapshot.saturating_mul(2).saturating_add(live)
+}
+
+/// The size of the live database and its write-ahead log.
+fn live_bytes(database: &Path) -> u64 {
+    let size = |path: &Path| fs::metadata(path).map_or(0, |metadata| metadata.len());
+    size(database) + sibling(database, "-wal").map_or(0, |wal| size(&wal))
+}
+
+/// The largest browser upload that the data volume can take now: the upload and its check copy,
+/// and then, at the restart that applies it, what activation writes beside the staged upload.
+/// `None` when free space is unknown.
+pub(crate) fn upload_allowance(database: &Path) -> Option<u64> {
+    let available = crate::resources::available_bytes(parent(database))?;
+    let live = live_bytes(database);
+    // Peak use is the upload plus the larger of its check copy and activation: 3N + L.
+    Some(
+        available
+            .saturating_sub(crate::resources::RESERVE_BYTES)
+            .saturating_sub(live)
+            / 3,
+    )
 }
 
 struct Stage {
@@ -1534,6 +1569,46 @@ mod tests {
         );
         assert_eq!(fs::read(&live).unwrap(), original);
         drop((likewise, lock));
+    }
+
+    #[tokio::test]
+    async fn restores_and_backups_need_free_space_beyond_a_reserve() {
+        let directory = tempfile::tempdir().unwrap();
+        let live = directory.path().join("data").join("live.sqlite");
+        database(&live, "original").await.close().await;
+        let source = database(&directory.path().join("source.sqlite"), "restored").await;
+        let backups = directory.path().join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let low = crate::resources::test_space::limit(&backups, 1024 * 1024);
+        let refused = crate::backup::create_snapshot(&source, &backups)
+            .await
+            .unwrap_err();
+        assert!(crate::resources::storage_full(refused.as_ref()));
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
+        drop(low);
+        let snapshot = crate::backup::create_snapshot(&source, &backups)
+            .await
+            .unwrap();
+        source.close().await;
+
+        let data = live.parent().unwrap();
+        let low = crate::resources::test_space::limit(data, 1024 * 1024);
+        let before = fs::read(&live).unwrap();
+        let error = restore_snapshot(&live, &snapshot).await.unwrap_err();
+        assert_eq!(reason_code(error.as_ref()), "storage_full");
+        assert_eq!(fs::read(&live).unwrap(), before);
+        assert!(fs::read_dir(data).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("restore-")
+        }));
+        drop(low);
+        let _enough =
+            crate::resources::test_space::limit(data, crate::resources::RESERVE_BYTES * 2);
+        restore_snapshot(&live, &snapshot).await.unwrap();
+        assert_eq!(link_slug(&live).await, "restored");
     }
 
     #[tokio::test]

@@ -78,6 +78,86 @@ pub(crate) fn storage(directory: &Path, database_bytes: u64) -> Storage {
     classify_storage(filesystem_space(directory), database_bytes)
 }
 
+/// Free space that a backup, upload, or restore must leave on the data volume, for the live
+/// database, its journal, and SQLite temporary files.
+pub(crate) const RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Bytes available to the service user on the filesystem that holds `path`, or `None` when the
+/// filesystem cannot be read. `path` must exist.
+pub(crate) fn available_bytes(path: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(bytes) = test_space::available(path) {
+        return Some(bytes);
+    }
+    filesystem_space(path).map(|(available, _)| available)
+}
+
+/// Refuses work that writes about `needed` bytes on the filesystem that holds `path` when less
+/// than that plus `RESERVE_BYTES` is available, so the live database never runs out of space
+/// because of it. Unknown free space does not refuse; the write itself then fails cleanly.
+pub(crate) fn ensure_space(path: &Path, needed: u64) -> std::io::Result<()> {
+    match available_bytes(path) {
+        Some(available) if available < needed.saturating_add(RESERVE_BYTES) => {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "not enough free space on the data volume for this operation",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `error` is a refusal from `ensure_space` or another full-volume error.
+pub(crate) fn storage_full(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::StorageFull)
+}
+
+/// Free space reported for directories in tests, so a test can simulate a nearly full volume
+/// without filling one. Each limit applies to its directory tree until it is dropped.
+#[cfg(test)]
+pub(crate) mod test_space {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    static LIMITS: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+
+    pub(crate) struct Limit(PathBuf);
+
+    fn canonical(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+    }
+
+    pub(crate) fn limit(directory: &Path, available: u64) -> Limit {
+        let directory = canonical(directory);
+        LIMITS.lock().unwrap().push((directory.clone(), available));
+        Limit(directory)
+    }
+
+    impl Drop for Limit {
+        fn drop(&mut self) {
+            LIMITS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(directory, _)| *directory != self.0);
+        }
+    }
+
+    pub(super) fn available(path: &Path) -> Option<u64> {
+        let path = canonical(path);
+        LIMITS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(directory, _)| path.starts_with(directory))
+            .map(|(_, available)| *available)
+            .min()
+    }
+}
+
 #[cfg(unix)]
 fn filesystem_space(directory: &Path) -> Option<(u64, u64)> {
     let stat = rustix::fs::statvfs(directory).ok()?;

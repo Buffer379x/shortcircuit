@@ -6934,6 +6934,16 @@
               }
             }
           },
+          "507": {
+            "description": "insufficient_storage: the data volume cannot hold the snapshot plus a 64 MiB reserve. Nothing is written.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "default": {
             "description": "Request error",
             "content": {
@@ -7066,6 +7076,16 @@
                     "created_at"
                   ],
                   "additionalProperties": false
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "insufficient_storage: the data volume cannot hold the upload, its check copy, and what the restart writes to apply it, plus a 64 MiB reserve. A declared Content-Length is checked before the body is read; a body without one stops at the same limit. Nothing is staged.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }

@@ -60,6 +60,7 @@
     snapshot_upgrade_failed: 'rstUpgradeFailed',
     no_pending_restore: 'systemNoPendingRestore',
     snapshot_too_large: 'systemSnapshotTooLarge',
+    insufficient_storage: 'systemInsufficientStorage',
     system_operation_in_progress: 'systemSystemBusy',
     invalid_snapshot_upload: 'systemSnapshotUploadFailed',
     snapshot_upload_timed_out: 'systemSnapshotUploadFailed',

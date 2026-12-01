@@ -30,8 +30,10 @@ use tokio::{
 use crate::{
     auth::AuthError,
     backup::{BackupStatus, MAX_SNAPSHOT_BYTES, StagedSnapshot, backup_health, verified_snapshot},
+    resources::storage_full,
     restore::{
         PendingUpload, RestoreStatus, SchemaRefusal, cancel_pending_restore, restore_status,
+        upload_allowance,
     },
     runtime_settings::{RuntimeSettings, View},
 };
@@ -490,8 +492,11 @@ async fn download(
     crate::backup::record_backup_result(&directory, result.is_ok()).await;
     let (snapshot, file, length) = match result {
         Ok(transfer) => transfer,
-        Err(_) => {
+        Err(error) => {
             audit(&state, AuditAction::BackupDownload, AuditOutcome::Failed).await;
+            if storage_full(error.as_ref()) {
+                return Err(insufficient_storage());
+            }
             return Err(Problem(StatusCode::SERVICE_UNAVAILABLE, "backup_failed"));
         }
     };
@@ -593,6 +598,10 @@ async fn upload(
     };
     let validated = match pending.validate().await {
         Ok(validated) => validated,
+        Err(error) if storage_full(error.as_ref()) => {
+            audit(&state, AuditAction::RestoreValidate, AuditOutcome::Failed).await;
+            return Err(insufficient_storage());
+        }
         Err(error) => {
             audit(&state, AuditAction::RestoreValidate, AuditOutcome::Rejected).await;
             return Err(snapshot_problem(error.as_ref()));
@@ -645,31 +654,38 @@ async fn receive_snapshot(
             "unsupported_snapshot_media_type",
         ));
     }
-    if headers
+    let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .is_some_and(|size| size > MAX_SNAPSHOT_BYTES)
-    {
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|size| size > MAX_SNAPSHOT_BYTES) {
         return Err(snapshot_too_large());
     }
     let database = operations.shared.database.clone();
-    let pending = tokio::task::spawn_blocking(move || PendingUpload::reserve(&database))
-        .await
-        .map_err(|_| Problem::unavailable())?
-        .map_err(stage_problem)?;
+    // The upload, its check copy, and the restart that applies it need free space on the data
+    // volume. Refuse before reading the body, and stop a body without a length at the same limit.
+    let (allowance, pending) = tokio::task::spawn_blocking(move || {
+        let allowance = upload_allowance(&database).unwrap_or(MAX_SNAPSHOT_BYTES);
+        if declared.is_some_and(|size| size > allowance) {
+            return Ok(Err(insufficient_storage()));
+        }
+        PendingUpload::reserve(&database).map(|pending| Ok((allowance, pending)))
+    })
+    .await
+    .map_err(|_| Problem::unavailable())?
+    .map_err(stage_problem)??;
     let mut file = File::options()
         .write(true)
         .open(pending.path())
         .await
         .map_err(|_| Problem::unavailable())?;
-    timeout(TRANSFER_TIMEOUT, write_snapshot(&mut file, body))
+    timeout(TRANSFER_TIMEOUT, write_snapshot(&mut file, body, allowance))
         .await
         .map_err(|_| Problem(StatusCode::REQUEST_TIMEOUT, "snapshot_upload_timed_out"))??;
     Ok(pending)
 }
 
-async fn write_snapshot(file: &mut File, body: Body) -> Result<(), Problem> {
+async fn write_snapshot(file: &mut File, body: Body, allowance: u64) -> Result<(), Problem> {
     let mut size = 0_u64;
     let mut stream = body.into_data_stream();
     while let Some(item) = stream.next().await {
@@ -679,9 +695,16 @@ async fn write_snapshot(file: &mut File, body: Body) -> Result<(), Problem> {
         if size > MAX_SNAPSHOT_BYTES {
             return Err(snapshot_too_large());
         }
-        file.write_all(&bytes)
-            .await
-            .map_err(|_| Problem::unavailable())?;
+        if size > allowance {
+            return Err(insufficient_storage());
+        }
+        file.write_all(&bytes).await.map_err(|error| {
+            if error.kind() == io::ErrorKind::StorageFull {
+                insufficient_storage()
+            } else {
+                Problem::unavailable()
+            }
+        })?;
     }
     file.flush().await.map_err(|_| Problem::unavailable())
 }
@@ -733,6 +756,12 @@ fn stage_problem(error: io::Error) -> Problem {
 
 fn snapshot_too_large() -> Problem {
     Problem(StatusCode::PAYLOAD_TOO_LARGE, "snapshot_too_large")
+}
+
+/// The data volume lacks the free space the operation needs, plus a reserve for the live
+/// database.
+fn insufficient_storage() -> Problem {
+    Problem(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage")
 }
 
 fn error_outcome(error: &Problem) -> AuditOutcome {
@@ -842,6 +871,135 @@ mod tests {
         ] {
             assert_eq!(parse_rss(invalid), None, "{invalid}");
         }
+    }
+
+    #[tokio::test]
+    async fn backups_and_uploads_are_refused_without_free_space() {
+        let work = tempfile::tempdir().unwrap();
+        let database = work.path().join("live.sqlite");
+        let pool = open_database(&database).await.unwrap();
+        let auth = Auth::new(pool.clone());
+        let setup = auth.issue_bootstrap(BootstrapKind::Setup).await.unwrap();
+        let password = "synthetic-test-password";
+        let account = auth.setup(&setup, "owner", password).await.unwrap();
+        let cookie = format!("__Host-shortcircuit_session={}", account.token);
+        let router = super::super::admin_router_with(
+            pool,
+            PublicHosts::parse("go.example").unwrap(),
+            AdminConfig::new("https://admin.example", 8080).unwrap(),
+            super::super::AdminServices {
+                operations: Some(Operations::new(database.clone())),
+                ..Default::default()
+            },
+        );
+        let request = |method: Method, path: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "admin.example")
+                .header(header::ORIGIN, "https://admin.example")
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &account.session.csrf)
+        };
+        let send = |request| router.clone().oneshot(request);
+        let authorize = |path| {
+            request(Method::POST, path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"password": password}).to_string()))
+                .unwrap()
+        };
+        let refused = |response: Response| async move {
+            assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["code"], "insufficient_storage");
+        };
+        let staging = || {
+            let mut names: Vec<String> = std::fs::read_dir(work.path())
+                .unwrap()
+                .chain(
+                    std::fs::read_dir(work.path().join("backups"))
+                        .into_iter()
+                        .flatten(),
+                )
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".restore-") || name.starts_with(".snapshot-"))
+                .collect();
+            names.sort();
+            names
+        };
+
+        // Less free space than the reserve: nothing is written.
+        let full = crate::resources::test_space::limit(work.path(), 1024 * 1024);
+        assert_eq!(
+            send(authorize("/api/v1/system/backup/authorize"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        refused(
+            send(
+                request(Method::GET, "/api/v1/system/backup")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            send(authorize("/api/v1/system/restore/authorize"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        refused(
+            send(
+                request(Method::POST, "/api/v1/system/restore")
+                    .header(header::CONTENT_TYPE, SNAPSHOT_MEDIA_TYPE)
+                    .header(header::CONTENT_LENGTH, "4096")
+                    .body(Body::from(vec![0_u8; 4096]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(staging(), Vec::<String>::new());
+        assert_eq!(restore_status(&database), RestoreStatus::None);
+
+        // With a little room, a body without a length stops at what the volume can take.
+        let live = std::fs::metadata(&database).unwrap().len();
+        drop(full);
+        let _tight = crate::resources::test_space::limit(
+            work.path(),
+            crate::resources::RESERVE_BYTES + live + 3 * 8192,
+        );
+        assert_eq!(
+            send(authorize("/api/v1/system/restore/authorize"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let chunks = futures_util::stream::iter(
+            (0..4).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![0_u8; 4096]))),
+        );
+        refused(
+            send(
+                request(Method::POST, "/api/v1/system/restore")
+                    .header(header::CONTENT_TYPE, SNAPSHOT_MEDIA_TYPE)
+                    .body(Body::from_stream(chunks))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(staging(), Vec::<String>::new());
     }
 
     #[tokio::test]
