@@ -553,7 +553,21 @@ async fn bearer_key(state: &AppState, value: &str) -> Result<crate::auth::KeyAcc
     if !scheme.eq_ignore_ascii_case("bearer") {
         return Err(Problem::unauthorized());
     }
-    Ok(state.auth.key(token).await?)
+    let key = state.auth.key(token).await?;
+    // A key bound to a host that is no longer configured is marked and stays refused, so
+    // configuring the host again later cannot revive a forgotten key.
+    if let Some(host) = &key.host
+        && !crate::domains::configured(&state.pool, &state.hosts, host)
+            .await
+            .map_err(|_| Problem::unavailable())?
+    {
+        state
+            .auth
+            .retire_keys_of_removed_hosts(&state.hosts, Some(key.id))
+            .await?;
+        return Err(Problem::unauthorized());
+    }
+    Ok(key)
 }
 
 fn require_origin(headers: &HeaderMap, config: &AdminConfig) -> Result<(), Problem> {

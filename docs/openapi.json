@@ -2905,7 +2905,7 @@
             }
           },
           "422": {
-            "description": "The JSON fields or their values are invalid.",
+            "description": "The JSON fields or their values are invalid, including invalid_expiration and invalid_host for a host that is neither in PUBLIC_HOSTS nor a managed domain.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3058,7 +3058,7 @@
             }
           }
         },
-        "description": "Requires the current password. The existing key is revoked in the same transaction that creates the replacement, which has a new ID and the same permissions, host and expiry. Expired keys cannot be rotated.",
+        "description": "Requires the current password; a wrong one returns 403 invalid_current_password. The existing key is revoked in the same transaction that creates the replacement, which has a new ID and the same permissions, host and expiry. Expired keys cannot be rotated (409), nor keys whose host is no longer configured (422 invalid_host).",
         "parameters": [
           {
             "in": "path",
@@ -9573,6 +9573,10 @@
             "type": "integer",
             "format": "int64",
             "description": "UTC Unix seconds."
+          },
+          "host_unavailable": {
+            "type": "boolean",
+            "description": "True when the key's host is no longer in PUBLIC_HOSTS or a managed domain. Such a key is refused on every request and cannot be rotated, also after the host is configured again. Added in 1.1; always false in create and rotate responses."
           }
         }
       },
@@ -12599,7 +12603,9 @@
                 "backup_failed",
                 "job_failed",
                 "storage_low",
-                "security"
+                "security",
+                "key_expiring",
+                "sign_in"
               ]
             }
           },
@@ -12677,7 +12683,9 @@
                     "backup_failed",
                     "job_failed",
                     "storage_low",
-                    "security"
+                    "security",
+                    "key_expiring",
+                    "sign_in"
                   ]
                 },
                 "occurred_at": {
@@ -13593,7 +13601,9 @@
                     "backup_failed",
                     "job_failed",
                     "storage_low",
-                    "security"
+                    "security",
+                    "key_expiring",
+                    "sign_in"
                   ]
                 }
               },
@@ -13619,7 +13629,9 @@
                     "backup_failed",
                     "job_failed",
                     "storage_low",
-                    "security"
+                    "security",
+                    "key_expiring",
+                    "sign_in"
                   ]
                 },
                 "description": "The container value a reset returns to, or null when none is set."
@@ -13770,7 +13782,9 @@
                 "backup_failed",
                 "job_failed",
                 "storage_low",
-                "security"
+                "security",
+                "key_expiring",
+                "sign_in"
               ]
             },
             "minItems": 1

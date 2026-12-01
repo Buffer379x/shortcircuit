@@ -268,6 +268,8 @@ export interface Key {
   host: string | null;
   expires_at: number | null;
   created_at: number;
+  /** The key is bound to a domain that is no longer configured, so every request is refused. */
+  host_unavailable?: boolean;
 }
 
 export class ApiError extends Error {
@@ -325,7 +327,7 @@ export type SettingSource = 'saved' | 'container' | 'default';
 
 export type NotificationEvent =
   | 'link_health' | 'link_expiring' | 'link_expired' | 'click_milestone'
-  | 'backup_failed' | 'job_failed' | 'storage_low' | 'security';
+  | 'backup_failed' | 'job_failed' | 'storage_low' | 'security' | 'key_expiring' | 'sign_in';
 
 export interface OperationsSetting<T> {
   value: T;

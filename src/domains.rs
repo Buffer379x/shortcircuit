@@ -70,6 +70,23 @@ pub(crate) async fn active_hosts<'e>(
     Ok(active)
 }
 
+/// Whether a host is configured: listed in `PUBLIC_HOSTS` or a managed domain, enabled or not.
+/// Keys bound to a host that is no longer configured are refused, so re-adding the host later
+/// cannot revive them.
+pub(crate) async fn configured<'e>(
+    executor: impl Executor<'e, Database = Sqlite>,
+    hosts: &PublicHosts,
+    host: &str,
+) -> Result<bool, sqlx::Error> {
+    if hosts.contains(host) {
+        return Ok(true);
+    }
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM domains WHERE host = ?)")
+        .bind(host)
+        .fetch_one(executor)
+        .await
+}
+
 pub(crate) async fn lookup(
     pool: &SqlitePool,
     hosts: &PublicHosts,

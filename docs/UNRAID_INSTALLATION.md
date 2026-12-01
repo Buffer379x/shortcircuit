@@ -84,7 +84,7 @@ From 0.9.0 on, a release also restores backups from older releases back to 0.6.0
 | `MONITOR_PRIORITY_HOURS` | Start value for the priority interval. Defaults to 6 hours or the regular interval if shorter. |
 | `MONITOR_WEBHOOK_URL_FILE` | Alias for `NOTIFICATION_WEBHOOK_URL_FILE` that selects only link-health events. Use this or `MONITOR_WEBHOOK_URL`, not both, and not together with `NOTIFICATION_WEBHOOK_URL`. |
 | `NOTIFICATION_WEBHOOK_URL_FILE` | Read-only file with the HTTPS notification webhook URL. Setting it, or `NOTIFICATION_WEBHOOK_URL`, activates notifications until a webhook is saved in Settings › Operations. Added after preview.2. |
-| `NOTIFICATION_EVENTS` | Comma-separated event kinds: `link_health`, `link_expiring`, `link_expired`, `click_milestone`, `backup_failed`, `job_failed`, `storage_low`, `security`. Defaults to all kinds except `click_milestone` unless milestones are set. Start value. |
+| `NOTIFICATION_EVENTS` | Comma-separated event kinds: `link_health`, `link_expiring`, `link_expired`, `click_milestone`, `backup_failed`, `job_failed`, `storage_low`, `security`, `key_expiring`, `sign_in`. Defaults to all kinds except `sign_in`, and except `click_milestone` unless milestones are set. Start value. |
 | `NOTIFICATION_CLICK_MILESTONES` | Up to 10 redirect counts, for example `100,1000`. Empty by default. Start value. |
 | `NOTIFICATION_EXPIRY_NOTICE_HOURS` | Hours before an expiry for `link_expiring`, 1–720. Defaults to 24. Start value. |
 | `NOTIFICATION_WEBHOOK_AUTHORIZATION_FILE` | Optional read-only file with an `Authorization` header value for the webhook. Start value. |

@@ -187,6 +187,19 @@ async fn serve() -> Result<(), AppError> {
     if let Some(applied) = restore_applied {
         Operations::record_startup_restore(&pool, applied).await;
     }
+    // Keys bound to a host that is no longer configured stay refused, also after the host
+    // returns.
+    match Auth::new(pool.clone())
+        .retire_keys_of_removed_hosts(&hosts, None)
+        .await
+    {
+        Ok(0) => {}
+        Ok(count) => tracing::warn!(
+            count,
+            "API keys are bound to domains that are no longer configured; they stay refused"
+        ),
+        Err(_) => tracing::warn!("could not check the domains of API keys"),
+    }
     // Each job reads the effective settings and idles while its feature is off.
     let notifier = Notifier::new(&settings);
     let titles = TitleLookup::new(&settings);

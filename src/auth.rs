@@ -69,6 +69,8 @@ pub enum AuthError {
     Invalid,
     /// A key expiry that is not in the future or exceeds the maximum key lifetime.
     InvalidExpiry,
+    /// A key host that is neither in `PUBLIC_HOSTS` nor a managed domain.
+    InvalidHost,
     Unauthorized,
     /// The session is valid, but the current password given for a step-up check is wrong.
     IncorrectPassword,
@@ -85,6 +87,7 @@ impl fmt::Display for AuthError {
         formatter.write_str(match self {
             Self::Invalid => "invalid authentication input",
             Self::InvalidExpiry => "invalid key expiry",
+            Self::InvalidHost => "unknown key host",
             Self::Unauthorized => "invalid or expired credentials",
             Self::IncorrectPassword => "incorrect current password",
             Self::PasswordUnchanged => "the new password equals the current one",
@@ -123,6 +126,9 @@ pub struct KeyMeta {
     pub host: Option<String>,
     pub expires_at: Option<i64>,
     pub created_at: i64,
+    /// The key is bound to a host that is no longer configured, so every request with it is
+    /// refused. Set by the key list.
+    pub host_unavailable: bool,
 }
 
 pub struct IssuedKey {
@@ -143,7 +149,7 @@ impl KeyAccess {
 }
 
 type KeyRow = (i64, String, i64, Option<String>, Option<i64>, i64);
-type RotationSource = (String, i64, Option<String>, Option<i64>, i64);
+type RotationSource = (String, i64, Option<String>, Option<i64>, i64, bool);
 
 struct VerifiedSession {
     digest: [u8; TOKEN_BYTES],
@@ -163,6 +169,7 @@ impl From<KeyRow> for KeyMeta {
             host,
             expires_at,
             created_at,
+            host_unavailable: false,
         }
     }
 }
@@ -506,7 +513,10 @@ impl Auth {
 
     /// Creates a key for a browser session after verifying the current password. The session
     /// must still be current when the key is written, so a concurrent password change, which
-    /// revokes keys, cannot be outlived by a key created with the old credentials.
+    /// revokes keys, cannot be outlived by a key created with the old credentials. A key host
+    /// must be in `hosts` or a managed domain when the key is written, so a concurrent domain
+    /// deletion cannot leave a key bound to a removed domain.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_key_for_session(
         &self,
         token: &str,
@@ -515,11 +525,17 @@ impl Auth {
         scopes: Vec<String>,
         host: Option<String>,
         expires_at: Option<i64>,
+        hosts: &crate::input::PublicHosts,
     ) -> Result<IssuedKey, AuthError> {
         let request = KeyRequest::new(name, &scopes, host)?;
         let verified = self.verify_current_session(token, current).await?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         verified.require_current(&mut *transaction).await?;
+        if let Some(host) = &request.host
+            && !crate::domains::configured(&mut *transaction, hosts, host).await?
+        {
+            return Err(AuthError::InvalidHost);
+        }
         let issued = request.insert(&mut transaction, expires_at).await?;
         transaction.commit().await?;
         Ok(issued)
@@ -536,15 +552,21 @@ impl Auth {
         let digest = token_hash(KEY_DOMAIN, &secret);
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         verified.require_current(&mut *transaction).await?;
-        let (name, scopes, host, expires_at, now) = sqlx::query_as::<_, RotationSource>(
-            "SELECT name, scopes, host, expires_at, unixepoch() FROM admin_api_keys WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(AuthError::NotFound)?;
+        let (name, scopes, host, expires_at, now, host_removed) =
+            sqlx::query_as::<_, RotationSource>(
+                "SELECT name, scopes, host, expires_at, unixepoch(), host_removed
+                 FROM admin_api_keys WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(AuthError::NotFound)?;
         if expires_at.is_some_and(|expiry| expiry <= now) {
             return Err(AuthError::Conflict);
+        }
+        // A replacement would start unmarked and revive the key.
+        if host_removed {
+            return Err(AuthError::InvalidHost);
         }
         // The replacement keeps the expiry within the maximum lifetime, so rotating a key that
         // never expires gives it one.
@@ -589,7 +611,8 @@ impl Auth {
         let digest = credential_hash(KEY_DOMAIN, secret)?;
         let (stored, scopes, host): (Vec<u8>, i64, Option<String>) = sqlx::query_as(
             "SELECT token_hash, scopes, host FROM admin_api_keys
-             WHERE id = ? AND (expires_at IS NULL OR expires_at > unixepoch())",
+             WHERE id = ? AND (expires_at IS NULL OR expires_at > unixepoch())
+                 AND host_removed = 0",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -599,6 +622,37 @@ impl Auth {
             return Err(AuthError::Unauthorized);
         }
         Ok(KeyAccess { id, host, scopes })
+    }
+
+    /// Marks the keys bound to a host that is neither in `hosts` nor a managed domain, or only
+    /// the key `only`. A marked key stays refused and cannot be rotated, so configuring its host
+    /// again does not revive it. Returns how many keys were newly marked.
+    pub async fn retire_keys_of_removed_hosts(
+        &self,
+        hosts: &crate::input::PublicHosts,
+        only: Option<i64>,
+    ) -> Result<u64, AuthError> {
+        let listed = serde_json::to_string(hosts.all()).map_err(|_| AuthError::Unavailable)?;
+        let result = sqlx::query(
+            "UPDATE admin_api_keys SET host_removed = 1
+             WHERE host IS NOT NULL AND host_removed = 0 AND (?1 IS NULL OR id = ?1)
+               AND host NOT IN (SELECT value FROM json_each(?2))
+               AND NOT EXISTS (SELECT 1 FROM domains WHERE domains.host = admin_api_keys.host)",
+        )
+        .bind(only)
+        .bind(listed)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// The IDs of keys whose host was removed.
+    pub(crate) async fn keys_of_removed_hosts(&self) -> Result<Vec<i64>, AuthError> {
+        Ok(
+            sqlx::query_scalar("SELECT id FROM admin_api_keys WHERE host_removed = 1")
+                .fetch_all(&self.pool)
+                .await?,
+        )
     }
 
     pub async fn revoke_key(&self, id: i64) -> Result<(), AuthError> {
@@ -1234,11 +1288,21 @@ mod tests {
     async fn a_key_needs_the_password_of_a_session_that_is_still_current() {
         let (_directory, auth) = database().await;
         let old = account(&auth).await;
+        let hosts = crate::input::PublicHosts::parse("go.example").unwrap();
         let create = |token: String, current: &'static str| {
             let auth = auth.clone();
+            let hosts = hosts.clone();
             async move {
-                auth.create_key_for_session(&token, current, "key", vec!["read".into()], None, None)
-                    .await
+                auth.create_key_for_session(
+                    &token,
+                    current,
+                    "key",
+                    vec!["read".into()],
+                    None,
+                    None,
+                    &hosts,
+                )
+                .await
             }
         };
         // A wrong password leaves the session valid.
@@ -1246,6 +1310,36 @@ mod tests {
             create(old.token.clone(), NEW_PASSWORD).await,
             Err(AuthError::IncorrectPassword)
         ));
+        // The host is checked in the transaction that writes the key.
+        let bound = |host: &'static str| {
+            let auth = auth.clone();
+            let hosts = hosts.clone();
+            let token = old.token.clone();
+            async move {
+                auth.create_key_for_session(
+                    &token,
+                    PASSWORD,
+                    "bound",
+                    vec!["read".into()],
+                    Some(host.into()),
+                    None,
+                    &hosts,
+                )
+                .await
+            }
+        };
+        assert!(matches!(
+            bound("gone.example").await,
+            Err(AuthError::InvalidHost)
+        ));
+        sqlx::query("INSERT INTO domains (host, origin) VALUES ('managed.example', 'https://managed.example/')")
+            .execute(&auth.pool)
+            .await
+            .unwrap();
+        for host in ["go.example", "managed.example"] {
+            let key = bound(host).await.unwrap();
+            auth.revoke_key(key.key.id).await.unwrap();
+        }
         let kept = create(old.token.clone(), PASSWORD).await.unwrap();
         // A password change ends the session, so its password no longer creates keys, and the
         // key created before is revoked.

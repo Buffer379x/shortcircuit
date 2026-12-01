@@ -25,6 +25,8 @@
     ['job_failed', 'opsEventJobFailed'],
     ['storage_low', 'opsEventStorageLow'],
     ['security', 'opsEventSecurity'],
+    ['key_expiring', 'opsEventKeyExpiring'],
+    ['sign_in', 'opsEventSignIn'],
   ];
   const SOURCES: Record<SettingSource, keyof Messages> = {
     saved: 'opsSourceSaved',

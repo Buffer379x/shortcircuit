@@ -41,6 +41,10 @@ const SCAN_LIMIT: i64 = 100;
 const MILESTONE_SCAN_LIMIT: i64 = 5_000;
 const MAX_MILESTONES: usize = 10;
 const MAX_FILE_BYTES: u64 = 4097;
+/// Days before an API key expires on which `key_expiring` is sent, with the notice stage that
+/// `admin_api_keys.expiry_notices` records for each. The later notice comes first, so a key that
+/// is already within one day of its expiry gets only that one.
+const KEY_EXPIRY_NOTICES: [(i64, i64); 2] = [(1, 2), (14, 1)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,10 +57,12 @@ pub(crate) enum EventKind {
     JobFailed,
     StorageLow,
     Security,
+    KeyExpiring,
+    SignIn,
 }
 
 impl EventKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::LinkHealth,
         Self::LinkExpiring,
         Self::LinkExpired,
@@ -65,6 +71,8 @@ impl EventKind {
         Self::JobFailed,
         Self::StorageLow,
         Self::Security,
+        Self::KeyExpiring,
+        Self::SignIn,
     ];
 
     fn name(self) -> &'static str {
@@ -77,6 +85,8 @@ impl EventKind {
             Self::JobFailed => "job_failed",
             Self::StorageLow => "storage_low",
             Self::Security => "security",
+            Self::KeyExpiring => "key_expiring",
+            Self::SignIn => "sign_in",
         }
     }
 
@@ -149,7 +159,7 @@ pub(crate) fn event_name(kind: EventKind) -> &'static str {
     kind.name()
 }
 
-/// The event selection when none is saved or configured.
+/// The event selection when none is saved or configured. Sign-ins are opt-in.
 pub(crate) fn default_events(legacy: bool, milestones: bool) -> BTreeSet<EventKind> {
     if legacy {
         return BTreeSet::from([EventKind::LinkHealth]);
@@ -157,6 +167,7 @@ pub(crate) fn default_events(legacy: bool, milestones: bool) -> BTreeSet<EventKi
     EventKind::ALL
         .into_iter()
         .filter(|kind| *kind != EventKind::ClickMilestone || milestones)
+        .filter(|kind| *kind != EventKind::SignIn)
         .collect()
 }
 
@@ -515,6 +526,9 @@ impl Notifier {
                 .await?;
             }
         }
+        if config.wants(EventKind::KeyExpiring) {
+            key_expiry_notices(pool, now, not_before).await?;
+        }
         if config.wants(EventKind::ClickMilestone) {
             // One query per scan: links with redirects today, their total before today, and
             // their total now. A milestone counts when today's redirects cross it.
@@ -670,6 +684,58 @@ impl Notifier {
         }
         Ok(())
     }
+}
+
+/// Queues `key_expiring` 14 days and 1 day before a key expires, once each. The stage is kept on
+/// the key in the transaction that queues the notice, so neither a restart nor a trimmed outbox
+/// sends it again; a rotated key is a new row and starts over. A notice whose time lies before
+/// `not_before` is not sent, like other scheduled events, and the payload never holds the token.
+async fn key_expiry_notices(
+    pool: &SqlitePool,
+    now: i64,
+    not_before: i64,
+) -> Result<(), sqlx::Error> {
+    for (days, stage) in KEY_EXPIRY_NOTICES {
+        let notice = days * 86_400;
+        let rows = sqlx::query_as::<_, (i64, String, i64)>(
+            "SELECT id, name, expires_at FROM admin_api_keys
+             WHERE expires_at > ?1 AND expires_at - ?2 <= ?1 AND expires_at - ?2 >= ?3
+               AND expiry_notices < ?4
+             ORDER BY expires_at, id LIMIT ?5",
+        )
+        .bind(now)
+        .bind(notice)
+        .bind(not_before)
+        .bind(stage)
+        .bind(SCAN_LIMIT)
+        .fetch_all(pool)
+        .await?;
+        for (id, name, expires_at) in rows {
+            let mut transaction = pool.begin().await?;
+            let marked = sqlx::query(
+                "UPDATE admin_api_keys SET expiry_notices = ?
+                 WHERE id = ? AND expires_at = ? AND expiry_notices < ?",
+            )
+            .bind(stage)
+            .bind(id)
+            .bind(expires_at)
+            .bind(stage)
+            .execute(&mut *transaction)
+            .await?;
+            if marked.rows_affected() == 1 {
+                insert(
+                    &mut *transaction,
+                    "key_expiring",
+                    &format!("key_expiring:{id}:{expires_at}:{days}"),
+                    Some(expires_at - notice),
+                    &json!({"key_id": id, "name": name, "expires_at": expires_at, "days": days}),
+                )
+                .await?;
+            }
+            transaction.commit().await?;
+        }
+    }
+    Ok(())
 }
 
 fn backoff(attempts: i64, id: i64) -> i64 {
@@ -963,6 +1029,9 @@ mod tests {
         let defaults = config(&[("NOTIFICATION_WEBHOOK_URL", "https://hooks.example/notify")]);
         assert!(!defaults.events().contains(&EventKind::ClickMilestone));
         assert!(defaults.events().contains(&EventKind::Security));
+        // Key expiry is on by default; sign-in notifications are opt-in.
+        assert!(defaults.events().contains(&EventKind::KeyExpiring));
+        assert!(!defaults.events().contains(&EventKind::SignIn));
         assert_eq!(defaults.expiry_notice_hours(), 24);
         assert_eq!(defaults.origin(), "https://hooks.example");
         let legacy = config(&[("MONITOR_WEBHOOK_URL", "https://hooks.example/health")]);
@@ -979,6 +1048,100 @@ mod tests {
             ("NOTIFICATION_CONNECTOR_NETWORKS", "10.20.0.0/16"),
         ]);
         assert!(internal.uses_connector());
+    }
+
+    #[tokio::test]
+    async fn key_expiry_notices_are_sent_once_per_stage_and_never_carry_the_token() {
+        let (directory, pool) = database().await;
+        let notifier = notifier(&[
+            ("NOTIFICATION_WEBHOOK_URL", "https://hooks.example/"),
+            ("NOTIFICATION_EVENTS", "key_expiring"),
+        ]);
+        start(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "UPDATE notification_state SET not_before = unixepoch() - 30 * 86400;
+             INSERT INTO admin_accounts (id, username, password_hash)
+                VALUES (1, 'owner', '$argon2id$synthetic');
+             INSERT INTO admin_api_keys (id, account_id, token_hash, name, scopes, expires_at, created_at) VALUES
+                (1, 1, randomblob(32), 'deploy', 1, unixepoch() + 10 * 86400, unixepoch()),
+                (2, 1, randomblob(32), 'later', 1, unixepoch() + 40 * 86400, unixepoch()),
+                (3, 1, randomblob(32), 'tomorrow', 1, unixepoch() + 3600, unixepoch()),
+                (4, 1, randomblob(32), 'expired', 1, unixepoch() - 60, unixepoch() - 86400),
+                (5, 1, randomblob(32), 'legacy', 1, NULL, unixepoch());",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let notices = || async {
+            sqlx::query_as::<_, (i64, String, i64)>(
+                "SELECT json_extract(payload, '$.key_id'), json_extract(payload, '$.name'),
+                        json_extract(payload, '$.days')
+                 FROM notification_outbox WHERE event = 'key_expiring' ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        for _ in 0..2 {
+            notifier.detect(&pool, directory.path(), 0).await.unwrap();
+        }
+        // A key within one day gets only the later notice.
+        assert_eq!(
+            notices().await,
+            [(3, "tomorrow".to_owned(), 1), (1, "deploy".to_owned(), 14)]
+        );
+        // The second notice follows once the key is within a day of its expiry.
+        sqlx::query("UPDATE admin_api_keys SET expires_at = unixepoch() + 7200 WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        notifier.detect(&pool, directory.path(), 0).await.unwrap();
+        assert_eq!(notices().await.len(), 3);
+        assert_eq!(notices().await[2], (1, "deploy".to_owned(), 1));
+        // The stage is kept on the key, so a trimmed outbox and a restart send nothing again.
+        sqlx::query("DELETE FROM notification_outbox")
+            .execute(&pool)
+            .await
+            .unwrap();
+        notifier.detect(&pool, directory.path(), 0).await.unwrap();
+        assert!(notices().await.is_empty());
+        // A rotated key is a new row and starts over.
+        sqlx::raw_sql(
+            "INSERT INTO admin_api_keys (id, account_id, token_hash, name, scopes, expires_at, created_at)
+                SELECT 6, 1, randomblob(32), name, scopes, expires_at, unixepoch()
+                FROM admin_api_keys WHERE id = 1;
+             DELETE FROM admin_api_keys WHERE id = 1;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        notifier.detect(&pool, directory.path(), 0).await.unwrap();
+        assert_eq!(notices().await, [(6, "deploy".to_owned(), 1)]);
+        let payload: String = sqlx::query_scalar(
+            "SELECT payload FROM notification_outbox WHERE event = 'key_expiring'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let fields: Value = serde_json::from_str(&payload).unwrap();
+        let mut names: Vec<_> = fields.as_object().unwrap().keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["days", "expires_at", "key_id", "name"]);
+        // Unselected, nothing is detected.
+        let other = notifier_without_keys();
+        sqlx::query("UPDATE admin_api_keys SET expiry_notices = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        other.detect(&pool, directory.path(), 0).await.unwrap();
+        assert_eq!(notices().await.len(), 1);
+    }
+
+    fn notifier_without_keys() -> Notifier {
+        notifier(&[
+            ("NOTIFICATION_WEBHOOK_URL", "https://hooks.example/"),
+            ("NOTIFICATION_EVENTS", "security"),
+        ])
     }
 
     #[tokio::test]

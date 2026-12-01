@@ -39,7 +39,6 @@ use crate::{
     admin::admin_security::{AuditAction, AuditActor, AuditOutcome, audit_event},
     analytics::Analytics,
     auth::{Auth, AuthError, BootstrapKind, IssuedSession, KeyMeta, Session},
-    domains,
     http::response_headers,
     input::{PublicHosts, normalize_host},
     monitor::Monitor,
@@ -566,9 +565,16 @@ struct KeyList {
 }
 
 async fn list_keys(State(state): State<AppState>) -> Result<Json<KeyList>, Problem> {
-    Ok(Json(KeyList {
-        items: state.auth.list_keys().await?,
-    }))
+    state
+        .auth
+        .retire_keys_of_removed_hosts(&state.hosts, None)
+        .await?;
+    let removed = state.auth.keys_of_removed_hosts().await?;
+    let mut items = state.auth.list_keys().await?;
+    for key in &mut items {
+        key.host_unavailable = removed.contains(&key.id);
+    }
+    Ok(Json(KeyList { items }))
 }
 
 #[derive(Deserialize)]
@@ -595,18 +601,11 @@ async fn create_key(
     body: Result<Json<KeyInput>, JsonRejection>,
 ) -> Result<(StatusCode, Json<KeyCreated>), Problem> {
     let input = json_payload(body)?;
-    let host = if let Some(raw) = input.host {
-        let host = normalize_host(&raw).ok_or_else(|| Problem::invalid("invalid_host"))?;
-        let domain = domains::lookup(&state.pool, &state.hosts, &host, state.config.local_port)
-            .await
-            .map_err(|_| Problem::unavailable())?;
-        if domain.is_none() {
-            return Err(Problem::invalid("invalid_host"));
-        }
-        Some(host)
-    } else {
-        None
-    };
+    // The host must be configured when the key is written; the insert transaction checks it.
+    let host = input
+        .host
+        .map(|raw| normalize_host(&raw).ok_or_else(|| Problem::invalid("invalid_host")))
+        .transpose()?;
     let issued = match state
         .auth
         .create_key_for_session(
@@ -616,6 +615,7 @@ async fn create_key(
             input.scopes,
             host,
             input.expires_at,
+            &state.hosts,
         )
         .await
     {
@@ -702,6 +702,7 @@ impl From<AuthError> for Problem {
         match error {
             AuthError::Invalid => Self::invalid("invalid_auth_input"),
             AuthError::InvalidExpiry => Self::invalid("invalid_expiration"),
+            AuthError::InvalidHost => Self::invalid("invalid_host"),
             AuthError::Unauthorized => Self::unauthorized(),
             AuthError::IncorrectPassword => Self(StatusCode::FORBIDDEN, "invalid_current_password"),
             AuthError::PasswordUnchanged => Self::invalid("password_unchanged"),
