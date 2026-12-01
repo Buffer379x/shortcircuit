@@ -9021,7 +9021,8 @@
       "localSession": {
         "type": "apiKey",
         "in": "cookie",
-        "name": "shortcircuit_session"
+        "name": "shortcircuit_session_<port>",
+        "description": "The loopback HTTP session cookie. Its name ends with the admin port, for example shortcircuit_session_8081."
       },
       "csrf": {
         "type": "apiKey",

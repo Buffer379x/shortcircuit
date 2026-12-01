@@ -18,6 +18,8 @@ use crate::{
 use super::{AppState, Problem};
 
 const HTTPS_SESSION_COOKIE: &str = "__Host-shortcircuit_session";
+/// Loopback HTTP origins add the admin port, because browsers share cookies across the ports of
+/// one host, so two local instances would otherwise overwrite each other's session.
 const HTTP_SESSION_COOKIE: &str = "shortcircuit_session";
 const CSRF_HEADER: &str = "x-csrf-token";
 const LOGIN_PATH: &str = "/api/v1/auth/login";
@@ -35,6 +37,7 @@ pub struct AdminConfig {
     port: u16,
     default_port: u16,
     secure: bool,
+    cookie_name: String,
     pub(super) local_port: u16,
     pub(super) shortcode_length: usize,
     proxies: TrustedProxies,
@@ -64,12 +67,19 @@ impl AdminConfig {
             .and_then(normalize_host)
             .ok_or("invalid admin host")?;
         let default_port = if secure { 443 } else { 80 };
+        let port = url.port().unwrap_or(default_port);
+        let cookie_name = if secure {
+            HTTPS_SESSION_COOKIE.to_owned()
+        } else {
+            format!("{HTTP_SESSION_COOKIE}_{port}")
+        };
         Ok(Self {
             origin: url.origin().ascii_serialization(),
             host,
-            port: url.port().unwrap_or(default_port),
+            port,
             default_port,
             secure,
+            cookie_name,
             local_port,
             shortcode_length: DEFAULT_SHORTCODE_LENGTH,
             proxies: TrustedProxies::default(),
@@ -108,12 +118,8 @@ impl AdminConfig {
         Ok(self)
     }
 
-    fn cookie_name(&self) -> &'static str {
-        if self.secure {
-            HTTPS_SESSION_COOKIE
-        } else {
-            HTTP_SESSION_COOKIE
-        }
+    fn cookie_name(&self) -> &str {
+        &self.cookie_name
     }
 
     pub(super) fn cookie(&self, token: &str, ttl: u32) -> HeaderValue {

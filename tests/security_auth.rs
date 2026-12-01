@@ -1381,3 +1381,65 @@ async fn the_policy_simulator_needs_the_read_scope() {
     .await;
     assert_eq!(create.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn loopback_sessions_use_a_cookie_per_admin_port() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = open_database(&temp.path().join("loopback.db"))
+        .await
+        .unwrap();
+    let router = |origin: &str| {
+        admin_router_with(
+            pool.clone(),
+            PublicHosts::parse("localhost").unwrap(),
+            AdminConfig::new(origin, 8080).unwrap(),
+            AdminServices::default(),
+        )
+    };
+    let token = Auth::new(pool.clone())
+        .issue_bootstrap(BootstrapKind::Setup)
+        .await
+        .unwrap();
+    let first = router("http://localhost:8081");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/setup")
+        .header(header::HOST, "localhost:8081")
+        .header("origin", "http://localhost:8081")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"token": token, "username": "Owner", "password": PASSWORD}).to_string(),
+        ))
+        .unwrap();
+    let created = first.clone().oneshot(request).await.unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let cookie = created.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(cookie.starts_with("shortcircuit_session_8081="), "{cookie}");
+    assert!(!cookie.contains("Secure"));
+    let pair = cookie.split(';').next().unwrap().to_owned();
+    let status = |router: Router, host: &'static str, cookie: String| async move {
+        let request = Request::builder()
+            .uri("/api/v1/auth/session")
+            .header(header::HOST, host)
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap();
+        body(router.oneshot(request).await.unwrap()).await["user"].is_object()
+    };
+    assert!(status(first.clone(), "localhost:8081", pair.clone()).await);
+    // A second loopback instance on another port ignores the first one's session cookie.
+    assert!(
+        !status(
+            router("http://localhost:9081"),
+            "localhost:9081",
+            pair.clone()
+        )
+        .await
+    );
+    // The unscoped name from earlier releases is not accepted.
+    let legacy = pair.replacen("shortcircuit_session_8081=", "shortcircuit_session=", 1);
+    assert!(!status(first, "localhost:8081", legacy).await);
+}
