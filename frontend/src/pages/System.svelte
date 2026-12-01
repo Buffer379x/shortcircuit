@@ -101,7 +101,26 @@
     };
     /** Effective operational settings and their sources. */
     operations_settings?: OperationsSettings;
+    /** Heartbeats of the supervised background jobs, on the full server. */
+    background_jobs?: JobStatus[];
   }
+
+  type JobState = 'running' | 'waiting' | 'restarting' | 'stale' | 'stopped';
+  interface JobStatus {
+    name: string; state: JobState;
+    last_started_at: number | null; last_finished_at: number | null; next_run_at: number | null;
+    last_error: 'panicked' | 'failed' | null; last_error_at: number | null; restarts: number;
+  }
+  const jobNames: Record<string, keyof Messages> = {
+    analytics_writer: 'admJobAnalytics', retention: 'admRetention', storage_check: 'admJobStorage', sampler: 'admCpuSample',
+    monitor: 'opsHealth', notifications: 'opsNotifications', titles: 'opsTitles', backups: 'opsBackups',
+  };
+  const jobStates: Record<JobState, [StateView['tone'], IconName, keyof Messages]> = {
+    running: ['info', 'loader-circle', 'admJobRunning'], waiting: ['success', 'circle-check', 'admJobWaiting'],
+    restarting: ['warning', 'rotate-ccw', 'admJobRestarting'], stale: ['error', 'triangle-alert', 'admJobStale'],
+    stopped: ['muted', 'circle-pause', 'admJobStopped'],
+  };
+  const jobErrors: Record<NonNullable<JobStatus['last_error']>, keyof Messages> = { panicked: 'admJobPanicked', failed: 'admJobFailed' };
 
   const sourceLabels: Record<SettingSource, keyof Messages> = { saved: 'opsSourceSaved', container: 'opsSourceContainer', default: 'opsSourceDefault' };
   /** ` · Saved here` and so on, after an effective value. */
@@ -503,11 +522,11 @@
     if (tab === 'status') void loadDiagnostics();
     else if (tab === 'backups') { void loadDiagnostics(); void loadStored(); }
     else if (tab === 'notifications') void loadNotifications();
-    else if (tab === 'jobs') void loadLookups();
+    else if (tab === 'jobs') { void loadDiagnostics(); void loadLookups(); }
     else void loadAudit();
   }
   const refreshBusy = $derived(
-    tab === 'notifications' ? notificationsLoading : tab === 'jobs' ? lookupsLoading : tab === 'audit' ? auditLoading
+    tab === 'notifications' ? notificationsLoading : tab === 'jobs' ? refreshing || lookupsLoading : tab === 'audit' ? auditLoading
       : tab === 'backups' ? refreshing || storedLoading : refreshing,
   );
 
@@ -526,6 +545,10 @@
       : null,
   );
 </script>
+
+{#snippet jobTime(value: number | null, fallback: keyof Messages)}
+  {#if value === null}{tr(fallback)}{:else}<time datetime={new Date(value * 1000).toISOString()}>{stamp(value)}</time>{/if}
+{/snippet}
 
 {#snippet failure(message: string, retry: () => void)}
   <div class="notice" data-tone="error" role="alert"><Icon name="circle-alert" /><div><p>{message}</p></div><button class="btn" data-size="sm" onclick={retry}>{tr('tryAgain')}</button></div>
@@ -799,6 +822,47 @@
         <p class="muted" role="status">{tr('loadingPage')}</p>
       {/if}
     {:else if tab === 'jobs'}
+      {#if diagnosticsError}{@render failure(errorMessage(diagnosticsError), loadDiagnostics)}{/if}
+      {#if diagnostics?.background_jobs}
+        {@const jobs = diagnostics.background_jobs}
+        {#if jobs.some((job) => job.state === 'stale')}
+          <div class="notice" data-tone="warning" role="alert"><Icon name="triangle-alert" /><div><b>{tr('admJobStaleTitle')}</b><p>{tr('admJobStaleHint')}</p></div></div>
+        {/if}
+        <section class="panel" aria-labelledby="sys-job-status">
+          <header class="panel-head">
+            <div class="panel-title"><h2 id="sys-job-status">{tr('admJobStatus')}</h2><p>{tr('admJobStatusHint')}</p></div>
+          </header>
+          <div class="table-wrap">
+            <table class="table" data-density="compact">
+              <thead>
+                <tr>
+                  <th scope="col">{tr('admJob')}</th><th scope="col">{tr('admJobState')}</th><th scope="col">{tr('admJobStarted')}</th>
+                  <th scope="col">{tr('admJobFinished')}</th><th scope="col">{tr('admJobNextRun')}</th><th scope="col">{tr('admJobLastError')}</th>
+                  <th scope="col" class="r">{tr('admJobRestarts')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each jobs as job (job.name)}
+                  {@const [tone, icon, label] = jobStates[job.state] ?? ['muted', 'circle-help', 'systemUnknown']}
+                  <tr>
+                    <td>{tr(jobNames[job.name] ?? 'systemUnknown')}</td>
+                    <td><Badge state={view(tone, icon, tr(label))} /></td>
+                    <td class="muted nowrap">{@render jobTime(job.last_started_at, 'admJobNever')}</td>
+                    <td class="muted nowrap">{@render jobTime(job.last_finished_at, job.last_started_at === null ? 'admJobNever' : 'admJobInProgress')}</td>
+                    <td class="muted nowrap">{@render jobTime(job.next_run_at, job.state === 'running' ? 'admJobAfterRun' : 'admJobOnDemand')}</td>
+                    <td class="nowrap">
+                      {#if job.last_error && job.last_error_at !== null}
+                        <div class="delivery"><span>{tr(jobErrors[job.last_error])}</span><span class="muted xs"><time datetime={new Date(job.last_error_at * 1000).toISOString()}>{stamp(job.last_error_at)}</time></span></div>
+                      {:else}<span class="muted">{tr('admJobNoError')}</span>{/if}
+                    </td>
+                    <td class="r num">{num(job.restarts)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      {/if}
       {#if lookupsError}{@render failure(tr(lookupsError), loadLookups)}{/if}
       {#if lookups}
         <section class="panel" aria-labelledby="sys-lookups">
