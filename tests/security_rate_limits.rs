@@ -811,6 +811,23 @@ async fn neighbors_cannot_use_up_the_reserve_of_a_known_client() {
     // The owner signed in from this address before, so it is known.
     let owner = "198.51.100.210:40000";
     assert_eq!(app.login(PASSWORD, owner).await, StatusCode::OK);
+    // The checks below must fit in one 60 s window. A cheap hash keeps the 70 refused attempts
+    // fast in debug builds and under load; the limiter does not depend on the hash cost.
+    use argon2::PasswordHasher as _;
+    let cheap = argon2::Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        argon2::Params::new(1024, 1, 1, None).unwrap(),
+    )
+    .hash_password_with_salt(PASSWORD.as_bytes(), &[7; 16])
+    .unwrap()
+    .to_string();
+    sqlx::query("UPDATE admin_accounts SET password_hash = ?")
+        .bind(&cheap)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
     // Eight networks with eight failures each fill the ceiling of 60.
     for client in 1..=8 {
         let peer = format!("203.0.{client}.1:40000");
@@ -845,6 +862,8 @@ async fn neighbors_cannot_use_up_the_reserve_of_a_known_client() {
         app.login(PASSWORD, owner).await,
         StatusCode::TOO_MANY_REQUESTS
     );
+    // Everything above ran in one window, so no assertion saw a fresh budget.
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
 }
 
 #[tokio::test]
