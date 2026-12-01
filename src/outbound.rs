@@ -4,9 +4,10 @@
 //! through one shared `Fetcher`. It validates every URL and every redirect hop, resolves names
 //! through a bounded lookup pool, pins each connection to the validated addresses with
 //! `resolve_to_addrs` and a resolver that refuses every other name, and bounds concurrency
-//! across all jobs and per destination host. Refusals that depend on the network, such as a
-//! name that resolves to a private address or does not resolve, are reported as one `blocked`
-//! failure; the detailed reason is written only to the server log.
+//! across all jobs and per destination host. A name that resolves to a refused address and a
+//! name that does not resolve are both reported as `blocked`; the detailed reason is written
+//! only to the server log. Internally they stay apart, so health checks can still report a
+//! destination whose name no longer resolves.
 
 use std::{
     collections::HashMap,
@@ -107,9 +108,13 @@ impl From<Failure> for ImageFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Failure {
-    /// Refused by the address policy, or the name did not resolve. Both look the same from
-    /// outside, so a result cannot tell which internal names exist.
+    /// Refused by the address policy.
     Blocked,
+    /// The name did not resolve, or its answer was empty or too large. Reported as `blocked`
+    /// like a refusal, so a failure code cannot tell which internal names exist. Only health
+    /// checks treat it differently: a destination that no longer resolves is a broken link.
+    #[serde(rename = "blocked")]
+    Unresolved,
     Busy,
     Timeout,
     Connection,
@@ -121,10 +126,14 @@ pub(crate) enum Failure {
 }
 
 /// Records why a destination was refused in the server log, without the destination, and
-/// returns the failure that administrators see.
+/// returns the failure for it.
 fn refused(reason: &'static str) -> Failure {
     tracing::info!(reason, "outbound destination refused");
-    Failure::Blocked
+    if reason.starts_with("dns_") && reason != "dns_port" {
+        Failure::Unresolved
+    } else {
+        Failure::Blocked
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -1792,42 +1801,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unresolvable_and_private_names_report_the_same_failure() {
+    async fn unresolvable_and_private_names_report_the_same_failure_code() {
         let failing = Resolver::new(
             MAX_LOOKUPS,
             Arc::new(|_: &str, _: u16| Err(io::Error::other("no such name"))),
         );
+        let many: Vec<String> = (1..=17).map(|host| format!("1.1.1.{host}:80")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let policy = Compiled::permissive();
-        for resolver in [
-            failing,
-            answering(&[]),
-            answering(&["10.0.0.5:80"]),
-            answering(&["127.0.0.1:80"]),
+        for (resolver, expected) in [
+            (failing, Failure::Unresolved),
+            (answering(&[]), Failure::Unresolved),
+            (answering(&many), Failure::Unresolved),
+            (answering(&["10.0.0.5:80"]), Failure::Blocked),
+            (answering(&["127.0.0.1:80"]), Failure::Blocked),
         ] {
             let fetcher = Fetcher::with_resolver(DenyList::default(), resolver);
             assert_eq!(
                 fetcher.probe("http://intranet.example/", None).await.err(),
-                Some(Failure::Blocked)
+                Some(expected)
             );
             assert_eq!(
                 fetcher
                     .fetch_page("http://intranet.example/", false, &policy)
                     .await
                     .err(),
-                Some(Failure::Blocked)
+                Some(expected)
             );
         }
-        let many: Vec<String> = (1..=17).map(|host| format!("1.1.1.{host}:80")).collect();
-        let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        let fetcher = Fetcher::with_resolver(DenyList::default(), answering(&many));
-        assert_eq!(
-            fetcher.probe("http://many.example/", None).await.err(),
-            Some(Failure::Blocked)
-        );
-        assert_eq!(
-            serde_json::to_value(Failure::Blocked).unwrap(),
-            serde_json::json!("blocked")
-        );
+        // Administrators see one code for both.
+        for failure in [Failure::Blocked, Failure::Unresolved] {
+            assert_eq!(
+                serde_json::to_value(failure).unwrap(),
+                serde_json::json!("blocked")
+            );
+            assert_eq!(crate::previews::failure_code(failure), "blocked");
+        }
     }
 
     #[tokio::test]

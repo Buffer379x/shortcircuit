@@ -452,7 +452,7 @@ pub(crate) enum Outcome {
 
 pub(crate) fn failure_code(failure: Failure) -> &'static str {
     match failure {
-        Failure::Blocked => "blocked",
+        Failure::Blocked | Failure::Unresolved => "blocked",
         Failure::Busy => "busy",
         Failure::Timeout => "timeout",
         Failure::Connection => "connection",

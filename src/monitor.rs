@@ -382,7 +382,9 @@ fn classify(
         },
         Err(error) => {
             let code = match error {
-                Failure::Blocked => "blocked",
+                // One code for both, so the failure field cannot tell which internal names
+                // exist.
+                Failure::Blocked | Failure::Unresolved => "blocked",
                 Failure::Busy => "busy",
                 Failure::Timeout => "timeout",
                 Failure::Connection => "connection",
@@ -390,8 +392,9 @@ fn classify(
                 Failure::NotHtml => "protocol",
                 Failure::Policy => "policy",
             };
-            // A refused or unresolvable name, a busy fetcher, and the destination policy say
-            // nothing about the destination's health.
+            // A refused address, a busy fetcher, and the destination policy say nothing about
+            // the destination's health. A name that no longer resolves does: it counts like
+            // other failures, so a dead domain turns `warning`, then `unreachable`.
             let status = match error {
                 Failure::Blocked | Failure::Busy | Failure::Policy => "unknown",
                 _ if failures >= 2 => "unreachable",
@@ -465,6 +468,15 @@ mod tests {
         assert_eq!(classify(&response(429, 0), 4).0, "warning");
         assert_eq!(classify(&response(200, 1), 4), ("redirected", 0, None));
         assert_eq!(classify(&Err(Failure::Blocked), 2).0, "unknown");
+        assert_eq!(
+            classify(&Err(Failure::Unresolved), 0),
+            ("warning", 1, Some("blocked"))
+        );
+        assert_eq!(
+            classify(&Err(Failure::Unresolved), 1),
+            ("unreachable", 2, Some("blocked"))
+        );
+        assert!(changed_health("warning", "unreachable"));
         assert_eq!(classify(&Err(Failure::Timeout), 1).0, "unreachable");
         assert!(changed_health("warning", "broken"));
         assert!(!changed_health("broken", "broken"));

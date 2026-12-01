@@ -265,11 +265,11 @@ fn the_deny_list_and_connector_ranges_are_checked_at_startup() {
 #[tokio::test]
 async fn refused_and_unresolvable_names_share_one_failure_code() {
     let app = App::start(&[("MONITOR_ENABLED", "true")]).await;
+    // A refused address says nothing about the destination's health.
     for (slug, target) in [
         ("private", "http://10.0.0.1/"),
         ("loopback", "http://127.0.0.1/"),
         ("local", "http://printer.local/"),
-        ("missing", "http://name-that-does-not-exist.invalid/"),
     ] {
         let id = app.link(slug, target).await;
         assert_eq!(
@@ -278,6 +278,15 @@ async fn refused_and_unresolvable_names_share_one_failure_code() {
             "{target}"
         );
     }
+    // A name that does not resolve reports the same failure code, but it still counts as a
+    // failed check, so dead domains are found.
+    let id = app
+        .link("missing", "http://name-that-does-not-exist.invalid/")
+        .await;
+    assert_eq!(
+        app.check(id).await,
+        ("warning".to_owned(), Some("blocked".to_owned()))
+    );
 }
 
 #[tokio::test]

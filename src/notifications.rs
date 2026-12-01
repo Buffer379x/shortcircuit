@@ -680,7 +680,7 @@ fn backoff(attempts: i64, id: i64) -> i64 {
 fn failure_code(failure: Failure) -> &'static str {
     match failure {
         // Webhooks have no destination policy, so `Policy` cannot occur here.
-        Failure::Blocked | Failure::Policy => "blocked",
+        Failure::Blocked | Failure::Unresolved | Failure::Policy => "blocked",
         Failure::Busy => "busy",
         Failure::Timeout => "timeout",
         Failure::Connection => "connection",
