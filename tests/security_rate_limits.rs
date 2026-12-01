@@ -323,6 +323,8 @@ async fn authenticated_requests_have_a_budget_per_session() {
 struct Public {
     _directory: tempfile::TempDir,
     router: Router,
+    /// The admin listener of the same installation.
+    admin: Router,
 }
 
 async fn public(controls: PublicControls, slugs: &[&str]) -> Public {
@@ -365,6 +367,7 @@ async fn public(controls: PublicControls, slugs: &[&str]) -> Public {
     Public {
         _directory: directory,
         router: public_router_with_controls(pool, hosts, 8080, None, controls),
+        admin,
     }
 }
 
@@ -447,6 +450,98 @@ async fn eight_clients_cannot_lock_every_protected_link() {
             .await;
         assert_eq!(unlocked.status(), StatusCode::SEE_OTHER, "{slug}");
     }
+}
+
+#[tokio::test]
+async fn a_link_password_earns_no_known_reserve_for_other_links_or_the_admin() {
+    let fillers = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"];
+    let slugs: Vec<&str> = ["alpha", "beta"].into_iter().chain(fillers).collect();
+    let app = public(PublicControls::default(), &slugs).await;
+    // Ten addresses of one network know the shared password of `alpha`.
+    let visitors: Vec<String> = (10..20)
+        .map(|host| format!("198.51.100.{host}:1"))
+        .collect();
+    let alpha = app.challenge("alpha").await;
+    for visitor in &visitors {
+        let unlocked = app
+            .attempt("alpha", &alpha, LINK_PASSWORD, visitor, None)
+            .await;
+        assert_eq!(unlocked.status(), StatusCode::SEE_OTHER);
+    }
+    // Eight networks fill the process-wide ceiling of 60 with failures on other links. Signed
+    // form values expire after five minutes, so each phase fetches its own.
+    let mut challenges = std::collections::HashMap::new();
+    for slug in fillers {
+        challenges.insert(slug, app.challenge(slug).await);
+    }
+    let mut failed = 0;
+    for client in 0..8 {
+        let peer = format!("203.0.{client}.1:1");
+        for slug in fillers {
+            let wrong = app
+                .attempt(slug, &challenges[slug], "wrong-password-1", &peer, None)
+                .await;
+            if wrong.status() == StatusCode::FORBIDDEN {
+                failed += 1;
+            }
+        }
+    }
+    assert!(failed >= 60, "{failed}");
+    // On `beta` they are unknown clients: their network gets the two reserve attempts that
+    // any network gets, not the eight of the pool of known clients.
+    let beta = app.challenge("beta").await;
+    let mut admitted = 0;
+    for visitor in &visitors {
+        let response = app
+            .attempt("beta", &beta, "wrong-password-1", visitor, None)
+            .await;
+        if response.status() == StatusCode::FORBIDDEN {
+            admitted += 1;
+        } else {
+            assert!(limited(&response));
+        }
+    }
+    assert_eq!(admitted, 2);
+
+    // The admin sign-in limiter has its own list: the link password made nobody known there.
+    let mut failed = 0;
+    for client in 1..=8 {
+        let peer = format!("192.0.{client}.1:40000");
+        for _ in 0..8 {
+            let wrong = send(
+                &app.admin,
+                Method::POST,
+                "/api/v1/auth/login",
+                &[("origin", ORIGIN)],
+                Some(json!({"username": "Owner", "password": "wrong-password-1"})),
+                &peer,
+            )
+            .await;
+            if wrong.status() == StatusCode::UNAUTHORIZED {
+                failed += 1;
+            }
+        }
+    }
+    assert!(failed >= 60, "{failed}");
+    let mut admitted = 0;
+    for visitor in &visitors {
+        let peer = visitor.replace(":1", ":40000");
+        let response = send(
+            &app.admin,
+            Method::POST,
+            "/api/v1/auth/login",
+            &[("origin", ORIGIN)],
+            Some(json!({"username": "Owner", "password": "wrong-password-1"})),
+            &peer,
+        )
+        .await;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            admitted += 1;
+        } else {
+            assert!(limited(&response));
+        }
+    }
+    assert_eq!(admitted, 2);
 }
 
 #[tokio::test]

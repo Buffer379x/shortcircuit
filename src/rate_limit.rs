@@ -29,8 +29,10 @@ const MAX_TRACKED_NETWORKS: usize = 4_096;
 /// until the window ends.
 const MAX_TRACKED_SCOPES: usize = 4_096;
 /// Client keys with a recent correct password or token, per limiter. Only a successful
-/// verification adds one, so a flood cannot fill the list; when it is full, the oldest entry
-/// gives way.
+/// verification adds one, so a flood without a password cannot fill the list; when it is full,
+/// the oldest entry gives way. Each limiter keeps its own list, so a protected-link password,
+/// which visitors share by design, never makes a client known to the admin sign-in, setup, or
+/// recovery limiters.
 const MAX_KNOWN_CLIENTS: usize = 1_024;
 /// How long a successful verification marks its client key as known.
 pub(crate) const KNOWN_CLIENT_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -408,8 +410,10 @@ pub(crate) struct AttemptLimiter {
     scoped: Option<RateLimit>,
     reserve: Reserve,
     window: Mutex<Window>,
-    /// Client keys with a recent successful verification, by scope (`None` for the process).
-    /// The list outlives windows and is kept in memory only.
+    /// Client keys with a recent successful verification, by scope (`None` for unscoped
+    /// verifications such as sign-in). A scoped success adds only its scope, so the password of
+    /// one protected link earns no known-client reserve against another. The list outlives
+    /// windows and is kept in memory only.
     known: Mutex<HashMap<(Option<i64>, ClientKey), Instant>>,
 }
 
@@ -484,8 +488,8 @@ pub(crate) struct Attempt<'a> {
 
 impl Attempt<'_> {
     /// Releases the attempt after a correct password or token and marks the client key as
-    /// known for the process and the scope. Returns whether the key was already known for the
-    /// process, as a sign-in notification needs to tell.
+    /// known: for the scope of a scoped attempt, otherwise for the limiter. Returns whether the
+    /// key was already known there, as a sign-in notification needs to tell.
     pub(crate) fn succeed(self) -> bool {
         let known = self.limiter.mark_known(self.client, self.scope_id());
         self.release();
@@ -705,7 +709,8 @@ impl AttemptLimiter {
         })
     }
 
-    /// Records a successful verification and returns whether the key was known for the process.
+    /// Records a successful verification for its scope, or for the limiter without one, and
+    /// returns whether the key was already known there.
     fn mark_known(&self, key: ClientKey, scope: Option<i64>) -> bool {
         if !matches!(key, ClientKey::Address(_)) {
             return false;
@@ -714,29 +719,30 @@ impl AttemptLimiter {
             return false;
         };
         let now = Instant::now();
+        let entry = (scope, key);
         let was_known = known
-            .get(&(None, key))
+            .get(&entry)
             .is_some_and(|since| since.elapsed() < KNOWN_CLIENT_LIFETIME);
-        for entry in std::iter::once((None, key)).chain(scope.map(|scope| (Some(scope), key))) {
-            if !known.contains_key(&entry) && known.len() >= MAX_KNOWN_CLIENTS {
-                known.retain(|_, since| since.elapsed() < KNOWN_CLIENT_LIFETIME);
-                if known.len() >= MAX_KNOWN_CLIENTS
-                    && let Some(oldest) = known
-                        .iter()
-                        .min_by_key(|(_, since)| **since)
-                        .map(|(entry, _)| *entry)
-                {
-                    known.remove(&oldest);
-                }
+        if !known.contains_key(&entry) && known.len() >= MAX_KNOWN_CLIENTS {
+            known.retain(|_, since| since.elapsed() < KNOWN_CLIENT_LIFETIME);
+            if known.len() >= MAX_KNOWN_CLIENTS
+                && let Some(oldest) = known
+                    .iter()
+                    .min_by_key(|(_, since)| **since)
+                    .map(|(entry, _)| *entry)
+            {
+                known.remove(&oldest);
             }
-            known.insert(entry, now);
         }
+        known.insert(entry, now);
         was_known
     }
 
     fn check(&self, key: ClientKey, scope: Option<i64>) -> Result<Attempt<'_>, StatusCode> {
-        let known_process = self.is_known(key, None);
-        let known_scope = scope.is_some_and(|scope| self.is_known(key, Some(scope)));
+        // A scoped attempt draws on the known-client pools, of the process ceiling and of its
+        // scope, only after a success for that same scope.
+        let known_scope = self.is_known(key, scope);
+        let known_process = known_scope;
         let client = key;
         let mut window = self
             .window
@@ -1301,6 +1307,49 @@ mod tests {
     }
 
     #[test]
+    fn one_link_password_earns_no_known_reserve_for_other_links() {
+        let limiter = AttemptLimiter::with_scope_limit(
+            "test",
+            RateLimit::PASSWORD_DEFAULT,
+            RateLimit::PASSWORD_LINK_DEFAULT,
+        )
+        .with_reserve(Reserve::VERIFICATION);
+        // Twenty addresses of one network know the shared password of link 1.
+        let visitors: Vec<_> = (10..30)
+            .map(|host| key(&format!("198.51.100.{host}")))
+            .collect();
+        for visitor in &visitors {
+            limiter.begin_scoped(*visitor, 1).unwrap().succeed();
+        }
+        // Failures on links 10 to 17 fill the process ceiling.
+        for client in 0..8 {
+            for link in 10..18 {
+                let _ = fail_scoped(&limiter, spread(client), link);
+            }
+        }
+        assert_eq!(
+            limiter.window.lock().unwrap().process.charged,
+            RateLimit::PASSWORD_DEFAULT.global()
+        );
+        // Against link 2 they are unknown clients: two reserve attempts for their network.
+        let admitted = visitors
+            .iter()
+            .filter(|visitor| fail_scoped(&limiter, **visitor, 2).is_ok())
+            .count();
+        assert_eq!(admitted, 2);
+        let window = limiter.window.lock().unwrap();
+        assert_eq!(window.process.known_reserved, 0);
+        drop(window);
+        // Against link 1, whose password they know, the pool of known clients still applies.
+        let admitted = visitors
+            .iter()
+            .filter(|visitor| fail_scoped(&limiter, **visitor, 1).is_ok())
+            .count();
+        assert_eq!(admitted, 8);
+        assert_eq!(limiter.window.lock().unwrap().process.known_reserved, 8);
+    }
+
+    #[test]
     fn known_clients_keep_their_own_key_when_the_map_is_full_and_the_list_is_bounded() {
         let limiter = AttemptLimiter::per_client("test", 2);
         let owner = key("198.51.100.210");
@@ -1336,14 +1385,15 @@ mod tests {
             ))),
             None
         ));
-        // A scoped success makes the client known for the process and that scope only.
+        // A scoped success makes the client known for that scope only.
         let scoped = AttemptLimiter::with_scope_limit(
             "test",
             RateLimit::new(8, 60).unwrap(),
             RateLimit::new(5, 30).unwrap(),
         );
-        scoped.begin_scoped(owner, 7).unwrap().succeed();
-        assert!(scoped.is_known(owner, None));
+        assert!(!scoped.begin_scoped(owner, 7).unwrap().succeed());
+        assert!(scoped.begin_scoped(owner, 7).unwrap().succeed());
+        assert!(!scoped.is_known(owner, None));
         assert!(scoped.is_known(owner, Some(7)));
         assert!(!scoped.is_known(owner, Some(8)));
     }
