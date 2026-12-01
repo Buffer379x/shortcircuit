@@ -307,12 +307,91 @@ pub fn data_lock(database: &Path, exclusive: bool) -> io::Result<File> {
     Ok(lock)
 }
 
+/// Where interrupted work can leave private staging directories: `.restore-<nonce>` beside the
+/// database from uploads and restores, and `.snapshot-<nonce>` in the backup directories from
+/// backups, downloads, and status updates.
+fn staging_locations(database: &Path) -> [(PathBuf, &'static str); 4] {
+    let backups = database.with_file_name("backups");
+    [
+        (parent(database).to_owned(), ".restore-"),
+        (backups.join("scheduled"), ".snapshot-"),
+        (backups.join("pre-upgrade"), ".snapshot-"),
+        (backups, ".snapshot-"),
+    ]
+}
+
+/// Whether `name` is a staging directory name that only this code creates: the prefix followed
+/// by a 128-bit nonce in 32 lowercase hex digits.
+fn staging_name(name: &std::ffi::OsStr, prefix: &str) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(prefix))
+        .is_some_and(|nonce| {
+            nonce.len() == 32
+                && nonce
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Removes the private staging directories that an interrupted upload, restore, or backup left
+/// behind, with the snapshot copies and hard links to the database inside them. Call it only
+/// while holding the exclusive data lock: every process that stages holds the data lock, so no
+/// directory can still be in use. Symbolic links and other names are left alone. Each removal
+/// is logged with its random name, which carries no data.
+pub(crate) fn remove_stale_staging(database: &Path) -> usize {
+    let mut removed = 0;
+    for (directory, prefix) in staging_locations(database) {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                tracing::warn!(
+                    reason_code = io_code(&error),
+                    "could not inspect a directory for interrupted staging"
+                );
+                continue;
+            }
+        };
+        let mut changed = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !staging_name(&name, prefix) || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => {
+                    changed = true;
+                    removed += 1;
+                    tracing::info!(
+                        name = %name.to_string_lossy(),
+                        "removed a staging directory that an interrupted upload, restore, or backup left behind"
+                    );
+                }
+                Err(error) => tracing::warn!(
+                    name = %name.to_string_lossy(),
+                    reason_code = io_code(&error),
+                    "could not remove an interrupted staging directory"
+                ),
+            }
+        }
+        if changed
+            && File::open(&directory)
+                .and_then(|handle| handle.sync_all())
+                .is_err()
+        {
+            tracing::warn!("could not sync a directory after removing interrupted staging");
+        }
+    }
+    removed
+}
+
 /// Restore a snapshot while the ShortCircuit server is stopped.
 pub async fn restore_snapshot(
     database: &Path,
     source: &Path,
 ) -> Result<RestoreOutcome, RestoreError> {
     let lock = Arc::new(data_lock(database, true)?);
+    remove_stale_staging(database);
     if pending::has_pending_work(database)? {
         return Err(invalid_input(
             "a browser restore is pending; start ShortCircuit to process it or discard it in the admin interface",
