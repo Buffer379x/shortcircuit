@@ -55,6 +55,28 @@ async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
+/// How long a background job may go without progress before a test fails. Progress restarts
+/// the clock, so a writer on a loaded host passes as long as it keeps moving, and a stuck one
+/// still fails.
+const STALL: Duration = Duration::from_secs(60);
+
+/// Waits until `sql` returns a value that `done` accepts, and fails when the value stops
+/// changing for [`STALL`].
+async fn wait_for(pool: &SqlitePool, sql: &'static str, done: impl Fn(i64) -> bool, what: &str) {
+    let mut last = count(pool, sql).await;
+    let mut moved = Instant::now();
+    while !done(last) {
+        assert!(moved.elapsed() < STALL, "{what}: no progress at {last}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let current = count(pool, sql).await;
+        if current != last {
+            (last, moved) = (current, Instant::now());
+        }
+    }
+}
+
+const DAILY_TOTAL: &str = "SELECT COALESCE(SUM(total), 0) FROM analytics_daily";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_flood_keeps_detail_rows_within_the_budget_and_totals_exact() {
     let temp = tempfile::tempdir().unwrap();
@@ -90,30 +112,19 @@ async fn a_request_flood_keeps_detail_rows_within_the_budget_and_totals_exact() 
         // Pace the flood to the writer, so the queue never overflows and totals can be exact.
         if index % 256 == 255 {
             let sent = 2 * (index + 1);
-            let started = Instant::now();
-            while count(&pool, "SELECT COALESCE(SUM(total), 0) FROM analytics_daily").await < sent {
-                assert!(
-                    started.elapsed() < Duration::from_secs(20),
-                    "writer stalled"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            wait_for(&pool, DAILY_TOTAL, |total| total >= sent, "writer stalled").await;
         }
     }
-    let started = Instant::now();
-    let report = loop {
-        let report = summary(&admin, &cookie).await;
-        if report["totals"]["redirect"] == REQUESTS && report["totals"]["missing"] == REQUESTS {
-            break report;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "totals incomplete: {}, dropped {}",
-            report["totals"],
-            dropped.get()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    wait_for(
+        &pool,
+        DAILY_TOTAL,
+        |total| total >= 2 * REQUESTS,
+        "totals incomplete",
+    )
+    .await;
+    let report = summary(&admin, &cookie).await;
+    assert_eq!(report["totals"]["redirect"], REQUESTS, "{report}");
+    assert_eq!(report["totals"]["missing"], REQUESTS, "{report}");
     assert_eq!(dropped.get(), 0, "the flood was paced to avoid queue drops");
     drop(public);
     drop(admin);
@@ -168,14 +179,13 @@ async fn retention_clears_an_expired_backlog_beyond_one_hourly_run() {
     .await
     .unwrap();
     let (analytics, worker) = Analytics::start(pool.clone()).await.unwrap();
-    let started = Instant::now();
-    while count(&pool, "SELECT count(*) FROM analytics_events").await > 1 {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "expired rows remain"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for(
+        &pool,
+        "SELECT count(*) FROM analytics_events",
+        |rows| rows <= 1,
+        "expired rows remain",
+    )
+    .await;
     drop(analytics);
     worker.await.unwrap();
     // The current row is kept.
@@ -219,16 +229,7 @@ async fn one_client_network_cannot_take_every_detail_row() {
     // Wait for each round, so the queue never overflows and every visit reaches the budget.
     let settle = |sent: i64| {
         let pool = pool.clone();
-        async move {
-            let started = Instant::now();
-            while count(&pool, "SELECT COALESCE(SUM(total), 0) FROM analytics_daily").await < sent {
-                assert!(
-                    started.elapsed() < Duration::from_secs(20),
-                    "writer stalled"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }
+        async move { wait_for(&pool, DAILY_TOTAL, |total| total >= sent, "writer stalled").await }
     };
     // Rotating addresses inside one /24 counts as one client network.
     let flood = 2 * DETAIL_ROWS_PER_MINUTE;

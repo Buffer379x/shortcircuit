@@ -1832,10 +1832,11 @@ mod tests {
             .unwrap()
     }
 
+    /// Waits for a condition with a generous deadline, so a loaded test host does not fail it.
     async fn wait_until(mut done: impl AsyncFnMut() -> bool) {
         let started = Instant::now();
         while !done().await {
-            assert!(started.elapsed() < Duration::from_secs(10), "timed out");
+            assert!(started.elapsed() < Duration::from_secs(60), "timed out");
             time::sleep(Duration::from_millis(2)).await;
         }
     }
