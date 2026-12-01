@@ -149,16 +149,21 @@ fn asset(kind: &'static str, bytes: &'static [u8]) -> Response {
     ([(header::CONTENT_TYPE, kind)], Bytes::from_static(bytes)).into_response()
 }
 
+/// The Content Security Policy of the admin interface and API.
+pub(super) const ADMIN_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; require-trusted-types-for 'script'; trusted-types svelte-trusted-html shortcircuit-markup";
+
 pub(super) async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     // A response with its own, stricter policy keeps it: the address notice allows only its
     // inline stylesheet by hash and no scripts. The public page preview sets its own policy
     // and `SAMEORIGIN`, so only the admin interface can frame it. `frame-src 'self'` lets the
-    // interface show that preview in a sandboxed frame.
+    // interface show that preview in a sandboxed frame. Trusted Types admit only the policies of
+    // the Svelte runtime and of the bundled static markup, so no other string reaches an HTML,
+    // script, or script URL sink.
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert(HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
+        .or_insert(HeaderValue::from_static(ADMIN_POLICY));
     headers
         .entry(header::X_FRAME_OPTIONS)
         .or_insert(HeaderValue::from_static("DENY"));

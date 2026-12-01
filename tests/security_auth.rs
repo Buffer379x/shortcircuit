@@ -1566,3 +1566,21 @@ async fn admin_responses_keep_other_origins_out() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_admin_policy_requires_trusted_types() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let status = app
+        .call(&owner, Method::GET, "/api/v1/auth/session", None)
+        .await;
+    let policy = status.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    // Only the Svelte runtime's policy and the bundled-markup policy may create HTML.
+    assert!(policy.ends_with(
+        "require-trusted-types-for 'script'; trusted-types svelte-trusted-html shortcircuit-markup"
+    ));
+    assert!(!policy.contains("'allow-duplicates'"));
+}
