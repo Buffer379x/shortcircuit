@@ -52,6 +52,10 @@ const PER_DESTINATION: usize = 2;
 /// outlives its request keeps its slot until the system resolver returns, and new lookups are
 /// refused as `busy` while every slot is taken.
 const MAX_LOOKUPS: usize = 4;
+/// Fetch permits and lookup slots that only webhook deliveries may use, on top of the shared
+/// ones. Health checks, title lookups, and lookups stuck in a slow resolver can fill the shared
+/// pool, but they cannot keep a notification from being sent.
+const DELIVERY_RESERVE: usize = 1;
 const MAX_DENY_NETWORKS: usize = 64;
 /// The connector may only pin ranges inside RFC 1918, RFC 6598 (shared address space), and
 /// unique local IPv6 addresses.
@@ -70,8 +74,10 @@ pub(crate) struct Fetcher(Arc<Shared>);
 
 struct Shared {
     permits: Semaphore,
+    /// `DELIVERY_RESERVE` permits for webhook deliveries.
+    reserved: Semaphore,
     /// Requests in flight per destination host. An entry exists only while a request holds it,
-    /// so the map never has more than `FETCH_PERMITS` entries.
+    /// so the map never has more than `FETCH_PERMITS + DELIVERY_RESERVE` entries.
     destinations: Mutex<HashMap<String, usize>>,
     deny: DenyList,
     resolver: Resolver,
@@ -143,6 +149,15 @@ pub(crate) struct Probe {
     pub(crate) elapsed_ms: u64,
 }
 
+/// Which permits and lookup slots a request may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    /// The pool shared by every job.
+    Shared,
+    /// A webhook delivery: the reserve first, then the shared pool.
+    Delivery,
+}
+
 /// Holds one fetch permit and one slot of a destination host until it is dropped.
 struct Slot<'a> {
     _permit: SemaphorePermit<'a>,
@@ -174,6 +189,7 @@ impl Fetcher {
     fn build(deny: DenyList, resolver: Resolver, reach: Reach) -> Self {
         Self(Arc::new(Shared {
             permits: Semaphore::new(FETCH_PERMITS),
+            reserved: Semaphore::new(DELIVERY_RESERVE),
             destinations: Mutex::new(HashMap::new()),
             deny,
             resolver,
@@ -200,9 +216,38 @@ impl Fetcher {
         Self::build(deny, resolver, Reach::default())
     }
 
-    /// Takes a shared permit and a slot for the URL's host, or reports `busy`.
-    fn slot(&self, url: &Url) -> Result<Slot<'_>, Failure> {
-        let permit = self.0.permits.try_acquire().map_err(|_| Failure::Busy)?;
+    /// Takes every fetch permit, shared and reserved, so each request reports `busy` until the
+    /// permits are dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_permits(&self) -> [SemaphorePermit<'_>; 2] {
+        [
+            self.0
+                .permits
+                .try_acquire_many(FETCH_PERMITS as u32)
+                .unwrap(),
+            self.0
+                .reserved
+                .try_acquire_many(DELIVERY_RESERVE as u32)
+                .unwrap(),
+        ]
+    }
+
+    /// Takes a permit and a slot for the URL's host, or reports `busy`. A delivery that holds a
+    /// reserved permit may exceed the per-destination limit by that permit, so health checks of
+    /// the receiver's host cannot block it either.
+    fn slot(&self, url: &Url, lane: Lane) -> Result<Slot<'_>, Failure> {
+        let reserved = match lane {
+            Lane::Delivery => self.0.reserved.try_acquire().ok(),
+            Lane::Shared => None,
+        };
+        let limit = match reserved {
+            Some(_) => PER_DESTINATION + DELIVERY_RESERVE,
+            None => PER_DESTINATION,
+        };
+        let permit = match reserved {
+            Some(permit) => permit,
+            None => self.0.permits.try_acquire().map_err(|_| Failure::Busy)?,
+        };
         let host = url
             .host_str()
             .unwrap_or_default()
@@ -214,7 +259,7 @@ impl Fetcher {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let count = destinations.entry(host.clone()).or_insert(0);
-        if *count >= PER_DESTINATION {
+        if *count >= limit {
             return Err(Failure::Busy);
         }
         *count += 1;
@@ -234,7 +279,7 @@ impl Fetcher {
     ) -> Result<Probe, Failure> {
         let started = Instant::now();
         let url = parse_url(target)?;
-        let _slot = self.slot(&url)?;
+        let _slot = self.slot(&url, Lane::Shared)?;
         let (response, redirects) = timeout(DEADLINE, self.follow(url, Mode::Probe, policy))
             .await
             .map_err(|_| Failure::Timeout)??;
@@ -256,7 +301,7 @@ impl Fetcher {
         policy: &Compiled,
     ) -> Result<Page, Failure> {
         let url = self.0.reach.parse(target)?;
-        let _slot = self.slot(&url)?;
+        let _slot = self.slot(&url, Lane::Shared)?;
         timeout(DEADLINE, async {
             let (mut response, _) = self.follow(url, Mode::Page, Some(policy)).await?;
             if !response.status().is_success() {
@@ -324,7 +369,7 @@ impl Fetcher {
         policy: &Compiled,
     ) -> Result<Vec<u8>, ImageFailure> {
         let url = self.0.reach.parse(target)?;
-        let _slot = self.slot(&url)?;
+        let _slot = self.slot(&url, Lane::Shared)?;
         timeout(DEADLINE, async {
             let (mut response, _) = self.follow(url, Mode::Image, Some(policy)).await?;
             if !response.status().is_success() {
@@ -365,11 +410,11 @@ impl Fetcher {
 
     /// Posts JSON to a configured webhook. Redirects are never followed.
     pub(crate) async fn deliver(&self, webhook: &Webhook, json: Vec<u8>) -> Result<(), Failure> {
-        let _slot = self.slot(&webhook.url)?;
+        let _slot = self.slot(&webhook.url, Lane::Delivery)?;
         timeout(DEADLINE, async {
             let client = match &webhook.connector {
                 Some(connector) => self.connector_client(&webhook.url, connector).await?,
-                None => self.pinned_client(&webhook.url).await?,
+                None => self.pinned_client(&webhook.url, Lane::Delivery).await?,
             };
             let mut request = client
                 .post(webhook.url.clone())
@@ -443,7 +488,7 @@ impl Fetcher {
         if self.0.reach.test_origin(url) {
             return base_builder().build().map_err(|_| Failure::Protocol);
         }
-        self.pinned_client(url).await
+        self.pinned_client(url, Lane::Shared).await
     }
 
     /// Why the public policy refuses an address, or `None` if it may be reached.
@@ -462,7 +507,7 @@ impl Fetcher {
     }
 
     /// A client restricted to validated public addresses on port 80 or 443.
-    async fn pinned_client(&self, url: &Url) -> Result<Client, Failure> {
+    async fn pinned_client(&self, url: &Url, lane: Lane) -> Result<Client, Failure> {
         let port = url.port_or_known_default().ok_or(Failure::Blocked)?;
         let builder = base_builder();
         let literal = match url.host().ok_or(Failure::Blocked)? {
@@ -477,7 +522,7 @@ impl Fetcher {
                     return Err(refused("local_name"));
                 }
                 let absolute = format!("{canonical}.");
-                let candidates = self.0.resolver.resolve(&absolute, port).await?;
+                let candidates = self.0.resolver.resolve(&absolute, port, lane).await?;
                 let addresses =
                     approved_addresses(candidates, |ip| self.refusal(ip)).map_err(refused)?;
                 return builder
@@ -503,7 +548,8 @@ impl Fetcher {
         }
     }
 
-    /// A client restricted to the connector's pinned origin and address ranges. The operator's
+    /// A client restricted to the connector's pinned origin and address ranges. Only webhook
+    /// deliveries use a connector, so its lookup takes the delivery lane. The operator's
     /// deny list applies here too; the automatically denied local networks do not, because a
     /// connector exists to reach a receiver on the local network.
     async fn connector_client(&self, url: &Url, connector: &Connector) -> Result<Client, Failure> {
@@ -520,7 +566,11 @@ impl Fetcher {
             Host::Ipv6(ip) => IpAddr::V6(ip),
             Host::Domain(name) => {
                 let absolute = format!("{}.", name.trim_end_matches('.'));
-                let candidates = self.0.resolver.resolve(&absolute, connector.port).await?;
+                let candidates = self
+                    .0
+                    .resolver
+                    .resolve(&absolute, connector.port, Lane::Delivery)
+                    .await?;
                 let addresses = approved_addresses(candidates, refusal).map_err(refused)?;
                 return builder
                     .resolve_to_addrs(name, &addresses)
@@ -744,10 +794,12 @@ fn ipv6_gateways(text: &str) -> Vec<Network> {
         .collect()
 }
 
-/// Resolves names on blocking threads, at most `MAX_LOOKUPS` at a time.
+/// Resolves names on blocking threads, at most `MAX_LOOKUPS` shared lookups and
+/// `DELIVERY_RESERVE` delivery lookups at a time.
 #[derive(Clone)]
 struct Resolver {
     slots: Arc<Semaphore>,
+    reserved: Arc<Semaphore>,
     lookup: Arc<Lookup>,
 }
 
@@ -764,14 +816,21 @@ impl Resolver {
     fn new(limit: usize, lookup: Arc<Lookup>) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(limit)),
+            reserved: Arc::new(Semaphore::new(DELIVERY_RESERVE)),
             lookup,
         }
     }
 
     /// The addresses of `name`. The slot moves into the blocking task, so a lookup whose
-    /// request already timed out still holds it until the system resolver returns.
-    async fn resolve(&self, name: &str, port: u16) -> Result<Vec<SocketAddr>, Failure> {
-        let Ok(slot) = Arc::clone(&self.slots).try_acquire_owned() else {
+    /// request already timed out still holds it until the system resolver returns. A delivery
+    /// takes a reserved slot first, so lookups of other jobs cannot use up its slots.
+    async fn resolve(&self, name: &str, port: u16, lane: Lane) -> Result<Vec<SocketAddr>, Failure> {
+        let reserved = match lane {
+            Lane::Delivery => Arc::clone(&self.reserved).try_acquire_owned().ok(),
+            Lane::Shared => None,
+        };
+        let Some(slot) = reserved.or_else(|| Arc::clone(&self.slots).try_acquire_owned().ok())
+        else {
             tracing::warn!("outbound DNS lookups are saturated; refusing a new lookup");
             return Err(Failure::Busy);
         };
@@ -1888,24 +1947,51 @@ mod tests {
         let fetcher = Fetcher::new(DenyList::default());
         let clone = fetcher.clone();
         let url = |value: &str| Url::parse(value).unwrap();
-        let first = fetcher.slot(&url("https://a.example/")).unwrap();
-        let second = clone.slot(&url("https://A.example./x")).unwrap();
+        let first = fetcher
+            .slot(&url("https://a.example/"), Lane::Shared)
+            .unwrap();
+        let second = clone
+            .slot(&url("https://A.example./x"), Lane::Shared)
+            .unwrap();
         assert_eq!(
-            fetcher.slot(&url("https://a.example/")).err(),
+            fetcher.slot(&url("https://a.example/"), Lane::Shared).err(),
             Some(Failure::Busy)
         );
-        let third = fetcher.slot(&url("https://b.example/")).unwrap();
-        let fourth = clone.slot(&url("https://c.example/")).unwrap();
+        let third = fetcher
+            .slot(&url("https://b.example/"), Lane::Shared)
+            .unwrap();
+        let fourth = clone
+            .slot(&url("https://c.example/"), Lane::Shared)
+            .unwrap();
         // Four permits are shared by every clone of the fetcher.
         assert_eq!(
-            fetcher.slot(&url("https://d.example/")).err(),
+            fetcher.slot(&url("https://d.example/"), Lane::Shared).err(),
+            Some(Failure::Busy)
+        );
+        // A delivery still gets the reserved permit, even to a host at its limit, and the
+        // shared lane can never take it.
+        let delivery = fetcher
+            .slot(&url("https://a.example/hook"), Lane::Delivery)
+            .unwrap();
+        assert_eq!(
+            fetcher
+                .slot(&url("https://e.example/"), Lane::Delivery)
+                .err(),
+            Some(Failure::Busy)
+        );
+        drop(delivery);
+        assert_eq!(
+            fetcher.slot(&url("https://e.example/"), Lane::Shared).err(),
             Some(Failure::Busy)
         );
         drop(first);
-        let again = fetcher.slot(&url("https://a.example/")).unwrap();
+        let again = fetcher
+            .slot(&url("https://a.example/"), Lane::Shared)
+            .unwrap();
         drop((second, third, fourth, again));
         assert!(fetcher.0.destinations.lock().unwrap().is_empty());
         assert_eq!(fetcher.0.permits.available_permits(), FETCH_PERMITS);
+        assert_eq!(fetcher.0.reserved.available_permits(), DELIVERY_RESERVE);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1939,7 +2025,7 @@ mod tests {
             assert!(
                 timeout(
                     Duration::from_millis(50),
-                    resolver.resolve("slow.example.", 80)
+                    resolver.resolve("slow.example.", 80, Lane::Shared)
                 )
                 .await
                 .is_err()
@@ -1948,7 +2034,7 @@ mod tests {
         // Both timed-out lookups still run and hold their slots.
         for _ in 0..3 {
             assert_eq!(
-                resolver.resolve("slow.example.", 80).await,
+                resolver.resolve("slow.example.", 80, Lane::Shared).await,
                 Err(Failure::Busy)
             );
         }
@@ -1969,11 +2055,91 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(
-            resolver.resolve("slow.example.", 80).await.unwrap(),
+            resolver
+                .resolve("slow.example.", 80, Lane::Shared)
+                .await
+                .unwrap(),
             [SocketAddr::from(([1, 1, 1, 1], 80))]
         );
         assert_eq!(peak.load(Ordering::SeqCst), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stuck_lookups_of_other_jobs_leave_a_lookup_for_deliveries() {
+        use std::sync::Condvar;
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let lookup = {
+            let gate = gate.clone();
+            move |name: &str, port: u16| {
+                if name.starts_with("slow.") {
+                    let (open, wake) = &*gate;
+                    let mut opened = open.lock().unwrap();
+                    while !*opened {
+                        opened = wake.wait(opened).unwrap();
+                    }
+                }
+                // A private answer is refused after the lookup, without any connection.
+                Ok(vec![SocketAddr::from(([10, 0, 0, 5], port))])
+            }
+        };
+        let resolver = Resolver::new(MAX_LOOKUPS, Arc::new(lookup));
+        let fetcher = Fetcher::with_resolver(DenyList::default(), resolver.clone());
+        // Health checks of a slowly resolving destination time out and keep every shared slot.
+        for _ in 0..MAX_LOOKUPS {
+            assert!(
+                timeout(
+                    Duration::from_millis(50),
+                    fetcher.probe("http://slow.example/", None)
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert_eq!(resolver.slots.available_permits(), 0);
+        assert_eq!(
+            fetcher.probe("http://fast.example/", None).await.err(),
+            Some(Failure::Busy)
+        );
+        // A delivery still resolves its receiver: the refusal comes after the lookup.
+        let webhook = Webhook::new("https://hooks.example/notify", None, None).unwrap();
+        assert_eq!(
+            fetcher.deliver(&webhook, b"{}".to_vec()).await,
+            Err(Failure::Blocked)
+        );
+        assert_eq!(resolver.reserved.available_permits(), DELIVERY_RESERVE);
+        // Only a stuck lookup of a delivery itself holds the reserve; the next delivery is busy
+        // until the resolver returns, and the notification worker retries it without spending
+        // an attempt.
+        let stuck = Webhook::new("https://slow.example/notify", None, None).unwrap();
+        assert!(
+            timeout(
+                Duration::from_millis(50),
+                fetcher.deliver(&stuck, b"{}".to_vec())
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            fetcher.deliver(&webhook, b"{}".to_vec()).await,
+            Err(Failure::Busy)
+        );
+        {
+            let (open, wake) = &*gate;
+            *open.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        let started = Instant::now();
+        while resolver.slots.available_permits() < MAX_LOOKUPS
+            || resolver.reserved.available_permits() < DELIVERY_RESERVE
+        {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            fetcher.deliver(&webhook, b"{}".to_vec()).await,
+            Err(Failure::Blocked)
+        );
     }
 
     #[test]

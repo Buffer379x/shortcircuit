@@ -213,7 +213,7 @@ Relative image URLs resolve against the final page URL after redirects; only `ht
 
 ### Notifications
 
-`GET /api/v1/notifications` reports whether notifications are configured, the webhook origin without its path or query, whether the internal connector is used, the selected event kinds, delivery counts, and the 25 most recent outbox rows with attempts, the last error code, and the next attempt time. `POST /api/v1/notifications/test` queues a `test` event and returns `202`, or `409 notifications_disabled`. Both require a browser session. The settings are changed with [Operations settings](#operations-settings); container variables are only start values.
+`GET /api/v1/notifications` reports whether notifications are configured, the webhook origin without its path or query, whether the internal connector is used, the selected event kinds, delivery counts, and the 25 most recent outbox rows with attempts, the last error code, and the next attempt time. A delivery that found the shared outbound client busy was not sent: its row stays `pending` with the error `busy` and its attempt count unchanged, and is tried again after 30 seconds. `POST /api/v1/notifications/test` queues a `test` event and returns `202`, or `409 notifications_disabled`. Both require a browser session. The settings are changed with [Operations settings](#operations-settings); container variables are only start values.
 
 | Event | Trigger and identity | Payload fields |
 |---|---|---|

@@ -30,6 +30,9 @@ use crate::{
 
 const MAX_ATTEMPTS: i64 = 8;
 const MAX_BACKOFF_SECONDS: i64 = 3600;
+/// When a delivery that found the outbound client busy is tried again. A busy client is a local
+/// condition, so it does not spend one of the `MAX_ATTEMPTS`; the row still expires as stale.
+const BUSY_RETRY_SECONDS: i64 = 30;
 /// Undelivered rows older than this are not sent.
 const STALE_SECONDS: i64 = 24 * 60 * 60;
 /// Expired links are reported only for this long after their expiry.
@@ -624,7 +627,9 @@ impl Notifier {
         Ok(())
     }
 
-    /// Sends due rows. Failures back off exponentially and stop after `MAX_ATTEMPTS`.
+    /// Sends due rows. Failures back off exponentially and stop after `MAX_ATTEMPTS`. A busy
+    /// outbound client is not an attempt: the row is tried again shortly, and the rest of the
+    /// batch waits for the next run.
     pub(crate) async fn deliver_due(&self, pool: &SqlitePool) -> Result<(), sqlx::Error> {
         let Some(config) = self.config() else {
             return Ok(());
@@ -664,6 +669,18 @@ impl Notifier {
                 .deliver(config.webhook(), body.to_string().into_bytes())
                 .await;
             match result {
+                Err(Failure::Busy) => {
+                    sqlx::query(
+                        "UPDATE notification_outbox SET last_error = 'busy',
+                             next_attempt_at = unixepoch() + ?
+                         WHERE id = ? AND status = 'pending'",
+                    )
+                    .bind(BUSY_RETRY_SECONDS)
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+                    break;
+                }
                 Ok(()) => {
                     sqlx::query(
                         "UPDATE notification_outbox SET status = 'delivered', attempts = attempts + 1,
@@ -715,7 +732,7 @@ async fn key_expiry_notices(
         let notice = days * 86_400;
         let rows = sqlx::query_as::<_, (i64, String, i64)>(
             "SELECT id, name, expires_at FROM admin_api_keys
-             WHERE expires_at > ?1 AND expires_at - ?2 <= ?1 AND expires_at - ?2 >= ?3
+             WHERE expires_at > ?1 AND expires_at - ?2 <= ?1 AND expires_at - ?3 > ?1
                AND expiry_notices < ?4
              ORDER BY expires_at, id LIMIT ?5",
         )
@@ -763,6 +780,7 @@ fn failure_code(failure: Failure) -> &'static str {
     match failure {
         // Webhooks have no destination policy, so `Policy` cannot occur here.
         Failure::Blocked | Failure::Unresolved | Failure::Policy => "blocked",
+        // Recorded without spending an attempt; see `deliver_due`.
         Failure::Busy => "busy",
         Failure::Timeout => "timeout",
         Failure::Connection => "connection",
@@ -1351,6 +1369,57 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(state, ("failed".to_owned(), MAX_ATTEMPTS));
+
+        // A busy outbound client spends no attempt and retries the row shortly.
+        unreachable
+            .record(&pool, Event::Test { nonce: 5 })
+            .await
+            .unwrap();
+        let busy_key = format!("test:{:032x}", 5);
+        {
+            let _held = unreachable.0.fetcher.hold_permits();
+            for _ in 0..2 * MAX_ATTEMPTS {
+                sqlx::query(
+                    "UPDATE notification_outbox SET next_attempt_at = 0 WHERE status = 'pending'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                unreachable.deliver_due(&pool).await.unwrap();
+            }
+        }
+        let state: (String, i64, Option<String>, i64) = sqlx::query_as(
+            "SELECT status, attempts, last_error, next_attempt_at - unixepoch()
+             FROM notification_outbox WHERE event_key = ?",
+        )
+        .bind(&busy_key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (state.0.as_str(), state.1, state.2.as_deref()),
+            ("pending", 0, Some("busy"))
+        );
+        assert!((0..=BUSY_RETRY_SECONDS).contains(&state.3), "{state:?}");
+        // Once the client is free again, a real failure counts as the first attempt.
+        sqlx::query("UPDATE notification_outbox SET next_attempt_at = 0 WHERE event_key = ?")
+            .bind(&busy_key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        unreachable.deliver_due(&pool).await.unwrap();
+        let attempts: i64 =
+            sqlx::query_scalar("SELECT attempts FROM notification_outbox WHERE event_key = ?")
+                .bind(&busy_key)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(attempts, 1);
+        sqlx::query("UPDATE notification_outbox SET status = 'failed' WHERE event_key = ?")
+            .bind(&busy_key)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // Rows pending in a restored snapshot are discarded, and stale rows are not sent.
         unreachable
