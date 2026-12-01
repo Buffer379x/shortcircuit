@@ -5,10 +5,10 @@
 --   notification worker sets it in the transaction that queues the notice, so neither a restart
 --   nor a trimmed outbox sends a notice twice. A rotated key is a new row and starts at 0.
 --   Existing keys start at 0.
--- * `admin_api_keys.host_removed` marks a key whose host was neither in `PUBLIC_HOSTS` nor a
---   managed domain at a start or when the key was used or listed. Such a key stays refused and
---   cannot be rotated, so configuring the host again later does not revive it. Existing keys
---   start unmarked; the next start marks them as needed.
+-- * `admin_api_keys.host_removed` marks a key whose domain an administrator deleted in the
+--   app, in the transaction of the deletion. Such a key stays refused and cannot be rotated,
+--   so configuring the host again later does not revive it. A host that is only missing from
+--   the configuration is not marked. Existing keys start unmarked.
 -- * `notification_outbox.event` also accepts `key_expiring` and `sign_in`. The table is rebuilt
 --   with every row, its IDs, the ID sequence, its index, and its trim trigger unchanged.
 --   `legacy_alter_table` keeps the references to the table in the `admin_audit` triggers while

@@ -547,6 +547,18 @@ impl Auth {
         token: &str,
         current: &str,
     ) -> Result<IssuedKey, AuthError> {
+        self.rotate_key_with(id, token, current, None).await
+    }
+
+    /// Like `rotate_key`. With `hosts`, a key whose host is not configured is not rotated either,
+    /// because the replacement could not be used.
+    pub(crate) async fn rotate_key_with(
+        &self,
+        id: i64,
+        token: &str,
+        current: &str,
+        hosts: Option<&crate::input::PublicHosts>,
+    ) -> Result<IssuedKey, AuthError> {
         let verified = self.verify_current_session(token, current).await?;
         let secret = new_token()?;
         let digest = token_hash(KEY_DOMAIN, &secret);
@@ -564,8 +576,13 @@ impl Auth {
         if expires_at.is_some_and(|expiry| expiry <= now) {
             return Err(AuthError::Conflict);
         }
-        // A replacement would start unmarked and revive the key.
+        // A replacement would start unmarked and revive a key of a deleted domain.
         if host_removed {
+            return Err(AuthError::InvalidHost);
+        }
+        if let (Some(hosts), Some(host)) = (hosts, &host)
+            && !crate::domains::configured(&mut *transaction, hosts, host).await?
+        {
             return Err(AuthError::InvalidHost);
         }
         // The replacement keeps the expiry within the maximum lifetime, so rotating a key that
@@ -624,35 +641,26 @@ impl Auth {
         Ok(KeyAccess { id, host, scopes })
     }
 
-    /// Marks the keys bound to a host that is neither in `hosts` nor a managed domain, or only
-    /// the key `only`. A marked key stays refused and cannot be rotated, so configuring its host
-    /// again does not revive it. Returns how many keys were newly marked.
-    pub async fn retire_keys_of_removed_hosts(
+    /// The IDs of keys that cannot be used because of their host: marked when an administrator
+    /// deleted the domain in the app, or bound to a host that the current configuration does not
+    /// list. Only the first is stored; the second clears once the configuration lists the host
+    /// again.
+    pub async fn keys_with_unavailable_host(
         &self,
         hosts: &crate::input::PublicHosts,
-        only: Option<i64>,
-    ) -> Result<u64, AuthError> {
+    ) -> Result<Vec<i64>, AuthError> {
         let listed = serde_json::to_string(hosts.all()).map_err(|_| AuthError::Unavailable)?;
-        let result = sqlx::query(
-            "UPDATE admin_api_keys SET host_removed = 1
-             WHERE host IS NOT NULL AND host_removed = 0 AND (?1 IS NULL OR id = ?1)
-               AND host NOT IN (SELECT value FROM json_each(?2))
-               AND NOT EXISTS (SELECT 1 FROM domains WHERE domains.host = admin_api_keys.host)",
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM admin_api_keys
+             WHERE host IS NOT NULL AND (host_removed = 1 OR (
+                 host NOT IN (SELECT value FROM json_each(?))
+                 AND NOT EXISTS (SELECT 1 FROM domains WHERE domains.host = admin_api_keys.host)
+             ))
+             ORDER BY id",
         )
-        .bind(only)
         .bind(listed)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected())
-    }
-
-    /// The IDs of keys whose host was removed.
-    pub(crate) async fn keys_of_removed_hosts(&self) -> Result<Vec<i64>, AuthError> {
-        Ok(
-            sqlx::query_scalar("SELECT id FROM admin_api_keys WHERE host_removed = 1")
-                .fetch_all(&self.pool)
-                .await?,
-        )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn revoke_key(&self, id: i64) -> Result<(), AuthError> {

@@ -285,7 +285,7 @@ pub(super) async fn rotate_key(
     let input = json_payload(body)?;
     let issued = match state
         .auth
-        .rotate_key(id, &token.0, &input.current_password)
+        .rotate_key_with(id, &token.0, &input.current_password, Some(&state.hosts))
         .await
     {
         Ok(issued) => issued,

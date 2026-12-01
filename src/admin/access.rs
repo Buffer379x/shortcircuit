@@ -628,17 +628,13 @@ async fn bearer_key(state: &AppState, value: &str) -> Result<crate::auth::KeyAcc
         return Err(Problem::unauthorized());
     }
     let key = state.auth.key(token).await?;
-    // A key bound to a host that is no longer configured is marked and stays refused, so
-    // configuring the host again later cannot revive a forgotten key.
+    // A key bound to a host that the configuration does not list is refused until the host is
+    // configured again. Keys of a domain deleted in the app are refused for good by `key`.
     if let Some(host) = &key.host
         && !crate::domains::configured(&state.pool, &state.hosts, host)
             .await
             .map_err(|_| Problem::unavailable())?
     {
-        state
-            .auth
-            .retire_keys_of_removed_hosts(&state.hosts, Some(key.id))
-            .await?;
         return Err(Problem::unauthorized());
     }
     Ok(key)

@@ -187,16 +187,16 @@ async fn serve() -> Result<(), AppError> {
     if let Some(applied) = restore_applied {
         Operations::record_startup_restore(&pool, applied).await;
     }
-    // Keys bound to a host that is no longer configured stay refused, also after the host
-    // returns.
+    // Keys bound to a host that is not configured are refused; a host missing from
+    // PUBLIC_HOSTS may be a configuration mistake, so this only warns and stores nothing.
     match Auth::new(pool.clone())
-        .retire_keys_of_removed_hosts(&hosts, None)
+        .keys_with_unavailable_host(&hosts)
         .await
     {
-        Ok(0) => {}
-        Ok(count) => tracing::warn!(
-            count,
-            "API keys are bound to domains that are no longer configured; they stay refused"
+        Ok(keys) if keys.is_empty() => {}
+        Ok(keys) => tracing::warn!(
+            count = keys.len(),
+            "API keys are bound to domains that are not configured or were deleted; they are refused"
         ),
         Err(_) => tracing::warn!("could not check the domains of API keys"),
     }

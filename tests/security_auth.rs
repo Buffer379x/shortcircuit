@@ -1126,7 +1126,7 @@ async fn a_wrong_current_password_gets_one_answer_and_keeps_the_session() {
 }
 
 #[tokio::test]
-async fn keys_of_a_removed_host_stay_refused_after_the_host_returns() {
+async fn keys_of_a_missing_host_return_with_it_and_keys_of_a_deleted_domain_do_not() {
     let app = App::start().await;
     let owner = app.setup().await;
     let bound = body(
@@ -1147,6 +1147,7 @@ async fn keys_of_a_removed_host_stay_refused_after_the_host_returns() {
         .await,
     )
     .await;
+    let open_token = open["token"].as_str().unwrap().to_owned();
     assert_eq!(bound["key"]["host_unavailable"], false);
     // A host that is neither listed nor managed is refused when the key is written.
     let unknown = app
@@ -1166,7 +1167,7 @@ async fn keys_of_a_removed_host_stay_refused_after_the_host_returns() {
             AdminServices::default(),
         )
     };
-    let request = |router: Router, token: String| async move {
+    let bearer = |router: Router, token: String| async move {
         send(
             &router,
             Method::GET,
@@ -1178,65 +1179,88 @@ async fn keys_of_a_removed_host_stay_refused_after_the_host_returns() {
         .await
         .status()
     };
-    // The host leaves PUBLIC_HOSTS: the bound key is refused, the unrestricted one still works.
+    let browser = [
+        ("cookie", owner.cookie.as_str()),
+        ("origin", ORIGIN),
+        ("x-csrf-token", owner.csrf.as_str()),
+    ];
+    let flagged = |router: Router| {
+        let headers = browser;
+        async move {
+            let listed =
+                body(send(&router, Method::GET, "/api/v1/keys", &headers, None, None).await).await;
+            listed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|key| key["host_unavailable"] == true)
+                .map(|key| key["id"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        }
+    };
+    let rotate = |router: Router| {
+        let headers = browser;
+        async move {
+            send(
+                &router,
+                Method::POST,
+                &format!("/api/v1/keys/{id}/rotate"),
+                &headers,
+                Some(json!({"current_password": PASSWORD})),
+                None,
+            )
+            .await
+            .status()
+        }
+    };
+    // The host is missing from PUBLIC_HOSTS, for example after a typo: the bound key is refused,
+    // flagged, and not rotated, but nothing is stored.
     let without = router("other.example");
     assert_eq!(
-        request(without.clone(), token.clone()).await,
+        bearer(without.clone(), token.clone()).await,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        request(without.clone(), open["token"].as_str().unwrap().to_owned()).await,
+        bearer(without.clone(), open_token.clone()).await,
         StatusCode::OK
     );
-    // The host returns, but the key stays refused, cannot be rotated, and is flagged.
+    assert_eq!(flagged(without.clone()).await, [id]);
     assert_eq!(
-        request(router("go.example"), token.clone()).await,
-        StatusCode::UNAUTHORIZED
+        rotate(without.clone()).await,
+        StatusCode::UNPROCESSABLE_ENTITY
     );
-    assert_eq!(app.bearer(&token).await, StatusCode::UNAUTHORIZED);
-    let rotated = app
+    let marked: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_api_keys WHERE host_removed = 1")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(marked, 0);
+    // Correcting the configuration re-enables the key.
+    assert_eq!(app.bearer(&token).await, StatusCode::OK);
+    assert!(flagged(app.admin.clone()).await.is_empty());
+
+    // Deleting the domain in the app retires its keys for good, although the host stays in
+    // PUBLIC_HOSTS and is served with default settings.
+    let deleted = app
         .call(
             &owner,
-            Method::POST,
-            &format!("/api/v1/keys/{id}/rotate"),
-            Some(json!({"current_password": PASSWORD})),
+            Method::DELETE,
+            "/api/v1/catalog/domains",
+            Some(json!({"host": "go.example", "links": "none", "expected_links": 0})),
         )
         .await;
-    assert_eq!(rotated.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let listed = body(app.call(&owner, Method::GET, "/api/v1/keys", None).await).await;
-    let flags: Vec<(i64, bool)> = listed["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|key| {
-            (
-                key["id"].as_i64().unwrap(),
-                key["host_unavailable"].as_bool().unwrap(),
-            )
-        })
-        .collect();
-    assert!(flags.contains(&(id, true)), "{flags:?}");
-    assert!(flags.contains(&(open["key"]["id"].as_i64().unwrap(), false)));
-
-    // A start marks keys of removed hosts before any request uses them.
-    let unused = app
-        .auth
-        .create_key(
-            "unused",
-            vec!["read".into()],
-            Some("go.example".into()),
-            None,
-        )
-        .await
-        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(app.bearer(&token).await, StatusCode::UNAUTHORIZED);
     assert_eq!(
-        app.auth
-            .retire_keys_of_removed_hosts(&PublicHosts::parse("other.example").unwrap(), None)
-            .await
-            .unwrap(),
-        1
+        bearer(router("go.example"), token.clone()).await,
+        StatusCode::UNAUTHORIZED
     );
-    assert_eq!(app.bearer(&unused.token).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.bearer(&open_token).await, StatusCode::OK);
+    assert_eq!(flagged(app.admin.clone()).await, [id]);
+    assert_eq!(
+        rotate(app.admin.clone()).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 }
 
 async fn login_from(app: &App, peer: IpAddr, password: &str) -> Response {

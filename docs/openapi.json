@@ -3066,7 +3066,7 @@
             }
           }
         },
-        "description": "Requires the current password; a wrong one returns 403 invalid_current_password. The existing key is revoked in the same transaction that creates the replacement, which has a new ID and the same permissions, host and expiry. Expired keys cannot be rotated (409), nor keys whose host is no longer configured (422 invalid_host).",
+        "description": "Requires the current password; a wrong one returns 403 invalid_current_password. The existing key is revoked in the same transaction that creates the replacement, which has a new ID and the same permissions, host and expiry. Expired keys cannot be rotated (409), nor keys whose host is not configured or whose domain was deleted (422 invalid_host).",
         "parameters": [
           {
             "in": "path",
@@ -9670,7 +9670,7 @@
           },
           "host_unavailable": {
             "type": "boolean",
-            "description": "True when the key's host is no longer in PUBLIC_HOSTS or a managed domain. Such a key is refused on every request and cannot be rotated, also after the host is configured again. Added in 1.1; always false in create and rotate responses."
+            "description": "True when the key's host is not in PUBLIC_HOSTS or a managed domain now, or its domain was deleted in the app. Such a key is refused on every request and cannot be rotated. A host missing from the configuration re-enables the key once it is configured again; a deleted domain retires it for good. Added in 1.1; always false in create and rotate responses."
           }
         }
       },

@@ -572,11 +572,7 @@ struct KeyList {
 }
 
 async fn list_keys(State(state): State<AppState>) -> Result<Json<KeyList>, Problem> {
-    state
-        .auth
-        .retire_keys_of_removed_hosts(&state.hosts, None)
-        .await?;
-    let removed = state.auth.keys_of_removed_hosts().await?;
+    let removed = state.auth.keys_with_unavailable_host(&state.hosts).await?;
     let mut items = state.auth.list_keys().await?;
     for key in &mut items {
         key.host_unavailable = removed.contains(&key.id);

@@ -640,6 +640,12 @@
       {#if removal.environment}
         <div class="notice" data-tone="neutral"><Icon name="info" /><div><b>{tr('domEnvironmentTitle')}</b><p>{tr('domEnvironmentText')}</p></div></div>
       {/if}
+      {#if removal.environment && removal.api_keys > 0}
+        <div class="notice" data-tone="warning">
+          <Icon name="key-round" />
+          <div><p>{nCount(removal.api_keys, 'domOneKeyRetired', 'domKeysRetired')}</p><p><a href={href('keys')}>{tr('domOpenKeys')}</a></p></div>
+        </div>
+      {/if}
       {#if keysBlock}
         <div class="notice" data-tone="warning">
           <Icon name="key-round" />
