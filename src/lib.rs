@@ -33,7 +33,7 @@ pub use admin::{
     AdminConfig, AdminServices, Operations, admin_router, admin_router_with,
     admin_router_with_analytics,
 };
-pub use analytics::{Analytics, AnalyticsJobs, DroppedCounter};
+pub use analytics::{Analytics, AnalyticsJobs, DroppedCounter, Finished};
 pub use auth::{Auth, AuthError, BootstrapKind};
 pub use backup::create_snapshot;
 pub use backup_schedule::BackupSchedule;

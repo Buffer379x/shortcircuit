@@ -11,7 +11,7 @@ use std::{
 
 use shortcircuit::{
     ADMIN_MAX_CONNECTIONS, AdminConfig, AdminServices, Analytics, Auth, BackupSchedule,
-    BootstrapKind, JobReports, ListenerLimits, Monitor, Notifier, Operations,
+    BootstrapKind, Finished, JobReports, ListenerLimits, Monitor, Notifier, Operations,
     OperationsEnvironment, PUBLIC_MAX_CONNECTIONS, PublicControls, PublicHosts, RateLimit,
     RuntimeSettings, Supervisor, TitleLookup, TrustedProxies, admin_router_with,
     apply_pending_restore, connection_budgets, create_snapshot, data_lock, install_panic_hook,
@@ -270,9 +270,10 @@ async fn serve() -> Result<(), AppError> {
         })
     };
     let mut storage_check = {
+        let jobs = analytics_jobs.clone();
         let receiver = receiver.clone();
         supervisor.supervise("storage_check", MINUTE * 2, move || {
-            analytics_jobs.storage_check(receiver.clone())
+            jobs.storage_check(receiver.clone())
         })
     };
     let sampler = {
@@ -370,10 +371,28 @@ async fn serve() -> Result<(), AppError> {
         }
     };
     // Events from connections that are still open after this count as dropped.
+    let failures = analytics_jobs.write_failures();
     writer_stop.send_replace(true);
-    match time::timeout(ANALYTICS_FLUSH, &mut writer).await {
-        Ok(Ok(())) => tracing::info!("analytics queue written"),
-        Ok(Err(_)) => tracing::warn!("analytics writer stopped unexpectedly"),
+    // The supervised writer drains the queue on its signal. One stopped while it waited to
+    // restart after a panic did not, so a last pass writes what it left, and the log says so.
+    let flushed = async {
+        if (&mut writer).await.is_err() {
+            tracing::warn!("analytics writer stopped unexpectedly");
+        }
+        analytics_jobs.finish(failures).await
+    };
+    match time::timeout(ANALYTICS_FLUSH, flushed).await {
+        Ok(Finished {
+            lost: 0,
+            restarting,
+        }) => {
+            tracing::info!(restarting, "analytics queue written");
+        }
+        Ok(Finished { lost, restarting }) => tracing::warn!(
+            lost,
+            restarting,
+            "analytics events could not be written at shutdown; they count as dropped"
+        ),
         Err(_) => {
             writer.abort();
             tracing::warn!(
