@@ -151,6 +151,8 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
             status.into_response()
         };
     }
+    // Analytics shares the detail budget per client network.
+    let visitor = peer.unwrap_or_else(|| state.proxies.client_key(&request));
     let (parts, body) = request.into_parts();
     let uri = &parts.uri;
     let language = parts
@@ -245,7 +247,7 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
             } else {
                 Kind::RootMissing
             };
-            analytics.record(&host, None, kind, &parts.headers);
+            analytics.record(&host, None, kind, &parts.headers, visitor);
         }
         return response;
     }
@@ -253,7 +255,7 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
         if parts.method == Method::GET
             && let Some(analytics) = &state.analytics
         {
-            analytics.record(&host, None, Kind::Missing, &parts.headers);
+            analytics.record(&host, None, Kind::Missing, &parts.headers, visitor);
         }
         return missing(
             &state,
@@ -401,6 +403,7 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
             result.subject.map(|subject| subject.id),
             kind,
             &parts.headers,
+            visitor,
         );
     }
     response

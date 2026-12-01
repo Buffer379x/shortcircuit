@@ -1,11 +1,16 @@
 //! Storage bounds of public analytics: unmatched requests are counted only in the daily totals,
-//! detail rows stay within a global budget, and retention clears an expired backlog.
+//! detail rows stay within a global budget that one client network cannot use up, and retention
+//! clears an expired backlog.
 
-use std::time::{Duration, Instant};
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Router,
     body::{Body, to_bytes},
+    extract::ConnectInfo,
     http::{Request, StatusCode, header},
 };
 use serde_json::Value;
@@ -181,5 +186,80 @@ async fn retention_clears_an_expired_backlog_beyond_one_hourly_run() {
         )
         .await,
         1
+    );
+}
+
+async fn visit_from(router: &Router, client: &str) -> StatusCode {
+    let mut request = Request::builder()
+        .uri("/active")
+        .header(header::HOST, "go.example")
+        .header(
+            header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0) Chrome/140.0 Safari/537.36",
+        )
+        .body(Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(client.parse::<SocketAddr>().unwrap()));
+    router.clone().oneshot(request).await.unwrap().status()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_client_network_cannot_take_every_detail_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = open_database(&temp.path().join("share.db")).await.unwrap();
+    sqlx::query("INSERT INTO links (host, slug, target) VALUES ('go.example', 'active', 'https://example.test/')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let hosts = PublicHosts::parse("go.example").unwrap();
+    let (analytics, worker) = Analytics::start(pool.clone()).await.unwrap();
+    let public = public_router_with_analytics(pool.clone(), hosts, analytics.clone());
+    // Wait for each round, so the queue never overflows and every visit reaches the budget.
+    let settle = |sent: i64| {
+        let pool = pool.clone();
+        async move {
+            let started = Instant::now();
+            while count(&pool, "SELECT COALESCE(SUM(total), 0) FROM analytics_daily").await < sent {
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "writer stalled"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    // Rotating addresses inside one /24 counts as one client network.
+    let flood = 2 * DETAIL_ROWS_PER_MINUTE;
+    for index in 0..flood {
+        let client = format!("198.51.100.{}:4000", index % 250 + 1);
+        assert_eq!(visit_from(&public, &client).await, StatusCode::FOUND);
+        if index % 200 == 199 {
+            settle(index + 1).await;
+        }
+    }
+    // Other networks still get detail rows while the flood lasts.
+    for index in 0..100 {
+        let client = format!("203.0.{index}.9:4000");
+        assert_eq!(visit_from(&public, &client).await, StatusCode::FOUND);
+    }
+    settle(flood + 100).await;
+    drop(public);
+    drop(analytics);
+    worker.await.unwrap();
+
+    let details = count(&pool, "SELECT count(*) FROM analytics_events").await;
+    let redirects = count(
+        &pool,
+        "SELECT SUM(total) FROM analytics_daily WHERE kind = 'redirect'",
+    )
+    .await;
+    assert_eq!(redirects, flood + 100, "daily totals stay exact");
+    // The flooding network got at most half of each minute budget it touched, and the others
+    // were recorded as long as no budget was used up. The run may span one minute boundary.
+    assert!(
+        (100 + DETAIL_ROWS_PER_MINUTE / 2..=100 + DETAIL_ROWS_PER_MINUTE).contains(&details),
+        "{details} detail rows"
     );
 }

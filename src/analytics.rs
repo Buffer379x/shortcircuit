@@ -1,6 +1,8 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::RandomState},
+    hash::BuildHasher,
     io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::PathBuf,
     sync::{
         Arc, PoisonError, RwLock,
@@ -13,7 +15,7 @@ use axum::http::{HeaderMap, header};
 use serde::{Deserialize, Serialize};
 use sqlx::{Executor, QueryBuilder, Sqlite, SqlitePool};
 use tokio::{
-    sync::{Mutex, mpsc, watch},
+    sync::{Mutex, Notify, mpsc, watch},
     task::JoinHandle,
     time::{self, Instant, MissedTickBehavior},
 };
@@ -22,10 +24,14 @@ use url::{Host, Url};
 use crate::{
     history,
     input::normalize_host,
+    rate_limit::ClientKey,
     resources::{self, StorageStatus},
 };
 
 const QUEUE_CAPACITY: usize = 1024;
+/// Distinct daily-total keys coalesced while the queue is full. Each holds one host name and a
+/// few static categories, so the table stays below about 2 MiB.
+const MAX_COALESCED_KEYS: usize = 4096;
 // Larger batches amortize the synchronous commit when a burst fills the queue.
 const BATCH_SIZE: usize = 256;
 const BATCH_WINDOW: Duration = Duration::from_millis(25);
@@ -34,6 +40,14 @@ const BATCH_WINDOW: Duration = Duration::from_millis(25);
 pub(crate) const DETAIL_ROWS_PER_MINUTE: u64 = 600;
 /// Detail rows stored per UTC day across all hosts.
 pub(crate) const DETAIL_ROWS_PER_DAY: u64 = 200_000;
+/// One client network (an IPv4 /24 or an IPv6 /48) may always take this share of the minute and
+/// day budgets: a quarter.
+const CLIENT_SHARE_DIVISOR: u64 = 4;
+/// Beyond its share, a client network takes detail rows only while this part of the window's
+/// budget is still unused, so it is left to other clients: a half.
+const CLIENT_RESERVE_DIVISOR: u64 = 2;
+/// Client networks tracked per UTC day for the shares. A full table drops networks with few rows.
+const MAX_TRACKED_CLIENTS: usize = 4096;
 /// How often the writer rechecks free space on the data filesystem.
 const STORAGE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
@@ -72,14 +86,22 @@ struct Shared {
     failed: AtomicU64,
     /// Unix seconds of the last loss warning, to log at most once a minute.
     warned_at: AtomicU64,
-    /// Detail rows not stored because a detail budget was used up or storage was low. Their
-    /// visits are still in the daily totals.
+    /// Detail rows not stored because a detail budget or share was used up, storage was low, or
+    /// the event was coalesced while the queue was full. Their visits are still in the daily
+    /// totals.
     detail_skipped: AtomicU64,
     /// Set while free space on the data filesystem is below the low-storage threshold. Detail
     /// rows pause; daily totals continue.
     storage_low: AtomicBool,
     /// Set while the last retention run ended with expired rows left.
     retention_behind: AtomicBool,
+    /// Keys client networks for the detail shares with a per-process seed, so the writer never
+    /// holds an address.
+    clients: RandomState,
+    /// Daily increments of events that found the queue full, at most [`MAX_COALESCED_KEYS`].
+    coalesced: std::sync::Mutex<HashMap<Coalesced, u64>>,
+    /// Wakes the writer when the first increment is coalesced.
+    coalesced_ready: Notify,
 }
 
 impl Shared {
@@ -114,7 +136,59 @@ impl Shared {
             detail_skipped: AtomicU64::new(0),
             storage_low: AtomicBool::new(false),
             retention_behind: AtomicBool::new(false),
+            clients: RandomState::new(),
+            coalesced: std::sync::Mutex::new(HashMap::new()),
+            coalesced_ready: Notify::new(),
         }
+    }
+
+    /// The detail-share key of a client: its IPv4 /24 or IPv6 /48 network, so rotating addresses
+    /// inside one network does not add shares. Requests without a reliable address share one key.
+    fn client_key(&self, client: ClientKey) -> u64 {
+        let network = match client {
+            ClientKey::Address(address) | ClientKey::Network(address) => match address {
+                IpAddr::V4(address) => IpAddr::V4(Ipv4Addr::from(u32::from(address) & 0xffff_ff00)),
+                IpAddr::V6(address) => {
+                    IpAddr::V6(Ipv6Addr::from(u128::from(address) & (u128::MAX << 80)))
+                }
+            },
+            _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        };
+        self.clients.hash_one(network)
+    }
+
+    /// Adds an event to the coalesced daily increments. Returns false when the table is full and
+    /// the event has a new key.
+    fn coalesce(&self, event: &Event) -> bool {
+        let mut coalesced = self
+            .coalesced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = event.coalesced();
+        let first = coalesced.is_empty();
+        if let Some(count) = coalesced.get_mut(&key) {
+            *count += 1;
+        } else if coalesced.len() < MAX_COALESCED_KEYS {
+            coalesced.insert(key, 1);
+        } else {
+            return false;
+        }
+        drop(coalesced);
+        if first {
+            self.coalesced_ready.notify_one();
+        }
+        true
+    }
+
+    fn take_coalesced(&self) -> Vec<(Coalesced, u64)> {
+        std::mem::take(
+            &mut *self
+                .coalesced
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+        .into_iter()
+        .collect()
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -144,7 +218,8 @@ impl DroppedCounter {
 /// Instance-wide recording status for authenticated diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Health {
-    /// Events dropped since startup because the queue was full or a write failed.
+    /// Events dropped since startup because the queue and the coalescing table were full, or a
+    /// write failed.
     pub(crate) dropped: u64,
     /// Detail rows not stored since startup; their visits are in the daily totals.
     pub(crate) detail_skipped: u64,
@@ -181,7 +256,7 @@ pub struct Analytics {
     shared: Arc<Shared>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
     Redirect,
     Blocked,
@@ -213,11 +288,77 @@ impl Kind {
 struct Event {
     generation: i64,
     occurred_at: i64,
+    /// The client network's key for the detail shares.
+    client_key: u64,
     host: String,
     link_id: Option<i64>,
     kind: Kind,
     client: Client,
     referrer: Option<String>,
+}
+
+impl Event {
+    fn rollup_key(&self) -> RollupKey<'_> {
+        (
+            self.occurred_at.div_euclid(86_400),
+            self.link_id.unwrap_or(0),
+            self.host.as_str(),
+            self.kind.as_str(),
+            self.client.visit_class,
+            self.client.browser,
+            self.client.os,
+            self.client.device,
+            self.client.traffic_source,
+        )
+    }
+
+    /// The daily total this event adds to, for coalescing while the queue is full.
+    fn coalesced(&self) -> Coalesced {
+        Coalesced {
+            generation: self.generation,
+            day: self.occurred_at.div_euclid(86_400),
+            link_id: self.link_id,
+            host: self.host.clone(),
+            kind: self.kind,
+            visit_class: self.client.visit_class,
+            browser: self.client.browser,
+            os: self.client.os,
+            device: self.client.device,
+            traffic_source: self.client.traffic_source,
+        }
+    }
+}
+
+/// The daily-total key of events that found the queue full. Only the categories of the daily
+/// totals are kept; referrer, time, and client network are dropped.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Coalesced {
+    generation: i64,
+    day: i64,
+    link_id: Option<i64>,
+    host: String,
+    kind: Kind,
+    visit_class: &'static str,
+    browser: &'static str,
+    os: &'static str,
+    device: &'static str,
+    traffic_source: &'static str,
+}
+
+impl Coalesced {
+    fn rollup_key(&self) -> RollupKey<'_> {
+        (
+            self.day,
+            self.link_id.unwrap_or(0),
+            self.host.as_str(),
+            self.kind.as_str(),
+            self.visit_class,
+            self.browser,
+            self.os,
+            self.device,
+            self.traffic_source,
+        )
+    }
 }
 
 struct Client {
@@ -348,10 +489,34 @@ impl Analytics {
         .map_err(|error| sqlx::Error::Io(io::Error::other(error)))?
     }
 
-    pub(crate) fn record(&self, host: &str, link_id: Option<i64>, kind: Kind, headers: &HeaderMap) {
-        if let Some(event) = capture(self.shared.snapshot(), host, link_id, kind, headers)
-            && self.queue.try_send(event).is_err()
-        {
+    pub(crate) fn record(
+        &self,
+        host: &str,
+        link_id: Option<i64>,
+        kind: Kind,
+        headers: &HeaderMap,
+        client: ClientKey,
+    ) {
+        if let Some(mut event) = capture(self.shared.snapshot(), host, link_id, kind, headers) {
+            event.client_key = self.shared.client_key(client);
+            self.enqueue(event);
+        }
+    }
+
+    /// Queues an event. While the queue is full, the event is added to a bounded table of daily
+    /// increments instead, so the daily totals stay exact; only when that table is full too is
+    /// the event dropped and counted.
+    fn enqueue(&self, event: Event) {
+        let event = match self.queue.try_send(event) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full(event)) => event,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+                self.shared.report_loss();
+                return;
+            }
+        };
+        if !self.shared.coalesce(&event) {
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
             self.shared.report_loss();
         }
@@ -435,6 +600,7 @@ fn capture(
     Some(Event {
         generation: snapshot.generation,
         occurred_at: i64::try_from(occurred_at).unwrap_or(i64::MAX),
+        client_key: 0,
         host: host.to_owned(),
         link_id,
         kind,
@@ -581,8 +747,8 @@ fn preview_hint(headers: &HeaderMap) -> bool {
     })
 }
 
-/// Global detail-row budget per UTC minute and UTC day. The writer is the only user, so the
-/// counters need no synchronization.
+/// Global detail-row budget per UTC minute and UTC day, with a share per client network. The
+/// writer is the only user, so the counters need no synchronization.
 struct DetailBudget {
     per_minute: u64,
     per_day: u64,
@@ -590,9 +756,67 @@ struct DetailBudget {
     minute_used: u64,
     day: i64,
     day_used: u64,
+    shares: Option<Shares>,
+}
+
+/// Detail rows per client network in the current day, bounded to [`MAX_TRACKED_CLIENTS`].
+struct Shares {
+    minute_share: u64,
+    day_share: u64,
+    /// Past its share, a client takes rows only while the window has used less than this.
+    minute_open: u64,
+    day_open: u64,
+    clients: HashMap<u64, ClientUse>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClientUse {
+    minute: i64,
+    minute_used: u64,
+    day_used: u64,
+}
+
+impl Shares {
+    fn new(per_minute: u64, per_day: u64) -> Self {
+        Self {
+            minute_share: per_minute / CLIENT_SHARE_DIVISOR,
+            day_share: per_day / CLIENT_SHARE_DIVISOR,
+            minute_open: per_minute - per_minute / CLIENT_RESERVE_DIVISOR,
+            day_open: per_day - per_day / CLIENT_RESERVE_DIVISOR,
+            clients: HashMap::new(),
+        }
+    }
+
+    fn admits(&self, client: u64, minute: i64, minute_used: u64, day_used: u64) -> bool {
+        let used = self.clients.get(&client).copied().unwrap_or_default();
+        let client_minute = if used.minute == minute {
+            used.minute_used
+        } else {
+            0
+        };
+        (client_minute < self.minute_share || minute_used < self.minute_open)
+            && (used.day_used < self.day_share || day_used < self.day_open)
+    }
+
+    fn take(&mut self, client: u64, minute: i64, per_day: u64) {
+        if self.clients.len() >= MAX_TRACKED_CLIENTS && !self.clients.contains_key(&client) {
+            // At most half of the tracked networks can hold this many rows of one day, so the
+            // networks that matter for the shares stay.
+            let floor = per_day.saturating_mul(2) / MAX_TRACKED_CLIENTS as u64;
+            self.clients.retain(|_, used| used.day_used >= floor);
+        }
+        let used = self.clients.entry(client).or_default();
+        if used.minute != minute {
+            used.minute = minute;
+            used.minute_used = 0;
+        }
+        used.minute_used += 1;
+        used.day_used += 1;
+    }
 }
 
 impl DetailBudget {
+    /// A budget without client shares.
     fn new(per_minute: u64, per_day: u64) -> Self {
         Self {
             per_minute,
@@ -601,13 +825,22 @@ impl DetailBudget {
             minute_used: 0,
             day: -1,
             day_used: 0,
+            shares: None,
         }
     }
 
+    /// The same budget with a share per client network: one network always gets a quarter of
+    /// each window and more only while half of the window is still unused.
+    fn with_client_shares(mut self) -> Self {
+        self.shares = Some(Shares::new(self.per_minute, self.per_day));
+        self
+    }
+
     /// Continues the current minute and day from the stored rows, so a restart does not reset
-    /// the budget.
+    /// the budget. Client shares start over.
     async fn resume(pool: &SqlitePool) -> Self {
-        let mut budget = Self::new(DETAIL_ROWS_PER_MINUTE, DETAIL_ROWS_PER_DAY);
+        let mut budget =
+            Self::new(DETAIL_ROWS_PER_MINUTE, DETAIL_ROWS_PER_DAY).with_client_shares();
         let used = sqlx::query_as::<_, (i64, i64, i64, i64)>(
             "SELECT unixepoch() / 60, unixepoch() / 86400,
                     count(*) FILTER (WHERE occurred_at >= unixepoch() / 60 * 60),
@@ -625,21 +858,28 @@ impl DetailBudget {
         budget
     }
 
-    /// Takes one detail row for an event at `occurred_at`, or returns false when the minute or
-    /// the day is used up. A late event counts against the current window. An event more than an
-    /// hour before the current window means the clock was set back, so the windows start over
-    /// instead of staying in the future until the clock catches up.
-    fn take(&mut self, occurred_at: i64) -> bool {
+    /// Takes one detail row for an event of `client` at `occurred_at`, or returns false when the
+    /// minute or the day is used up, or the client is past its share while little is left. A late
+    /// event counts against the current window. An event more than an hour before the current
+    /// window means the clock was set back, so the windows start over instead of staying in the
+    /// future until the clock catches up.
+    fn take(&mut self, occurred_at: i64, client: u64) -> bool {
         let (minute, day) = (occurred_at.div_euclid(60), occurred_at.div_euclid(86_400));
         if minute < self.minute - CLOCK_STEP_MINUTES {
             self.minute = minute;
             self.minute_used = 0;
             self.day = day;
             self.day_used = 0;
+            if let Some(shares) = &mut self.shares {
+                shares.clients.clear();
+            }
         }
         if day > self.day {
             self.day = day;
             self.day_used = 0;
+            if let Some(shares) = &mut self.shares {
+                shares.clients.clear();
+            }
         }
         if minute > self.minute {
             self.minute = minute;
@@ -647,6 +887,12 @@ impl DetailBudget {
         }
         if self.minute_used >= self.per_minute || self.day_used >= self.per_day {
             return false;
+        }
+        if let Some(shares) = &mut self.shares {
+            if !shares.admits(client, self.minute, self.minute_used, self.day_used) {
+                return false;
+            }
+            shares.take(client, self.minute, self.per_day);
         }
         self.minute_used += 1;
         self.day_used += 1;
@@ -665,28 +911,46 @@ async fn run_writer(
 ) {
     let mut batch = Vec::with_capacity(BATCH_SIZE);
     loop {
-        let received = receiver.recv_many(&mut batch, BATCH_SIZE).await;
-        if received == 0 {
-            break;
-        }
-
-        let deadline = Instant::now() + BATCH_WINDOW;
-        while batch.len() < BATCH_SIZE {
-            let remaining = BATCH_SIZE - batch.len();
-            match time::timeout_at(deadline, receiver.recv_many(&mut batch, remaining)).await {
-                Ok(1..) => {}
-                _ => break,
+        let open = tokio::select! {
+            biased;
+            received = receiver.recv_many(&mut batch, BATCH_SIZE) => received > 0,
+            () = shared.coalesced_ready.notified() => true,
+        };
+        if open && !batch.is_empty() {
+            let deadline = Instant::now() + BATCH_WINDOW;
+            while batch.len() < BATCH_SIZE {
+                let remaining = BATCH_SIZE - batch.len();
+                match time::timeout_at(deadline, receiver.recv_many(&mut batch, remaining)).await {
+                    Ok(1..) => {}
+                    _ => break,
+                }
             }
         }
-
-        if let Err(error) = write_batch(&pool, &shared, &mut budget, &batch).await {
-            let lost = batch.len() as u64;
-            shared.dropped.fetch_add(lost, Ordering::Relaxed);
-            shared.failed.fetch_add(lost, Ordering::Relaxed);
-            tracing::debug!(%error, "analytics batch write failed");
-            shared.report_loss();
+        let coalesced = shared.take_coalesced();
+        if !batch.is_empty() || !coalesced.is_empty() {
+            write_or_count(&pool, &shared, &mut budget, &batch, &coalesced).await;
         }
         batch.clear();
+        if !open {
+            break;
+        }
+    }
+}
+
+/// Writes a batch and counts its events as lost when the write fails.
+async fn write_or_count(
+    pool: &SqlitePool,
+    shared: &Shared,
+    budget: &mut DetailBudget,
+    batch: &[Event],
+    coalesced: &[(Coalesced, u64)],
+) {
+    if let Err(error) = write_events(pool, shared, budget, batch, coalesced).await {
+        let lost = batch.len() as u64 + coalesced.iter().map(|(_, count)| count).sum::<u64>();
+        shared.dropped.fetch_add(lost, Ordering::Relaxed);
+        shared.failed.fetch_add(lost, Ordering::Relaxed);
+        tracing::debug!(%error, "analytics batch write failed");
+        shared.report_loss();
     }
 }
 
@@ -704,28 +968,50 @@ type RollupKey<'a> = (
 
 /// Writes one batch in one transaction: every event into the daily totals, and detail rows only
 /// for kinds that keep them, within the detail budget, and while storage is not low.
+#[cfg(test)]
 async fn write_batch(
     pool: &SqlitePool,
     shared: &Shared,
     budget: &mut DetailBudget,
     batch: &[Event],
 ) -> Result<(), sqlx::Error> {
+    write_events(pool, shared, budget, batch, &[]).await
+}
+
+/// Writes queued events and coalesced daily increments in one transaction. Every event counts
+/// in the daily totals. Queued events of kinds that keep detail rows also get one within the
+/// detail budget and while storage is not low; coalesced events never do.
+async fn write_events(
+    pool: &SqlitePool,
+    shared: &Shared,
+    budget: &mut DetailBudget,
+    batch: &[Event],
+    coalesced: &[(Coalesced, u64)],
+) -> Result<(), sqlx::Error> {
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let snapshot = load_snapshot(&mut *transaction).await?;
     shared.update(snapshot);
+    let current_generation =
+        |generation: i64| snapshot.settings.enabled && generation == snapshot.generation;
 
     let current: Vec<_> = batch
         .iter()
-        .filter(|event: &&Event| {
-            snapshot.settings.enabled && event.generation == snapshot.generation
-        })
+        .filter(|event: &&Event| current_generation(event.generation))
         .collect();
-    if current.is_empty() {
+    let coalesced: Vec<_> = coalesced
+        .iter()
+        .filter(|(key, _)| current_generation(key.generation))
+        .collect();
+    if current.is_empty() && coalesced.is_empty() {
         return transaction.commit().await;
     }
 
     // A link may have been deleted, moved, or opted out since its request was answered.
-    let link_ids: BTreeSet<i64> = current.iter().filter_map(|event| event.link_id).collect();
+    let link_ids: BTreeSet<i64> = current
+        .iter()
+        .filter_map(|event| event.link_id)
+        .chain(coalesced.iter().filter_map(|(key, _)| key.link_id))
+        .collect();
     let tracked: HashMap<i64, String> = if link_ids.is_empty() {
         HashMap::new()
     } else {
@@ -744,32 +1030,31 @@ async fn write_batch(
             .into_iter()
             .collect()
     };
+    let still_tracked = |link_id: Option<i64>, host: &str| {
+        link_id.is_none_or(|id| tracked.get(&id).is_some_and(|tracked| tracked == host))
+    };
     let current: Vec<_> = current
         .into_iter()
-        .filter(|event| {
-            event
-                .link_id
-                .is_none_or(|id| tracked.get(&id).is_some_and(|host| *host == event.host))
-        })
+        .filter(|event| still_tracked(event.link_id, &event.host))
         .collect();
-    if current.is_empty() {
+    let coalesced: Vec<_> = coalesced
+        .into_iter()
+        .filter(|(key, _)| still_tracked(key.link_id, &key.host))
+        .collect();
+    if current.is_empty() && coalesced.is_empty() {
         return transaction.commit().await;
     }
 
     let mut totals: BTreeMap<RollupKey<'_>, i64> = BTreeMap::new();
     for event in &current {
-        let key = (
-            event.occurred_at.div_euclid(86_400),
-            event.link_id.unwrap_or(0),
-            event.host.as_str(),
-            event.kind.as_str(),
-            event.client.visit_class,
-            event.client.browser,
-            event.client.os,
-            event.client.device,
-            event.client.traffic_source,
-        );
-        *totals.entry(key).or_default() += 1;
+        *totals.entry(event.rollup_key()).or_default() += 1;
+    }
+    let mut skipped = 0_u64;
+    for (key, count) in &coalesced {
+        *totals.entry(key.rollup_key()).or_default() += i64::try_from(*count).unwrap_or(i64::MAX);
+        if key.kind.keeps_detail() {
+            skipped += count;
+        }
     }
     let mut rollups = QueryBuilder::<Sqlite>::new(
         "INSERT INTO analytics_daily (day, link_id, host, kind, visit_class, browser, os,
@@ -796,12 +1081,11 @@ async fn write_batch(
     rollups.build().execute(&mut *transaction).await?;
 
     let paused = shared.storage_low.load(Ordering::Relaxed);
-    let mut skipped = 0_u64;
     let details: Vec<_> = current
         .into_iter()
         .filter(|event| event.kind.keeps_detail())
         .filter(|event| {
-            let kept = !paused && budget.take(event.occurred_at);
+            let kept = !paused && budget.take(event.occurred_at, event.client_key);
             skipped += u64::from(!kept);
             kept
         })
@@ -1014,6 +1298,7 @@ mod tests {
     use crate::store::open_database;
 
     const HOST: &str = "go.example";
+    const CLIENT: ClientKey = ClientKey::Unattributable;
 
     async fn database() -> (tempfile::TempDir, SqlitePool) {
         let directory = tempfile::tempdir().unwrap();
@@ -1051,17 +1336,17 @@ mod tests {
         let (_directory, pool) = database().await;
         let (analytics, worker) = Analytics::start(pool.clone()).await.unwrap();
         let mut headers = request_headers();
-        analytics.record(HOST, None, Kind::Blocked, &headers);
-        analytics.record(HOST, None, Kind::Blocked, &headers);
+        analytics.record(HOST, None, Kind::Blocked, &headers, CLIENT);
+        analytics.record(HOST, None, Kind::Blocked, &headers, CLIENT);
         // Unmatched requests count in the daily totals only.
-        analytics.record(HOST, None, Kind::Missing, &headers);
-        analytics.record(HOST, None, Kind::RootMissing, &headers);
+        analytics.record(HOST, None, Kind::Missing, &headers, CLIENT);
+        analytics.record(HOST, None, Kind::RootMissing, &headers, CLIENT);
         headers.insert("dnt", axum::http::HeaderValue::from_static("1"));
-        analytics.record(HOST, None, Kind::Blocked, &headers);
+        analytics.record(HOST, None, Kind::Blocked, &headers, CLIENT);
         // Global Privacy Control counts like Do Not Track.
         headers.remove("dnt");
         headers.insert("sec-gpc", axum::http::HeaderValue::from_static("1"));
-        analytics.record(HOST, None, Kind::Blocked, &headers);
+        analytics.record(HOST, None, Kind::Blocked, &headers, CLIENT);
 
         drop(analytics);
         worker.await.unwrap();
@@ -1127,7 +1412,7 @@ mod tests {
         .unwrap();
         assert_eq!((details, daily), (0, 0));
 
-        analytics.record(HOST, None, Kind::Blocked, &request_headers());
+        analytics.record(HOST, None, Kind::Blocked, &request_headers(), CLIENT);
         drop(analytics);
         worker.await.unwrap();
 
@@ -1169,7 +1454,7 @@ mod tests {
         assert_eq!(analytics.save_settings(settings).await.unwrap(), settings);
         let mut headers = request_headers();
         headers.insert("dnt", axum::http::HeaderValue::from_static("1"));
-        analytics.record(HOST, None, Kind::Blocked, &headers);
+        analytics.record(HOST, None, Kind::Blocked, &headers, CLIENT);
         drop(analytics);
         worker.await.unwrap();
 
@@ -1190,15 +1475,115 @@ mod tests {
         );
     }
 
+    /// Events waiting in the coalesced daily increments.
+    fn coalesced(analytics: &Analytics) -> u64 {
+        analytics.shared.coalesced.lock().unwrap().values().sum()
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn a_full_queue_counts_overflow_without_waiting_for_the_writer() {
+    async fn a_flood_beyond_the_queue_keeps_daily_totals_exact() {
+        let (_directory, pool) = database().await;
+        let mut links = Vec::new();
+        for slug in ["one", "two", "three"] {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO links (host, slug, target) VALUES (?, ?, 'https://destination.example')
+                 RETURNING id",
+            )
+            .bind(HOST)
+            .bind(slug)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            links.push(id);
+        }
+        let (analytics, worker) = Analytics::start(pool.clone()).await.unwrap();
+        let browser = request_headers();
+        let mut bot = HeaderMap::new();
+        bot.insert(
+            header::USER_AGENT,
+            axum::http::HeaderValue::from_static("synthetic-crawler bot"),
+        );
+        // The writer cannot run on this thread until the flood is over, so everything beyond
+        // the queue would have been dropped before.
+        let flood = 20 * QUEUE_CAPACITY as u64;
+        for index in 0..flood {
+            let headers = if index % 3 == 0 { &bot } else { &browser };
+            match index % 4 {
+                0 => analytics.record(HOST, None, Kind::Missing, headers, CLIENT),
+                link => analytics.record(
+                    HOST,
+                    Some(links[link as usize - 1]),
+                    Kind::Redirect,
+                    headers,
+                    CLIENT,
+                ),
+            }
+        }
+        let beyond_queue = flood - QUEUE_CAPACITY as u64;
+        assert_eq!(coalesced(&analytics), beyond_queue);
+        assert_eq!(
+            analytics.dropped(),
+            0,
+            "{beyond_queue} events were coalesced"
+        );
+        let health = analytics.health();
+        drop(analytics);
+        worker.await.unwrap();
+
+        let totals = sqlx::query_as::<_, (String, i64)>(
+            "SELECT kind, SUM(total) FROM analytics_daily GROUP BY kind ORDER BY kind",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let flood = i64::try_from(flood).unwrap();
+        assert_eq!(
+            totals,
+            [
+                ("missing".to_owned(), flood / 4),
+                ("redirect".to_owned(), flood - flood / 4)
+            ]
+        );
+        let per_link = sqlx::query_scalar::<_, i64>(
+            "SELECT SUM(total) FROM analytics_daily WHERE kind = 'redirect'
+             GROUP BY link_id ORDER BY link_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(per_link, [flood / 4; 3]);
+        // Coalesced redirects store no detail row and count as skipped.
+        let details: i64 = sqlx::query_scalar("SELECT count(*) FROM analytics_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let recorded = health.read();
+        assert_eq!(recorded.dropped, 0);
+        assert_eq!(
+            i64::try_from(recorded.detail_skipped).unwrap() + details,
+            flood - flood / 4
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_full_queue_and_a_full_coalescing_table_count_drops_without_waiting() {
         let (_directory, pool) = database().await;
         let (analytics, worker) = Analytics::start(pool).await.unwrap();
         let headers = HeaderMap::new();
-        for _ in 0..=QUEUE_CAPACITY {
-            analytics.record(HOST, None, Kind::Missing, &headers);
+        for _ in 0..QUEUE_CAPACITY {
+            analytics.record(HOST, None, Kind::Missing, &headers, CLIENT);
         }
+        // Each link ID is a new daily-total key.
+        for id in 0..MAX_COALESCED_KEYS as i64 {
+            analytics.record(HOST, Some(id), Kind::Redirect, &headers, CLIENT);
+        }
+        assert_eq!(analytics.dropped(), 0);
+        analytics.record(HOST, Some(-1), Kind::Redirect, &headers, CLIENT);
         assert_eq!(analytics.dropped(), 1);
+        // A key that is already coalesced still counts.
+        analytics.record(HOST, Some(0), Kind::Redirect, &headers, CLIENT);
+        assert_eq!(analytics.dropped(), 1);
+        assert_eq!(coalesced(&analytics), MAX_COALESCED_KEYS as u64 + 1);
 
         drop(analytics);
         worker.await.unwrap();
@@ -1263,30 +1648,104 @@ mod tests {
     fn the_detail_budget_resets_per_minute_and_per_day() {
         let mut budget = DetailBudget::new(2, 3);
         let day = 20_000 * 86_400;
-        assert!(budget.take(day));
-        assert!(budget.take(day + 59));
-        assert!(!budget.take(day + 59));
-        assert!(budget.take(day + 60));
+        assert!(budget.take(day, 0));
+        assert!(budget.take(day + 59, 0));
+        assert!(!budget.take(day + 59, 0));
+        assert!(budget.take(day + 60, 0));
         // The day is used up, so the next minute stays closed until the next day.
-        assert!(!budget.take(day + 120));
+        assert!(!budget.take(day + 120, 0));
         // A late event counts against the current window.
-        assert!(!budget.take(day - 1));
-        assert!(budget.take(day + 86_400));
+        assert!(!budget.take(day - 1, 0));
+        assert!(budget.take(day + 86_400, 0));
     }
 
     #[test]
     fn the_detail_budget_starts_over_after_the_clock_is_set_back() {
         let mut budget = DetailBudget::new(2, 2);
         let later = 20_000 * 86_400 + 3_600;
-        assert!(budget.take(later));
-        assert!(budget.take(later));
-        assert!(!budget.take(later));
+        assert!(budget.take(later, 0));
+        assert!(budget.take(later, 0));
+        assert!(!budget.take(later, 0));
         // Slightly late events stay in the current window.
-        assert!(!budget.take(later - 30 * 60));
+        assert!(!budget.take(later - 30 * 60, 0));
         // A clock set back by a day is a new window, not a full one in the future.
-        assert!(budget.take(later - 86_400));
-        assert!(budget.take(later - 86_400));
-        assert!(!budget.take(later - 86_400));
+        assert!(budget.take(later - 86_400, 0));
+        assert!(budget.take(later - 86_400, 0));
+        assert!(!budget.take(later - 86_400, 0));
+    }
+
+    #[test]
+    fn one_client_network_takes_at_most_half_of_a_minute_while_others_still_record() {
+        let mut budget =
+            DetailBudget::new(DETAIL_ROWS_PER_MINUTE, DETAIL_ROWS_PER_DAY).with_client_shares();
+        let minute = 20_000 * 86_400 + 600;
+        let flooding = (0..1_000).filter(|_| budget.take(minute, 1)).count() as u64;
+        assert_eq!(flooding, DETAIL_ROWS_PER_MINUTE / 2);
+        // Other networks still get detail rows in the same minute, up to the global budget.
+        let others = (2..1_000)
+            .filter(|client| budget.take(minute + 30, *client))
+            .count() as u64;
+        assert_eq!(others, DETAIL_ROWS_PER_MINUTE / 2);
+        assert!(!budget.take(minute + 59, 1_000));
+        // The next minute starts the shares over.
+        assert!(budget.take(minute + 60, 1));
+    }
+
+    #[test]
+    fn one_client_network_cannot_use_up_the_day() {
+        let mut budget = DetailBudget::new(1_000_000, 1_000).with_client_shares();
+        let day = 20_000 * 86_400;
+        let flooding = (0..5_000)
+            .filter(|index| budget.take(day + index / 100 * 60, 7))
+            .count();
+        assert_eq!(flooding, 500);
+        let others = (0..5_000)
+            .filter(|index| budget.take(day + 3_600, 100 + index))
+            .count();
+        assert_eq!(others, 500);
+        // A small budget alone gives a client the whole window before shares matter.
+        let mut small = DetailBudget::new(2, 3);
+        assert!(small.take(day, 7) && small.take(day, 7));
+    }
+
+    #[test]
+    fn client_shares_are_bounded_in_memory() {
+        let mut budget = DetailBudget::new(u64::MAX, DETAIL_ROWS_PER_DAY).with_client_shares();
+        let day = 20_000 * 86_400;
+        // A heavy network keeps its count when the table is pruned.
+        for _ in 0..200 {
+            budget.take(day, 1);
+        }
+        for client in 2..3 * MAX_TRACKED_CLIENTS as u64 {
+            assert!(budget.take(day + 1, client));
+        }
+        let shares = budget.shares.as_ref().unwrap();
+        assert!(shares.clients.len() <= MAX_TRACKED_CLIENTS);
+        assert_eq!(shares.clients[&1].day_used, 200);
+    }
+
+    #[test]
+    fn client_networks_share_one_key_per_ipv4_24_and_ipv6_48() {
+        let shared = Shared::new(Snapshot {
+            settings: Settings {
+                enabled: true,
+                referrers: true,
+                classify: true,
+                honor_dnt: true,
+                detail_days: 30,
+                aggregate_days: 365,
+            },
+            generation: 0,
+        });
+        let key = |address: &str| shared.client_key(ClientKey::address(address.parse().unwrap()));
+        assert_eq!(key("198.51.100.7"), key("198.51.100.250"));
+        assert_ne!(key("198.51.100.7"), key("198.51.101.7"));
+        assert_eq!(key("2001:db8:1::1"), key("2001:db8:1:ffff::2"));
+        assert_ne!(key("2001:db8:1::1"), key("2001:db8:2::1"));
+        assert_eq!(
+            shared.client_key(ClientKey::Unattributable),
+            shared.client_key(ClientKey::Unattributable)
+        );
     }
 
     #[tokio::test]
@@ -1307,6 +1766,10 @@ mod tests {
         assert_eq!(
             (budget.per_minute, budget.per_day),
             (DETAIL_ROWS_PER_MINUTE, DETAIL_ROWS_PER_DAY)
+        );
+        assert!(
+            budget.shares.is_some(),
+            "the running budget has client shares"
         );
     }
 
@@ -1492,7 +1955,7 @@ mod tests {
             );
             time::sleep(Duration::from_millis(1)).await;
         }
-        analytics.record(HOST, None, Kind::Blocked, &request_headers());
+        analytics.record(HOST, None, Kind::Blocked, &request_headers(), CLIENT);
         while fresh_events(&pool).await == 0 {
             assert!(
                 started.elapsed() < Duration::from_secs(10),

@@ -6690,12 +6690,12 @@
                         "dropped": {
                           "type": "integer",
                           "minimum": 0,
-                          "description": "Events dropped since startup because the queue was full or a write failed."
+                          "description": "Events dropped since startup because the queue and its table of coalesced daily increments were full, or a write failed."
                         },
                         "detail_skipped": {
                           "type": "integer",
                           "minimum": 0,
-                          "description": "Visit details not stored since startup because a detail budget was used up or storage was low. The visits are in the daily totals."
+                          "description": "Visit details not stored since startup because a detail budget or a client network's share was used up, storage was low, or the event arrived while the queue was full. The visits are in the daily totals."
                         },
                         "detail_paused": {
                           "type": "boolean",
@@ -9224,7 +9224,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Visit details not stored by this process since startup because the global detail budget was used up or free storage was low. These visits are still counted in the totals. Null for a host-bound API key."
+            "description": "Visit details not stored by this process since startup because the global detail budget or a client network's share of it was used up, free storage was low, or the event arrived while the queue was full. These visits are still counted in the totals. Null for a host-bound API key."
           },
           "start_day": {
             "type": "integer",
