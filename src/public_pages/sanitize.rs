@@ -7,7 +7,7 @@
 //! keep text, but it cannot produce an element or attribute outside the allowlist. The Content
 //! Security Policy of the public pages blocks scripts and network loads independently.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use super::{ImageKind, decode_base64};
 
@@ -397,6 +397,7 @@ fn parse_tag(input: &str, name_start: usize) -> Option<Tag> {
     }
     let name = input[name_start..index].to_ascii_lowercase();
     let mut attributes: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut self_closing = false;
     loop {
         while index < bytes.len() && (is_space(bytes[index]) || bytes[index] == b'/') {
@@ -449,8 +450,9 @@ fn parse_tag(input: &str, name_start: usize) -> Option<Tag> {
                 }
             }
         }
-        // The first occurrence of an attribute wins, as in a browser.
-        if !attributes.iter().any(|(name, _)| *name == attribute) {
+        // The first occurrence of an attribute wins, as in a browser. The set keeps the check
+        // constant-time for tags with many attributes.
+        if seen.insert(attribute.clone()) {
             attributes.push((attribute, value));
         }
     }
@@ -458,22 +460,32 @@ fn parse_tag(input: &str, name_start: usize) -> Option<Tag> {
 
 /// Splits raw text content from the input after a start tag. Returns the content and the
 /// number of bytes consumed, including the end tag.
+///
+/// The scan compares the element name in place, without copying or lowercasing the rest of the
+/// input, so it stops at the first matching end tag and the whole document stays linear even
+/// with many raw-text elements.
 fn raw_text<'a>(input: &'a str, name: &str) -> (&'a str, usize) {
-    let lower = input.to_ascii_lowercase();
-    let needle = format!("</{name}");
+    let bytes = input.as_bytes();
     let mut from = 0;
-    while let Some(at) = lower[from..].find(&needle) {
+    while let Some(at) = input[from..].find("</") {
         let start = from + at;
-        let after = start + needle.len();
-        match lower.as_bytes().get(after) {
+        let name_end = start + 2 + name.len();
+        if !bytes
+            .get(start + 2..name_end)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name.as_bytes()))
+        {
+            from = start + 2;
+            continue;
+        }
+        match bytes.get(name_end) {
             None => return (&input[..start], input.len()),
             Some(&byte) if is_space(byte) || byte == b'/' || byte == b'>' => {
-                let end = input[after..]
+                let end = input[name_end..]
                     .find('>')
-                    .map_or(input.len(), |gt| after + gt + 1);
+                    .map_or(input.len(), |gt| name_end + gt + 1);
                 return (&input[..start], end);
             }
-            _ => from = after,
+            _ => from = name_end,
         }
     }
     (input, input.len())
@@ -852,7 +864,57 @@ pub(crate) fn stylesheet(input: &str) -> Result<String, Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
+
+    #[test]
+    fn raw_text_ends_at_the_first_matching_end_tag_in_any_case() {
+        assert_eq!(raw_text("a</TiTle >b", "title"), ("a", 10));
+        assert_eq!(raw_text("x</titlex</title>y", "title"), ("x</titlex", 17));
+        assert_eq!(raw_text("x</ti", "title"), ("x</ti", 5));
+        assert_eq!(raw_text("x</title", "title"), ("x", 8));
+        assert_eq!(raw_text("ä</style/>ö", "style"), ("ä", 11));
+    }
+
+    #[test]
+    fn adversarial_markup_sanitizes_in_linear_time() {
+        let limit = MAX_SOURCE_BYTES - 64;
+        let mut attributes = String::from("<p");
+        let mut index = 0;
+        while attributes.len() < limit {
+            attributes.push_str(&format!(" a{index}"));
+            index += 1;
+        }
+        attributes.push_str(">x</p>");
+        let repeated = |unit: &str| unit.repeat(limit / unit.len());
+        let cases = [
+            ("titles", repeated("<title></title>")),
+            ("styles", repeated("<style></style>")),
+            ("mixed case raw text", repeated("<TiTlE></tItLe >")),
+            (
+                "near-miss end tags",
+                format!("<title>{}", repeated("</titl</titlex")),
+            ),
+            ("unclosed raw text", repeated("<title>")),
+            ("attributes", attributes),
+            ("duplicate attributes", format!("<p{}>", repeated(" a"))),
+            ("bogus end tags", repeated("</1")),
+            ("deep nesting", repeated("<div>")),
+        ];
+        for (name, input) in cases {
+            assert!(input.len() <= MAX_SOURCE_BYTES, "{name}");
+            let started = Instant::now();
+            let _ = sanitize(&input);
+            let elapsed = started.elapsed();
+            // Quadratic scans took seconds here; linear ones take a few milliseconds, even in a
+            // debug build on a shared runner.
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "{name} took {elapsed:?}"
+            );
+        }
+    }
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
