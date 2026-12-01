@@ -9062,7 +9062,8 @@
             "type": "boolean"
           },
           "honor_dnt": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Skips recording for requests with `DNT: 1` or `Sec-GPC: 1`."
           },
           "detail_days": {
             "type": "integer",

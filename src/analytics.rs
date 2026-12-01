@@ -409,13 +409,7 @@ fn capture(
     headers: &HeaderMap,
 ) -> Option<Event> {
     let settings = snapshot.settings;
-    if !settings.enabled
-        || (settings.honor_dnt
-            && headers
-                .get_all("dnt")
-                .iter()
-                .any(|value| value.to_str().is_ok_and(|value| value.trim() == "1")))
-    {
+    if !settings.enabled || (settings.honor_dnt && opts_out(headers)) {
         return None;
     }
     let referrer = if settings.referrers {
@@ -446,6 +440,17 @@ fn capture(
         kind,
         client,
         referrer,
+    })
+}
+
+/// Whether the visitor asks not to be tracked: `DNT: 1` or the Global Privacy Control signal
+/// `Sec-GPC: 1`. Both follow the same setting.
+fn opts_out(headers: &HeaderMap) -> bool {
+    ["dnt", "sec-gpc"].into_iter().any(|name| {
+        headers
+            .get_all(name)
+            .iter()
+            .any(|value| value.to_str().is_ok_and(|value| value.trim() == "1"))
     })
 }
 
@@ -1052,6 +1057,10 @@ mod tests {
         analytics.record(HOST, None, Kind::Missing, &headers);
         analytics.record(HOST, None, Kind::RootMissing, &headers);
         headers.insert("dnt", axum::http::HeaderValue::from_static("1"));
+        analytics.record(HOST, None, Kind::Blocked, &headers);
+        // Global Privacy Control counts like Do Not Track.
+        headers.remove("dnt");
+        headers.insert("sec-gpc", axum::http::HeaderValue::from_static("1"));
         analytics.record(HOST, None, Kind::Blocked, &headers);
 
         drop(analytics);
