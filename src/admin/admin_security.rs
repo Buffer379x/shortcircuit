@@ -6,8 +6,14 @@ use axum::{
     },
     http::StatusCode,
 };
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
+use tokio::{
+    sync::Mutex,
+    time::{self, Instant},
+};
 
 use crate::auth::AuthError;
 
@@ -163,6 +169,37 @@ pub(crate) async fn record_audit_details(
     Ok(())
 }
 
+/// Serializes audit entries written on their own, so concurrent requests take turns instead of
+/// competing for the SQLite write lock. Refused entries of one action share a row per minute, so
+/// without this they would all contend for that row.
+static AUDIT_WRITER: Mutex<()> = Mutex::const_new(());
+
+/// How long one standalone audit entry may take, including its wait for the writer and retries.
+const AUDIT_DEADLINE: Duration = Duration::from_secs(5);
+/// Attempts per entry while the database reports itself busy or locked.
+const AUDIT_ATTEMPTS: u32 = 4;
+/// The pause before the first retry; it doubles for each further retry.
+const AUDIT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy)]
+struct AuditTiming {
+    deadline: Duration,
+    attempts: u32,
+    retry_delay: Duration,
+}
+
+impl AuditTiming {
+    const DEFAULT: Self = Self {
+        deadline: AUDIT_DEADLINE,
+        attempts: AUDIT_ATTEMPTS,
+        retry_delay: AUDIT_RETRY_DELAY,
+    };
+}
+
+/// Records an audit entry in its own statement. The entry waits for the one audit writer of the
+/// process and is retried a few times while the database is busy or locked, within
+/// [`AUDIT_DEADLINE`]. Any other error, or a database still busy at the deadline, is returned,
+/// so callers keep refusing the action.
 pub(crate) async fn audit_event(
     pool: &SqlitePool,
     action: AuditAction,
@@ -170,8 +207,66 @@ pub(crate) async fn audit_event(
     object_id: Option<i64>,
     outcome: AuditOutcome,
 ) -> Result<(), sqlx::Error> {
-    let mut connection = pool.acquire().await?;
-    record_audit(&mut connection, action, actor, object_id, outcome).await
+    write_audit(
+        pool,
+        &AUDIT_WRITER,
+        AuditTiming::DEFAULT,
+        action,
+        actor,
+        object_id,
+        outcome,
+    )
+    .await
+}
+
+async fn write_audit(
+    pool: &SqlitePool,
+    writer: &Mutex<()>,
+    timing: AuditTiming,
+    action: AuditAction,
+    actor: AuditActor,
+    object_id: Option<i64>,
+    outcome: AuditOutcome,
+) -> Result<(), sqlx::Error> {
+    let deadline = Instant::now() + timing.deadline;
+    let _turn = time::timeout_at(deadline, writer.lock())
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?;
+    let mut delay = timing.retry_delay;
+    let mut attempt = 1;
+    loop {
+        let result = async {
+            let mut connection = pool.acquire().await?;
+            record_audit(&mut connection, action, actor, object_id, outcome).await
+        }
+        .await;
+        match result {
+            Err(error)
+                if attempt < timing.attempts
+                    && is_contention(&error)
+                    && Instant::now() + delay < deadline =>
+            {
+                time::sleep(delay).await;
+                delay = delay.saturating_mul(2);
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether an error means only that another writer held the database: a pool that had no free
+/// connection in time, or SQLite reporting `SQLITE_BUSY` or `SQLITE_LOCKED`. Such a statement
+/// did not run, so it can be repeated.
+fn is_contention(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(error) => error
+            .code()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| matches!(code & 0xff, 5 | 6)),
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -495,5 +590,116 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(left, 0);
+    }
+
+    async fn contended_database(
+        busy: Duration,
+    ) -> (
+        tempfile::TempDir,
+        SqlitePool,
+        sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.db");
+        let pool = crate::store::open_database_with_timeout(&path, busy)
+            .await
+            .unwrap();
+        let other = crate::store::open_database(&path).await.unwrap();
+        let holder = other.acquire().await.unwrap();
+        (directory, pool, holder)
+    }
+
+    async fn rejected_count(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar(
+            "SELECT coalesce(sum(coalesce(json_extract(details, '$.count'), 1)), 0)
+             FROM admin_audit WHERE action = 'operations_settings_update' AND outcome = 'rejected'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_briefly_busy_database_delays_the_audit_entry_instead_of_failing_it() {
+        // A busy timeout far below the time another writer holds the lock.
+        let (_directory, pool, mut holder) = contended_database(Duration::from_millis(20)).await;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let release = tokio::spawn(async move {
+            time::sleep(Duration::from_millis(150)).await;
+            sqlx::query("COMMIT").execute(&mut *holder).await.unwrap();
+        });
+        let writer = std::sync::Arc::new(Mutex::new(()));
+        // Several requests at once, as with refused changes from several sessions.
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let (pool, writer) = (pool.clone(), writer.clone());
+            requests.spawn(async move {
+                write_audit(
+                    &pool,
+                    &writer,
+                    AuditTiming::DEFAULT,
+                    AuditAction::OperationsSettingsUpdate,
+                    AuditActor::Admin,
+                    None,
+                    AuditOutcome::Rejected,
+                )
+                .await
+            });
+        }
+        let results = requests.join_all().await;
+        release.await.unwrap();
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(rejected_count(&pool).await, 8);
+    }
+
+    #[tokio::test]
+    async fn a_database_that_stays_locked_still_fails_the_audit_entry() {
+        let (_directory, pool, mut holder) = contended_database(Duration::from_millis(20)).await;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let timing = AuditTiming {
+            deadline: Duration::from_millis(300),
+            ..AuditTiming::DEFAULT
+        };
+        let started = Instant::now();
+        let result = write_audit(
+            &pool,
+            &Mutex::new(()),
+            timing,
+            AuditAction::OperationsSettingsUpdate,
+            AuditActor::Admin,
+            None,
+            AuditOutcome::Rejected,
+        )
+        .await;
+        assert!(result.as_ref().is_err_and(is_contention), "{result:?}");
+        // Retries stop at the deadline.
+        assert!(started.elapsed() < Duration::from_secs(2));
+        sqlx::query("ROLLBACK").execute(&mut *holder).await.unwrap();
+        assert_eq!(rejected_count(&pool).await, 0);
+
+        // An error other than contention is not retried.
+        sqlx::query("DROP TABLE admin_audit")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let result = write_audit(
+            &pool,
+            &Mutex::new(()),
+            AuditTiming::DEFAULT,
+            AuditAction::OperationsSettingsUpdate,
+            AuditActor::Admin,
+            None,
+            AuditOutcome::Rejected,
+        )
+        .await;
+        assert!(result.as_ref().is_err_and(|error| !is_contention(error)));
+        assert!(started.elapsed() < AUDIT_RETRY_DELAY);
     }
 }
