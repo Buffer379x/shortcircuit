@@ -4766,7 +4766,7 @@
             }
           }
         },
-        "description": "Uses the first matching draft rule and the saved default destination. A scoped API key requires write access. The simulation reads the link and returns the destination and configured status. Availability, visit limits, and access protection apply to live requests.",
+        "description": "Uses the first matching draft rule and the saved default destination. A scoped API key requires the read scope, because the simulator changes nothing. The simulation reads the link and returns the destination and configured status. Availability, visit limits, and access protection apply to live requests.",
         "parameters": [
           {
             "name": "Origin",

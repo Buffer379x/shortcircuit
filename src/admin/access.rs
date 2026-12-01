@@ -492,6 +492,8 @@ pub(super) async fn link_access(
             let budget = charge(&state, ClientKey::ApiKey(key.id));
             let scope = match *request.method() {
                 Method::GET | Method::HEAD => Ok("read"),
+                // The policy simulator only evaluates a draft against saved data.
+                Method::POST if is_simulation(request.uri().path()) => Ok("read"),
                 Method::POST | Method::PATCH => Ok("write"),
                 Method::DELETE => Ok("delete"),
                 _ => Err(Problem(
@@ -513,6 +515,12 @@ pub(super) async fn link_access(
         }
         _ => Err(Problem::unauthorized()),
     }
+}
+
+fn is_simulation(path: &str) -> bool {
+    path.strip_prefix("/api/v1/links/")
+        .and_then(|rest| rest.strip_suffix("/policy/simulate"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 fn with_link_access(

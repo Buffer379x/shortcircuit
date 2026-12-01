@@ -1308,3 +1308,76 @@ async fn new_sign_in_clients_are_notified_once_without_their_address() {
     assert_eq!(rows[0], r#"{"client":"new"}"#);
     assert!(!rows[0].contains("192.0.2") && !rows[0].contains("Owner"));
 }
+
+#[tokio::test]
+async fn the_policy_simulator_needs_the_read_scope() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let link = body(
+        app.call(
+            &owner,
+            Method::POST,
+            "/api/v1/links",
+            Some(json!({"host": "go.example", "slug": "simulated", "target": "https://example.com/a"})),
+        )
+        .await,
+    )
+    .await;
+    let path = format!("/api/v1/links/{}/policy/simulate", link["id"]);
+    let draft = json!({"policy": {}});
+    let simulate = |scopes: Value| {
+        let app = &app;
+        let owner = &owner;
+        let path = path.clone();
+        let draft = draft.clone();
+        async move {
+            let key = body(
+                app.create_key(
+                    owner,
+                    json!({"current_password": PASSWORD, "name": "simulator", "scopes": scopes}),
+                )
+                .await,
+            )
+            .await;
+            let token = key["token"].as_str().unwrap();
+            send(
+                &app.admin,
+                Method::POST,
+                &path,
+                &[("authorization", &format!("Bearer {token}"))],
+                Some(draft),
+                None,
+            )
+            .await
+        }
+    };
+    let reader = simulate(json!(["read"])).await;
+    assert_eq!(reader.status(), StatusCode::OK);
+    assert_eq!(body(reader).await["target"], "https://example.com/a");
+    // A write-only key cannot read the destination, so it cannot simulate it either.
+    let writer = simulate(json!(["write"])).await;
+    assert_eq!(writer.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body(writer).await["code"], "insufficient_scope");
+    // Other POST routes keep needing the write scope.
+    let token = body(
+        app.create_key(
+            &owner,
+            json!({"current_password": PASSWORD, "name": "reader", "scopes": ["read"]}),
+        )
+        .await,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let create = send(
+        &app.admin,
+        Method::POST,
+        "/api/v1/links",
+        &[("authorization", &format!("Bearer {token}"))],
+        Some(json!({"host": "go.example", "slug": "nope", "target": "https://example.com/b"})),
+        None,
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::FORBIDDEN);
+}
