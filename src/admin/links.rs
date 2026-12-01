@@ -408,10 +408,25 @@ async fn update_link(
         return Err(Problem::invalid("invalid_target"));
     }
     let id = resource_id(id)?;
-    if let Some(target) = input.target.as_deref() {
+    let update = LinkUpdate {
+        target: input.target,
+        title: input.title.map(title).transpose()?,
+        description: input.description.map(description).transpose()?,
+        enabled: input.enabled,
+        analytics_enabled: input.analytics_enabled,
+        tags: input.tags.map(tags).transpose()?,
+    };
+    let hosts = access.allowed_hosts(&state, false).await?;
+    // The destination checks run in the write transaction, so a concurrent change of the
+    // link's forwarding cannot pass its own check against the old destination.
+    let mut transaction = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    if let Some(target) = update.target.as_deref() {
         // Read within the caller's host scope, so a host-bound key learns nothing about
         // links on other hosts. An invisible link is reported as not found.
-        let hosts = access.allowed_hosts(&state, false).await?;
         let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT links.target, links.host, links.slug, COALESCE(policy.forward_path, 0)
              FROM links LEFT JOIN link_redirect_policies AS policy ON policy.link_id = links.id
@@ -421,35 +436,34 @@ async fn update_link(
         store::push_host_scope(&mut query, &hosts);
         let (current, host, slug, forward_path): (String, String, String, bool) = query
             .build_query_as()
-            .fetch_optional(&state.pool)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(|_| Problem::unavailable())?
             .ok_or(Problem(StatusCode::NOT_FOUND, "not_found"))?;
         if domains::destination_loops(&host, &slug, forward_path, target) {
             return Err(redirect_loop());
         }
-        let unchanged = [current.as_str()];
-        require_permitted(&state.pool, [target], &unchanged).await?;
+        destinations::check_writes(&mut *transaction, [target], &[current.as_str()])
+            .await
+            .map_err(|_| Problem::unavailable())?
+            .map_err(|_| Problem::invalid("destination_not_allowed"))?;
     }
-    let update = LinkUpdate {
-        target: input.target,
-        title: input.title.map(title).transpose()?,
-        description: input.description.map(description).transpose()?,
-        enabled: input.enabled,
-        analytics_enabled: input.analytics_enabled,
-        tags: input.tags.map(tags).transpose()?,
-    };
-    store::update_link(
-        &state.pool,
-        &access.allowed_hosts(&state, false).await?,
+    let link = store::update_link_in(
+        &mut transaction,
+        &hosts,
         id,
         update,
         &access.actor,
+        history::Action::Metadata,
     )
     .await
     .map_err(|_| Problem::unavailable())?
-    .map(Json)
-    .ok_or(Problem(StatusCode::NOT_FOUND, "not_found"))
+    .ok_or(Problem(StatusCode::NOT_FOUND, "not_found"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    Ok(Json(link))
 }
 
 async fn remove_link(

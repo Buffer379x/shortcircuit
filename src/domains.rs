@@ -5,7 +5,7 @@ use serde::Serialize;
 use sqlx::{Executor, Sqlite, SqlitePool};
 use url::Url;
 
-use crate::input::{PublicHosts, normalize_host, valid_target};
+use crate::input::{PublicHosts, normalize_host, valid_slug, valid_target};
 
 const MAX_MANAGED_DOMAINS: i64 = 256;
 
@@ -164,15 +164,37 @@ pub(crate) fn fallback_loops(host: &str, path: &str, target: &str) -> bool {
 }
 
 /// Whether a link's destination leads back to the same link: it names the link's host and
-/// either its exact path or, when the link forwards extra paths, a path below it. Scheme,
-/// port, query, and fragment do not matter, because the request would resolve to the same
-/// link again, as browsers normalize the path the same way.
+/// either its exact path or, when the link forwards extra paths, a longer path that the public
+/// listener would route to it. Scheme, query, and fragment do not matter, because the request
+/// would resolve to the same link again, as browsers normalize the path the same way. Another
+/// port is another service, except the default ports, which a reverse proxy serves, and any
+/// port of a loopback host, where local setups name the listener's own port.
 pub(crate) fn destination_loops(host: &str, slug: &str, forward_path: bool, target: &str) -> bool {
-    path_on_host(host, target).is_some_and(|path| {
-        path.strip_prefix('/')
-            .and_then(|path| path.strip_prefix(slug))
-            .is_some_and(|rest| rest.is_empty() || (forward_path && rest.starts_with('/')))
-    })
+    let Ok(url) = Url::parse(target) else {
+        return false;
+    };
+    if url.host_str().and_then(normalize_host).as_deref() != Some(host)
+        || !(matches!(url.port(), None | Some(80 | 443)) || loopback_host(host))
+    {
+        return false;
+    }
+    let Some(path) = url.path().strip_prefix('/') else {
+        return false;
+    };
+    path == slug
+        || (forward_path
+            && path
+                .strip_prefix(slug)
+                .is_some_and(|rest| rest.starts_with('/'))
+            && valid_slug(path))
+}
+
+fn loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 /// The normalized path of `target` when its host is `host`.
@@ -183,11 +205,7 @@ fn path_on_host(host: &str, target: &str) -> Option<String> {
 }
 
 fn default_domain(host: &str, local_port: u16) -> Domain {
-    let loopback = host == "localhost"
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
+    let loopback = loopback_host(host);
     let origin = if loopback && local_port == 80 {
         format!("http://{host}")
     } else if loopback {
@@ -252,7 +270,8 @@ mod tests {
     fn a_destination_cannot_lead_back_to_its_own_link() {
         for target in [
             "https://go.example/loop",
-            "http://GO.EXAMPLE.:8443/loop?x=1#here",
+            "http://GO.EXAMPLE.:80/loop?x=1#here",
+            "http://go.example:443/loop",
             "https://go.example/other/../loop",
         ] {
             assert!(
@@ -266,6 +285,8 @@ mod tests {
             "https://go.example/Loop",
             "https://other.example/loop",
             "https://go.example/",
+            // Another port is another service.
+            "https://go.example:8443/loop",
         ] {
             assert!(
                 !destination_loops("go.example", "loop", false, target),
@@ -283,6 +304,21 @@ mod tests {
             "docs",
             true,
             "https://go.example/docsearch"
+        ));
+        // `/docs/` and `/docs//x` are not valid paths for the link, so they reach the missing
+        // page instead of the link.
+        for target in ["https://go.example/docs/", "https://go.example/docs//x"] {
+            assert!(
+                !destination_loops("go.example", "docs", true, target),
+                "{target}"
+            );
+        }
+        // On a loopback host the listener's own port leads back.
+        assert!(destination_loops(
+            "localhost",
+            "loop",
+            false,
+            "http://localhost:8080/loop"
         ));
         assert!(destination_loops(
             "go.example",

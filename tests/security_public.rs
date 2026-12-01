@@ -397,7 +397,7 @@ async fn destinations_cannot_redirect_back_to_their_own_link() {
     };
     for target in [
         "https://go.example/loop",
-        "http://GO.EXAMPLE.:8443/loop?x=1#again",
+        "http://GO.EXAMPLE.:80/loop?x=1#again",
         "https://go.example/a/../loop",
     ] {
         let (status, value) = app
@@ -409,7 +409,10 @@ async fn destinations_cannot_redirect_back_to_their_own_link() {
             .await;
         refused(status, &value);
     }
-    // The same path on another host, or a deeper path without forwarding, is a different link.
+    // The same path on another host or port, or a deeper path without forwarding, is a
+    // different link.
+    app.link("ported", "https://go.example:8443/ported", json!({}))
+        .await;
     let id = app
         .link("loop", "https://alt.example/loop", json!({}))
         .await;
@@ -443,6 +446,32 @@ async fn destinations_cannot_redirect_back_to_their_own_link() {
             Method::PATCH,
             &format!("/api/v1/links/{docs}/policy"),
             json!({"status": 302, "forward_path": true, "rules": []}),
+        )
+        .await;
+    refused(status, &value);
+    // A trailing slash reaches the missing page, not the forwarding link.
+    let (status, value) = app
+        .api(
+            Method::PATCH,
+            &format!("/api/v1/links/{docs}"),
+            json!({"target": "https://go.example/docs/"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (status, value) = app
+        .api(
+            Method::PATCH,
+            &format!("/api/v1/links/{docs}/policy"),
+            json!({"status": 302, "forward_path": true, "rules": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    // With forwarding on, an edit to a path the link would handle is refused.
+    let (status, value) = app
+        .api(
+            Method::PATCH,
+            &format!("/api/v1/links/{docs}"),
+            json!({"target": "https://go.example/docs/deeper"}),
         )
         .await;
     refused(status, &value);

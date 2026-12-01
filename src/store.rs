@@ -346,6 +346,9 @@ pub(crate) async fn insert_link(
     Ok(result)
 }
 
+/// One metadata update in its own transaction. The admin route runs its destination checks in
+/// the same transaction and calls [`update_link_in`] itself.
+#[cfg(test)]
 pub(crate) async fn update_link(
     pool: &SqlitePool,
     hosts: &[String],
