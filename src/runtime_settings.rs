@@ -718,7 +718,10 @@ impl RuntimeSettings {
         confirm: impl FnOnce() -> bool,
     ) -> Result<(), SaveError> {
         let _saving = self.0.saving.lock().await;
-        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Taking the write lock is retried while another writer holds it. Nothing has run yet,
+        // so the password confirmation below is consumed at most once.
+        let mut transaction =
+            crate::store::busy::retry_busy(|| pool.begin_with("BEGIN IMMEDIATE")).await?;
         let saved: Saved = sqlx::query_as(SELECT_SAVED)
             .fetch_one(&mut *transaction)
             .await?;

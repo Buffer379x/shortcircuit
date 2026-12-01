@@ -370,16 +370,20 @@ impl Auth {
 
     pub async fn session(&self, token: &str) -> Result<Session, AuthError> {
         let digest = credential_hash(SESSION_DOMAIN, token)?;
-        let usernames = sqlx::query_scalar(
-            "UPDATE admin_sessions SET last_seen_at = max(last_seen_at, unixepoch())
-             WHERE token_hash = ? AND last_seen_at > unixepoch() - ?
-                 AND created_at > unixepoch() - ?
-             RETURNING (SELECT username FROM admin_accounts WHERE id = account_id)",
-        )
-        .bind(digest.as_slice())
-        .bind(SESSION_IDLE_SECONDS)
-        .bind(SESSION_ABSOLUTE_SECONDS)
-        .fetch_all(&self.pool)
+        // Every authenticated browser request touches its session, so a busy database gets a
+        // bounded retry instead of failing the request at once. The touch can run again safely.
+        let usernames: Vec<String> = crate::store::busy::retry_busy(|| {
+            sqlx::query_scalar(
+                "UPDATE admin_sessions SET last_seen_at = max(last_seen_at, unixepoch())
+                 WHERE token_hash = ? AND last_seen_at > unixepoch() - ?
+                     AND created_at > unixepoch() - ?
+                 RETURNING (SELECT username FROM admin_accounts WHERE id = account_id)",
+            )
+            .bind(digest.as_slice())
+            .bind(SESSION_IDLE_SECONDS)
+            .bind(SESSION_ABSOLUTE_SECONDS)
+            .fetch_all(&self.pool)
+        })
         .await?;
         let username = usernames
             .into_iter()

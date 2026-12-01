@@ -61,6 +61,7 @@ macro_rules! link_state_joins {
 pub(crate) use {link_state_joins, link_state_sql};
 
 pub(crate) mod bulk;
+pub(crate) mod busy;
 pub(crate) mod catalog;
 
 static MIGRATIONS: Migrator = sqlx::migrate!();
