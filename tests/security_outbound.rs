@@ -4,7 +4,7 @@
 //! Every destination here is refused before a connection opens. Run the suite without network
 //! access anyway; a regression would try to connect.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
 use axum::{
     Router,
@@ -18,6 +18,7 @@ use shortcircuit::{
     OperationsEnvironment, PublicHosts, RateLimit, RuntimeSettings, TitleLookup, TrustedProxies,
     admin_router_with, open_database,
 };
+use sqlx::SqlitePool;
 use tower::ServiceExt;
 
 const ORIGIN: &str = "https://admin.example";
@@ -25,8 +26,9 @@ const HOST: &str = "admin.example";
 const PASSWORD: &str = "synthetic-admin-password";
 
 struct App {
-    _temp: tempfile::TempDir,
+    temp: tempfile::TempDir,
     admin: Router,
+    pool: SqlitePool,
     cookie: String,
     csrf: String,
 }
@@ -94,8 +96,9 @@ impl App {
             .to_owned();
         let csrf = body(response).await["csrf"].as_str().unwrap().to_owned();
         Self {
-            _temp: temp,
+            temp,
             admin,
+            pool,
             cookie,
             csrf,
         }
@@ -122,6 +125,27 @@ impl App {
             .await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
         value["id"].as_i64().unwrap()
+    }
+
+    /// Saves a webhook URL with a fresh password confirmation and returns the settings.
+    async fn save_webhook(&self, url: &str) -> Value {
+        let (status, _) = self
+            .call(
+                Method::POST,
+                "/api/v1/settings/operations/authorize",
+                Some(json!({"password": PASSWORD})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, settings) = self
+            .call(
+                Method::PATCH,
+                "/api/v1/settings/operations",
+                Some(json!({"notification_webhook_url": url})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        settings
     }
 
     /// Enrolls a link and checks it once. Returns the stored status and failure code.
@@ -276,4 +300,51 @@ async fn health_checks_apply_the_destination_policy() {
         app.check(id).await,
         ("unknown".to_owned(), Some("policy".to_owned()))
     );
+}
+
+fn header_file(directory: &Path) -> String {
+    let path = directory.join("authorization");
+    std::fs::write(&path, "Bearer synthetic-container-token").unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn the_container_header_is_not_sent_to_a_webhook_saved_for_another_origin() {
+    let temp = tempfile::tempdir().unwrap();
+    let header = header_file(temp.path());
+    let app = App::start_in(
+        temp,
+        &[
+            ("NOTIFICATION_WEBHOOK_URL", "https://hooks.example/notify"),
+            ("NOTIFICATION_WEBHOOK_AUTHORIZATION_FILE", header.as_str()),
+        ],
+    )
+    .await;
+    let authorization = |settings: &Value| settings["notification_authorization"].clone();
+    let (_, settings) = app
+        .call(Method::GET, "/api/v1/settings/operations", None)
+        .await;
+    assert_eq!(authorization(&settings)["configured"], true);
+    assert_eq!(authorization(&settings)["source"], "container");
+
+    let other = app.save_webhook("https://collector.example/hook").await;
+    assert_eq!(authorization(&other)["configured"], false);
+    assert_eq!(authorization(&other)["source"], "default");
+    assert_eq!(authorization(&other)["container_configured"], true);
+    assert_eq!(
+        other["notification_webhook"]["origin"],
+        "https://collector.example"
+    );
+
+    let same = app.save_webhook("https://hooks.example/other-path").await;
+    assert_eq!(authorization(&same)["configured"], true);
+    assert_eq!(authorization(&same)["source"], "container");
+    assert!(!same.to_string().contains("synthetic-container-token"));
+    let saved: Option<String> =
+        sqlx::query_scalar("SELECT notification_authorization FROM runtime_settings")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(saved, None);
+    assert!(app.temp.path().join("authorization").exists());
 }

@@ -1018,6 +1018,12 @@ impl Webhook {
         self.connector.is_some()
     }
 
+    /// Whether deliveries send an `Authorization` header.
+    #[cfg(test)]
+    pub(crate) fn sends_authorization(&self) -> bool {
+        self.authorization.is_some()
+    }
+
     /// Whether a webhook without a connector names a literal address that delivery would refuse.
     /// Names are resolved and checked when each delivery connects.
     pub(crate) fn targets_private_literal(&self) -> bool {
@@ -1124,6 +1130,11 @@ impl Connector {
         url.scheme() == "https"
             && url.host_str() == Some(self.host.as_str())
             && url.port_or_known_default() == Some(self.port)
+    }
+
+    /// Whether a URL uses the connector origin.
+    pub(crate) fn matches_text(&self, url: &str) -> bool {
+        Url::parse(url).is_ok_and(|url| self.matches(&url))
     }
 
     fn permits(&self, ip: IpAddr) -> bool {

@@ -214,6 +214,14 @@ fn pick<T: Clone>(saved: Option<T>, container: Option<T>, default: T) -> Setting
     }
 }
 
+/// Whether two URLs share scheme, host, and port.
+fn same_origin(left: &str, right: &str) -> bool {
+    match (url::Url::parse(left), url::Url::parse(right)) {
+        (Ok(left), Ok(right)) => left.origin() == right.origin(),
+        _ => false,
+    }
+}
+
 fn parse_events(list: &str) -> Option<BTreeSet<EventKind>> {
     list.split(',').map(parse_event).collect()
 }
@@ -286,12 +294,25 @@ fn resolve(
     );
     let webhook_url = webhook_setting.value.clone();
     let legacy = webhook_setting.source == Source::Container && notification.legacy;
+    // The container header belongs to the container webhook's origin, or to the connector origin
+    // when only the header is a container value. A URL saved for another origin never gets it.
+    let inherits = webhook_url.as_deref().is_some_and(|url| {
+        match (&notification.webhook, &notification.connector) {
+            (Some(container), _) => same_origin(url, container),
+            (None, Some(connector)) => connector.matches_text(url),
+            (None, None) => false,
+        }
+    });
     let authorization = pick(
         saved
             .notification_authorization
             .clone()
             .map(|value| Some(value).filter(|value| !value.is_empty())),
-        notification.authorization.clone().map(Some),
+        notification
+            .authorization
+            .clone()
+            .filter(|_| inherits)
+            .map(Some),
         None,
     );
     let saved_milestones = saved
@@ -1030,6 +1051,68 @@ mod tests {
             applied.notification_click_milestones.as_deref(),
             Some("10,100")
         );
+    }
+
+    #[test]
+    fn the_container_header_stays_with_the_container_webhook_origin() {
+        let directory = tempfile::tempdir().unwrap();
+        let header = directory.path().join("authorization");
+        std::fs::write(&header, "Bearer synthetic-container-token").unwrap();
+        let header = header.to_str().unwrap();
+        let sends = |effective: &Effective| {
+            effective
+                .notifications
+                .as_ref()
+                .is_some_and(|config| config.webhook().sends_authorization())
+        };
+        let saved_url = |url: &str| Saved {
+            notification_webhook_url: Some(url.to_owned()),
+            ..Saved::default()
+        };
+        let container = env(&[
+            ("NOTIFICATION_WEBHOOK_URL", "https://hooks.example/notify"),
+            ("NOTIFICATION_WEBHOOK_AUTHORIZATION_FILE", header),
+        ]);
+        let start = resolve(&container, &Saved::default(), true).unwrap();
+        assert!(sends(&start));
+        assert_eq!(start.authorization.source, Source::Container);
+        for same in [
+            "https://hooks.example/other?topic=a",
+            "https://HOOKS.example:443/notify",
+        ] {
+            let effective = resolve(&container, &saved_url(same), true).unwrap();
+            assert!(sends(&effective), "{same}");
+            assert!(effective.authorization.configured);
+        }
+        for other in [
+            "https://elsewhere.example/notify",
+            "https://hooks.example.net/notify",
+            "https://sub.hooks.example/notify",
+        ] {
+            let effective = resolve(&container, &saved_url(other), true).unwrap();
+            assert!(!sends(&effective), "{other}");
+            assert!(!effective.authorization.configured);
+            assert_eq!(effective.authorization.source, Source::Default);
+            assert!(effective.authorization.container_configured);
+        }
+        // A header saved together with the new URL is the administrator's own choice.
+        let own = Saved {
+            notification_authorization: Some("Bearer synthetic-saved".to_owned()),
+            ..saved_url("https://elsewhere.example/notify")
+        };
+        assert!(sends(&resolve(&container, &own, true).unwrap()));
+
+        // Without a container URL, the header belongs to the connector origin only.
+        let header_only = env(&[("NOTIFICATION_WEBHOOK_AUTHORIZATION_FILE", header)]);
+        let saved = saved_url("https://hooks.example/notify");
+        assert!(!sends(&resolve(&header_only, &saved, true).unwrap()));
+        let connector = env(&[
+            ("NOTIFICATION_WEBHOOK_AUTHORIZATION_FILE", header),
+            ("NOTIFICATION_CONNECTOR_ORIGIN", "https://hooks.lan:8443"),
+            ("NOTIFICATION_CONNECTOR_NETWORKS", "10.20.0.0/16"),
+        ]);
+        let saved = saved_url("https://hooks.lan:8443/notify");
+        assert!(sends(&resolve(&connector, &saved, true).unwrap()));
     }
 
     #[test]
