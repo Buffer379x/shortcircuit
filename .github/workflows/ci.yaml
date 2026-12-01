@@ -116,7 +116,7 @@ jobs:
       - name: Upgrade a disposable volume from the installed preview
         if: ${{ !cancelled() && steps.runtime.outcome == 'success' }}
         run: |
-          previous=ghcr.io/buffer379x/shortcircuit:0.9.0-preview.3@sha256:98e529c94ae9996e2a67c1f85d47f172d33d545f8a465ab11b0b2371b89b2357
+          previous=ghcr.io/buffer379x/shortcircuit:1.0.0@sha256:4235bf35dc5ac76c2d33a4b8580612fc169bccc7d39316d515bdeda11aadd18f
           candidate=$(docker compose config --images)
           docker pull "$previous"
           docker image inspect "$previous" --format '{{range .RepoDigests}}{{println .}}{{end}}'

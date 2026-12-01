@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 Security and operations hardening. Schema version 32. The first start writes a verified pre-upgrade snapshot and migrates schema 30 to 32.
 
