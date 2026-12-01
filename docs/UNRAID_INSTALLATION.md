@@ -39,11 +39,13 @@ Docker lets every container on a network reach the others' ports, regardless of 
 4. In Nginx Proxy Manager, forward the public host to `http://172.31.53.3:8080` and the admin host to `http://172.31.53.3:8081`.
 5. Verify from a container on another network that `curl --max-time 5 http://172.31.53.3:8081/readyz` fails.
 
-Optional limits keep a misbehaving client or a flood from affecting the host. Add them to **Extra Parameters**:
+The template's **Extra Parameters** limit the container to 256 processes and threads, far more than the service starts, set the open-file limit to 65,536, which covers both listener budgets, and rotate the container log at 10 MB with three files, using the `json-file` driver. A container created from an older template has none of these; add them to **Extra Parameters**:
 
 ~~~text
---pids-limit=256 --memory=512m --memory-swap=512m --ulimit nofile=65536:65536 --log-opt max-size=10m --log-opt max-file=3
+--pids-limit=256 --ulimit=nofile=65536:65536 --log-driver=json-file --log-opt=max-size=10m --log-opt=max-file=3
 ~~~
+
+A memory ceiling is not set by default, because the right value depends on the host. 512 MiB leaves room for two password checks, preview decoding, and SQLite; to apply it, add `--memory=512m --memory-swap=512m`. If the container reaches the ceiling, the kernel stops it and Docker restarts it.
 
 If you turn on health checks, title lookup, preview images, or notifications, ShortCircuit refuses private and local addresses by itself. A host firewall rule that allows the container only internet traffic on ports 80 and 443 also covers addresses that look public but stay inside your network, such as your LAN's IPv6 prefix or your router's own WAN address.
 
