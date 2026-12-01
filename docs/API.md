@@ -127,7 +127,7 @@ To save a QR template, send a JSON object with `name`, `size`, `foreground`, `ba
 
 The summary and report download accept a browser administrator session or an API key with the `analytics` scope. Settings, visit details, and deletion require a browser administrator session. Changes require the standard CSRF token and Origin header.
 
-A host-bound analytics key always reports on its own host. Omitting `host` selects that host, and naming another host returns `403`. Totals, the previous period, the daily series, rankings, and breakdowns all use the same restriction. The process-wide `dropped` and `detail_skipped` counts have no host and are `null` for a host-bound key.
+A host-bound analytics key always reports on its own host. Omitting `host` selects that host, and naming another host returns `403`. Totals, the previous period, the daily series, rankings, and breakdowns all use the same restriction. A host's top links, top tags, and unusual-traffic items name only links that are on that host now: after a domain deletion moves links to another host, their earlier traffic stays in the old host's totals, but their current host, title, and tags appear only in reports for the new host or without a host. The process-wide `dropped` and `detail_skipped` counts have no host and are `null` for a host-bound key.
 
 The summary and report download accept `link=<id>`. The link must exist within the report's host, which is the key's host restriction or the requested `host`. An unknown link, or one on another host, returns `404`. A per-link report includes the link's blocked requests, has no root path requests or missing paths, and keeps the process-wide `dropped` and `detail_skipped` counts.
 
