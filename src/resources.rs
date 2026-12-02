@@ -78,16 +78,156 @@ pub(crate) fn storage(directory: &Path, database_bytes: u64) -> Storage {
     classify_storage(filesystem_space(directory), database_bytes)
 }
 
-#[cfg(unix)]
-fn filesystem_space(directory: &Path) -> Option<(u64, u64)> {
-    let stat = rustix::fs::statvfs(directory).ok()?;
-    let available = stat.f_bavail.checked_mul(stat.f_frsize)?;
-    let total = stat.f_blocks.checked_mul(stat.f_frsize)?;
+/// Free space that a backup, upload, or restore must leave on the data volume, for the live
+/// database, its journal, and SQLite temporary files.
+pub(crate) const RESERVE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Bytes available to the service user on the filesystem that holds `path`, or `None` when the
+/// filesystem cannot be read or reports an implausible size. `path` must exist.
+pub(crate) fn available_bytes(path: &Path) -> Option<u64> {
+    filesystem_space(path).map(|(available, _)| available)
+}
+
+/// Refuses work that writes about `needed` bytes on the filesystem that holds `path` when less
+/// than that plus `RESERVE_BYTES` is available, so the live database never runs out of space
+/// because of it. Unknown free space does not refuse, including a filesystem without a size such
+/// as an unlimited tmpfs; the write itself then fails cleanly. The first unknown reading is
+/// logged once, so an operator knows that the check is skipped.
+pub(crate) fn ensure_space(path: &Path, needed: u64) -> std::io::Result<()> {
+    static UNKNOWN: std::sync::Once = std::sync::Once::new();
+    let available = available_bytes(path);
+    if available.is_none() {
+        UNKNOWN.call_once(|| {
+            tracing::warn!(
+                "the data volume reports no usable free space; free-space checks for backups, \
+                 uploads, and restores are skipped"
+            );
+        });
+    }
+    match available {
+        Some(available) if available < needed.saturating_add(RESERVE_BYTES) => {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "not enough free space on the data volume for this operation",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `error` is a refusal from `ensure_space` or another full-volume error.
+pub(crate) fn storage_full(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::StorageFull)
+}
+
+/// The fields of a `statvfs` reading that free space depends on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reading {
+    /// `f_blocks`: the size of the filesystem in fragments.
+    pub(crate) blocks: u64,
+    /// `f_bavail`: fragments available to an unprivileged user.
+    pub(crate) available: u64,
+    /// `f_frsize`: the fragment size in bytes.
+    pub(crate) fragment: u64,
+}
+
+/// Available and total bytes of a reading, or `None` when the reading cannot describe a real
+/// filesystem: no blocks (an unlimited tmpfs, some overlay, FUSE, and network filesystems), no
+/// fragment size, more available than total blocks, or a size that overflows.
+fn plausible(reading: Reading) -> Option<(u64, u64)> {
+    if reading.blocks == 0 || reading.fragment == 0 || reading.available > reading.blocks {
+        return None;
+    }
+    let available = reading.available.checked_mul(reading.fragment)?;
+    let total = reading.blocks.checked_mul(reading.fragment)?;
     Some((available, total))
 }
 
+/// Free space reported for directories in tests, so a test can simulate a nearly full volume
+/// without filling one, or a filesystem with an implausible reading. Each override applies to its
+/// directory tree until it is dropped.
+#[cfg(test)]
+pub(crate) mod test_space {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    use super::Reading;
+
+    static LIMITS: Mutex<Vec<(PathBuf, Reading)>> = Mutex::new(Vec::new());
+
+    pub(crate) struct Limit(PathBuf);
+
+    fn canonical(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+    }
+
+    /// A volume with `available` free bytes.
+    pub(crate) fn limit(directory: &Path, available: u64) -> Limit {
+        reading(
+            directory,
+            Reading {
+                blocks: u64::MAX,
+                available,
+                fragment: 1,
+            },
+        )
+    }
+
+    /// A volume that returns this `statvfs` reading.
+    pub(crate) fn reading(directory: &Path, reading: Reading) -> Limit {
+        let directory = canonical(directory);
+        LIMITS.lock().unwrap().push((directory.clone(), reading));
+        Limit(directory)
+    }
+
+    impl Drop for Limit {
+        fn drop(&mut self) {
+            LIMITS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(directory, _)| *directory != self.0);
+        }
+    }
+
+    /// The override for `path`; the most specific directory wins.
+    pub(super) fn get(path: &Path) -> Option<Reading> {
+        let path = canonical(path);
+        LIMITS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(directory, _)| path.starts_with(directory))
+            .max_by_key(|(directory, _)| directory.components().count())
+            .map(|(_, reading)| *reading)
+    }
+}
+
+/// Available and total bytes of the filesystem that holds `directory`, or `None` when it cannot
+/// be read or its reading is implausible.
+fn filesystem_space(directory: &Path) -> Option<(u64, u64)> {
+    #[cfg(test)]
+    if let Some(reading) = test_space::get(directory) {
+        return plausible(reading);
+    }
+    plausible(read_filesystem(directory)?)
+}
+
+#[cfg(unix)]
+fn read_filesystem(directory: &Path) -> Option<Reading> {
+    let stat = rustix::fs::statvfs(directory).ok()?;
+    Some(Reading {
+        blocks: stat.f_blocks,
+        available: stat.f_bavail,
+        fragment: stat.f_frsize,
+    })
+}
+
 #[cfg(not(unix))]
-fn filesystem_space(_: &Path) -> Option<(u64, u64)> {
+fn read_filesystem(_: &Path) -> Option<Reading> {
     None
 }
 
@@ -156,11 +296,13 @@ impl CpuSampler {
         let mut started = Instant::now();
         let mut window = first;
         loop {
+            crate::supervisor::waiting(Some(window));
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|stopped| *stopped) => return,
                 () = tokio::time::sleep(window) => {}
             }
+            crate::supervisor::run_started();
             let after = read_counters_blocking().await;
             let taken = Instant::now();
             let mut cpu = compare(
@@ -175,6 +317,7 @@ impl CpuSampler {
                 .ok()
                 .map(|elapsed| elapsed.as_secs());
             *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(Sample { cpu, taken });
+            crate::supervisor::run_finished(Some(interval));
             before = after;
             started = taken;
             window = interval;
@@ -360,6 +503,47 @@ mod tests {
         assert_eq!(unknown.status, StorageStatus::Unavailable);
         assert_eq!(unknown.available_bytes, None);
         assert_eq!(unknown.total_bytes, None);
+    }
+
+    #[test]
+    fn implausible_filesystem_readings_count_as_unknown_space() {
+        let reading = |blocks, available, fragment| Reading {
+            blocks,
+            available,
+            fragment,
+        };
+        assert_eq!(
+            plausible(reading(1000, 250, 4096)),
+            Some((250 * 4096, 1000 * 4096))
+        );
+        // A full volume is a real reading.
+        assert_eq!(plausible(reading(1000, 0, 4096)), Some((0, 1000 * 4096)));
+        for implausible in [
+            // An unlimited tmpfs and some overlay or FUSE filesystems report no blocks.
+            reading(0, 0, 4096),
+            reading(0, 10, 4096),
+            reading(1000, 10, 0),
+            reading(1000, 1001, 4096),
+            reading(u64::MAX, 2, 4096),
+        ] {
+            assert_eq!(plausible(implausible), None, "{implausible:?}");
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        {
+            let _unknown = test_space::reading(path, reading(0, 0, 4096));
+            assert_eq!(available_bytes(path), None);
+            assert_eq!(storage(path, 0).status, StorageStatus::Unavailable);
+            // Unknown space never refuses, however much the work needs.
+            ensure_space(path, u64::MAX).unwrap();
+            ensure_space(path, 0).unwrap();
+        }
+        let _full = test_space::reading(path, reading(1000, 0, 4096));
+        assert_eq!(available_bytes(path), Some(0));
+        let refused = ensure_space(path, 0).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::StorageFull);
+        assert!(storage_full(&refused));
     }
 
     #[cfg(unix)]

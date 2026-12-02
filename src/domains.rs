@@ -5,7 +5,7 @@ use serde::Serialize;
 use sqlx::{Executor, Sqlite, SqlitePool};
 use url::Url;
 
-use crate::input::{PublicHosts, normalize_host, valid_target};
+use crate::input::{PublicHosts, normalize_host, valid_slug, valid_target};
 
 const MAX_MANAGED_DOMAINS: i64 = 256;
 
@@ -68,6 +68,23 @@ pub(crate) async fn active_hosts<'e>(
             .map(|(host, _)| host),
     );
     Ok(active)
+}
+
+/// Whether a host is configured: listed in `PUBLIC_HOSTS` or a managed domain, enabled or not.
+/// Keys bound to a host that is no longer configured are refused, so re-adding the host later
+/// cannot revive them.
+pub(crate) async fn configured<'e>(
+    executor: impl Executor<'e, Database = Sqlite>,
+    hosts: &PublicHosts,
+    host: &str,
+) -> Result<bool, sqlx::Error> {
+    if hosts.contains(host) {
+        return Ok(true);
+    }
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM domains WHERE host = ?)")
+        .bind(host)
+        .fetch_one(executor)
+        .await
 }
 
 pub(crate) async fn lookup(
@@ -143,17 +160,52 @@ pub(crate) fn canonical_origin(host: &str, origin: &str) -> Option<String> {
 }
 
 pub(crate) fn fallback_loops(host: &str, path: &str, target: &str) -> bool {
-    Url::parse(target).is_ok_and(|url| {
-        url.path() == path && url.host_str().and_then(normalize_host).as_deref() == Some(host)
-    })
+    path_on_host(host, target).is_some_and(|target| target == path)
 }
 
-fn default_domain(host: &str, local_port: u16) -> Domain {
-    let loopback = host == "localhost"
+/// Whether a link's destination leads back to the same link: it names the link's host and
+/// either its exact path or, when the link forwards extra paths, a longer path that the public
+/// listener would route to it. Scheme, query, and fragment do not matter, because the request
+/// would resolve to the same link again, as browsers normalize the path the same way. Another
+/// port is another service, except the default ports, which a reverse proxy serves, and any
+/// port of a loopback host, where local setups name the listener's own port.
+pub(crate) fn destination_loops(host: &str, slug: &str, forward_path: bool, target: &str) -> bool {
+    let Ok(url) = Url::parse(target) else {
+        return false;
+    };
+    if url.host_str().and_then(normalize_host).as_deref() != Some(host)
+        || !(matches!(url.port(), None | Some(80 | 443)) || loopback_host(host))
+    {
+        return false;
+    }
+    let Some(path) = url.path().strip_prefix('/') else {
+        return false;
+    };
+    path == slug
+        || (forward_path
+            && path
+                .strip_prefix(slug)
+                .is_some_and(|rest| rest.starts_with('/'))
+            && valid_slug(path))
+}
+
+fn loopback_host(host: &str) -> bool {
+    host == "localhost"
         || host
             .trim_matches(['[', ']'])
             .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// The normalized path of `target` when its host is `host`.
+fn path_on_host(host: &str, target: &str) -> Option<String> {
+    let url = Url::parse(target).ok()?;
+    (url.host_str().and_then(normalize_host).as_deref() == Some(host))
+        .then(|| url.path().to_owned())
+}
+
+fn default_domain(host: &str, local_port: u16) -> Domain {
+    let loopback = loopback_host(host);
     let origin = if loopback && local_port == 80 {
         format!("http://{host}")
     } else if loopback {
@@ -211,6 +263,68 @@ mod tests {
             "go.example",
             "/missing",
             "https://other.example/missing"
+        ));
+    }
+
+    #[test]
+    fn a_destination_cannot_lead_back_to_its_own_link() {
+        for target in [
+            "https://go.example/loop",
+            "http://GO.EXAMPLE.:80/loop?x=1#here",
+            "http://go.example:443/loop",
+            "https://go.example/other/../loop",
+        ] {
+            assert!(
+                destination_loops("go.example", "loop", false, target),
+                "{target}"
+            );
+        }
+        for target in [
+            "https://go.example/loop/deeper",
+            "https://go.example/loopy",
+            "https://go.example/Loop",
+            "https://other.example/loop",
+            "https://go.example/",
+            // Another port is another service.
+            "https://go.example:8443/loop",
+        ] {
+            assert!(
+                !destination_loops("go.example", "loop", false, target),
+                "{target}"
+            );
+        }
+        assert!(destination_loops(
+            "go.example",
+            "docs",
+            true,
+            "https://go.example/docs/deeper"
+        ));
+        assert!(!destination_loops(
+            "go.example",
+            "docs",
+            true,
+            "https://go.example/docsearch"
+        ));
+        // `/docs/` and `/docs//x` are not valid paths for the link, so they reach the missing
+        // page instead of the link.
+        for target in ["https://go.example/docs/", "https://go.example/docs//x"] {
+            assert!(
+                !destination_loops("go.example", "docs", true, target),
+                "{target}"
+            );
+        }
+        // On a loopback host the listener's own port leads back.
+        assert!(destination_loops(
+            "localhost",
+            "loop",
+            false,
+            "http://localhost:8080/loop"
+        ));
+        assert!(destination_loops(
+            "go.example",
+            "team/docs",
+            false,
+            "https://go.example/team/docs"
         ));
     }
 

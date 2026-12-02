@@ -183,7 +183,7 @@
     } finally {
       changing = false;
     }
-    if (message === 'invalidPassword') await failPassword('next', message);
+    if (message === 'invalidPassword' || message === 'admPasswordUnchanged') await failPassword('next', message);
     else if (message === 'invalidCredentials') await failPassword('current', 'incorrectCurrentPassword');
     else if (message) await failPassword('current', message);
   }

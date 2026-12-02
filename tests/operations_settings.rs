@@ -10,9 +10,9 @@ use axum::{
 };
 use serde_json::{Value, json};
 use shortcircuit::{
-    AdminConfig, AdminServices, Auth, BootstrapKind, Monitor, Notifier, Operations,
-    OperationsEnvironment, PublicHosts, RuntimeSettings, TitleLookup, admin_router_with,
-    open_database,
+    AdminConfig, AdminServices, Auth, BootstrapKind, Jobs, Monitor, Notifier, Operations,
+    OperationsEnvironment, PublicHosts, RuntimeSettings, Supervisor, TitleLookup,
+    admin_router_with, open_database,
 };
 use sqlx::SqlitePool;
 use tokio::sync::watch;
@@ -36,6 +36,10 @@ struct App {
 
 impl App {
     async fn start(container: &[(&str, &str)]) -> Self {
+        Self::start_with(container, None).await
+    }
+
+    async fn start_with(container: &[(&str, &str)], jobs: Option<Jobs>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("operations.db");
         let pool = open_database(&database).await.unwrap();
@@ -53,7 +57,13 @@ impl App {
             PublicHosts::parse("go.example").unwrap(),
             AdminConfig::new(ORIGIN, 8080).unwrap(),
             AdminServices {
-                operations: Some(Operations::new(database).with_settings(settings.clone())),
+                operations: Some({
+                    let operations = Operations::new(database).with_settings(settings.clone());
+                    match jobs {
+                        Some(jobs) => operations.with_jobs(jobs),
+                        None => operations,
+                    }
+                }),
                 monitor: Some(monitor.clone()),
                 titles: Some(TitleLookup::new(&settings)),
                 notifications: Some(notifier),
@@ -543,4 +553,51 @@ async fn invalid_changes_and_api_keys_are_refused() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method}");
     }
     assert_eq!(app.settings().await["monitor_enabled"]["value"], false);
+}
+
+#[tokio::test]
+async fn diagnostics_report_job_heartbeats_and_restarts() {
+    let (_stop, receiver) = watch::channel(false);
+    let supervisor = Supervisor::new(receiver.clone(), None);
+    let app = App::start_with(&[], Some(supervisor.jobs())).await;
+    let sampler = Operations::new(app._temp.path().join("operations.db"));
+    let _sampler = supervisor.supervise("sampler", Duration::from_secs(60), {
+        let receiver = receiver.clone();
+        move || sampler.sample_resources(receiver.clone())
+    });
+    let _failing = supervisor.supervise("titles", Duration::from_secs(60), || async {
+        panic!("synthetic job failure")
+    });
+    let jobs = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let diagnostics = body(app.call(Method::GET, "/api/v1/system", None).await).await;
+            let jobs = diagnostics["background_jobs"].clone();
+            if jobs[1]["restarts"].as_u64().unwrap_or_default() >= 1
+                && jobs[1]["state"] == "restarting"
+            {
+                break jobs;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the restart is reported");
+    let sampler = &jobs[0];
+    assert_eq!(sampler["name"], "sampler");
+    assert!(
+        ["waiting", "running"].contains(&sampler["state"].as_str().unwrap()),
+        "{sampler}"
+    );
+    assert_eq!(sampler["restarts"], 0);
+    assert_eq!(sampler["last_error"], Value::Null);
+    let titles = &jobs[1];
+    assert_eq!(titles["name"], "titles");
+    assert_eq!(titles["state"], "restarting");
+    assert_eq!(titles["last_error"], "panicked");
+    assert!(titles["last_error_at"].as_u64().is_some());
+    assert_eq!(titles["next_run_at"], Value::Null);
+    // Without supervised jobs the field is absent.
+    let plain = App::start(&[]).await;
+    let diagnostics = body(plain.call(Method::GET, "/api/v1/system", None).await).await;
+    assert!(diagnostics.get("background_jobs").is_none());
 }

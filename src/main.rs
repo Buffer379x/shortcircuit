@@ -11,18 +11,23 @@ use std::{
 
 use shortcircuit::{
     ADMIN_MAX_CONNECTIONS, AdminConfig, AdminServices, Analytics, Auth, BackupSchedule,
-    BootstrapKind, JobReports, ListenerLimits, Monitor, Notifier, Operations,
+    BootstrapKind, Finished, JobReports, ListenerLimits, Monitor, Notifier, Operations,
     OperationsEnvironment, PUBLIC_MAX_CONNECTIONS, PublicControls, PublicHosts, RateLimit,
-    RuntimeSettings, TitleLookup, TrustedProxies, admin_router_with, apply_pending_restore,
-    connection_budgets, create_snapshot, data_lock, install_panic_hook, open_database_with_timeout,
-    public_router_with_controls, raise_open_file_limit, restore_snapshot, serve_listener,
-    supervise,
+    RuntimeSettings, Supervisor, TitleLookup, TrustedProxies, admin_router_with,
+    apply_pending_restore, connection_budgets, create_snapshot, data_lock, install_panic_hook,
+    open_database_with_timeout, public_router_with_controls, raise_open_file_limit,
+    restore_snapshot, serve_listener,
 };
 use tokio::{net::TcpListener, sync::watch, time};
 use tracing_subscriber::EnvFilter;
 
 type AppError = Box<dyn Error + Send + Sync>;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// How long the analytics writer may take to write the queue after HTTP shutdown.
+const ANALYTICS_FLUSH: Duration = Duration::from_secs(5);
+/// The unit of the run limits passed to `supervise`. A run longer than its job's limit shows the
+/// job as stale in diagnostics.
+const MINUTE: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn bind_address(variable: &str, default: &str) -> Result<SocketAddr, AppError> {
@@ -182,12 +187,34 @@ async fn serve() -> Result<(), AppError> {
     if let Some(applied) = restore_applied {
         Operations::record_startup_restore(&pool, applied).await;
     }
+    // Keys bound to a host that is not configured are refused; a host missing from
+    // PUBLIC_HOSTS may be a configuration mistake, so this only warns and stores nothing.
+    match Auth::new(pool.clone())
+        .keys_with_unavailable_host(&hosts)
+        .await
+    {
+        Ok(keys) if keys.is_empty() => {}
+        Ok(keys) => tracing::warn!(
+            count = keys.len(),
+            "API keys are bound to domains that are not configured or were deleted; they are refused"
+        ),
+        Err(_) => tracing::warn!("could not check the domains of API keys"),
+    }
     // Each job reads the effective settings and idles while its feature is off.
     let notifier = Notifier::new(&settings);
     let titles = TitleLookup::new(&settings);
     let monitor = Monitor::new(&settings, notifier.clone());
     let backup_schedule = BackupSchedule::new(&settings, notifier.clone());
-    let operations = Operations::new(database.clone()).with_settings(settings.clone());
+    let (stop, receiver) = watch::channel(false);
+    // Each job restarts after a panic and reports its heartbeat to diagnostics; aborting its
+    // supervisor also stops the job.
+    let supervisor = Supervisor::new(
+        receiver.clone(),
+        Some(JobReports::new(pool.clone(), notifier.clone())),
+    );
+    let operations = Operations::new(database.clone())
+        .with_settings(settings.clone())
+        .with_jobs(supervisor.jobs());
     // Listen only after restores and migrations, so early requests are refused, not stalled.
     let public_socket = TcpListener::bind(public_addr).await?;
     let public_port = public_socket.local_addr()?.port();
@@ -211,6 +238,8 @@ async fn serve() -> Result<(), AppError> {
         Err(env::VarError::NotPresent) => config,
         Err(error) => return Err(error.into()),
     };
+    // Request heads the HTTP parser refuses count toward the unauthenticated admin budget.
+    let admin_limits = admin_limits.with_malformed_requests(config.malformed_requests());
 
     let admin_socket = TcpListener::bind(admin_addr).await?;
     tracing::info!(
@@ -220,14 +249,37 @@ async fn serve() -> Result<(), AppError> {
         "ShortCircuit ready"
     );
 
-    let (analytics, mut writer) = Analytics::start(pool.clone()).await?;
-    let (stop, receiver) = watch::channel(false);
-    // Each job restarts after a panic; aborting its supervisor also stops the job.
-    let reports = Some(JobReports::new(pool.clone(), notifier.clone()));
+    let (analytics, analytics_jobs) = Analytics::prepare(pool.clone()).await?;
+    // The writer has its own stop signal, so it writes the queue after HTTP shutdown even while
+    // lingering connections still hold analytics handles.
+    let (writer_stop, writer_stopped) = watch::channel(false);
+    let mut writer = {
+        let jobs = analytics_jobs.clone();
+        let stopped = writer_stopped.clone();
+        supervisor
+            .with_stop(writer_stopped)
+            .supervise("analytics_writer", MINUTE * 2, move || {
+                jobs.writer(stopped.clone())
+            })
+    };
+    let mut retention = {
+        let jobs = analytics_jobs.clone();
+        let receiver = receiver.clone();
+        supervisor.supervise("retention", MINUTE * 5, move || {
+            jobs.retention(receiver.clone())
+        })
+    };
+    let mut storage_check = {
+        let jobs = analytics_jobs.clone();
+        let receiver = receiver.clone();
+        supervisor.supervise("storage_check", MINUTE * 2, move || {
+            jobs.storage_check(receiver.clone())
+        })
+    };
     let sampler = {
         let operations = operations.clone();
         let receiver = receiver.clone();
-        supervise("sampler", receiver.clone(), reports.clone(), move || {
+        supervisor.supervise("sampler", MINUTE, move || {
             operations.sample_resources(receiver.clone())
         })
     };
@@ -235,7 +287,7 @@ async fn serve() -> Result<(), AppError> {
         let monitor = monitor.clone();
         let pool = pool.clone();
         let receiver = receiver.clone();
-        supervise("monitor", receiver.clone(), reports.clone(), move || {
+        supervisor.supervise("monitor", MINUTE * 15, move || {
             let (monitor, pool, receiver) = (monitor.clone(), pool.clone(), receiver.clone());
             async move { monitor.run(pool, receiver).await }
         })
@@ -249,22 +301,17 @@ async fn serve() -> Result<(), AppError> {
             .map_or_else(|| PathBuf::from("."), PathBuf::from);
         // Only the counter, so the notifier never keeps the analytics writer alive.
         let dropped = analytics.dropped_counter();
-        supervise(
-            "notifications",
-            receiver.clone(),
-            reports.clone(),
-            move || {
-                let (notifier, pool, receiver) = (notifier.clone(), pool.clone(), receiver.clone());
-                let (directory, dropped) = (directory.clone(), dropped.clone());
-                async move { notifier.run(pool, directory, Some(dropped), receiver).await }
-            },
-        )
+        supervisor.supervise("notifications", MINUTE * 15, move || {
+            let (notifier, pool, receiver) = (notifier.clone(), pool.clone(), receiver.clone());
+            let (directory, dropped) = (directory.clone(), dropped.clone());
+            async move { notifier.run(pool, directory, Some(dropped), receiver).await }
+        })
     };
     let title_job = {
         let titles = titles.clone();
         let pool = pool.clone();
         let receiver = receiver.clone();
-        supervise("titles", receiver.clone(), reports.clone(), move || {
+        supervisor.supervise("titles", MINUTE * 15, move || {
             let (titles, pool, receiver) = (titles.clone(), pool.clone(), receiver.clone());
             async move { titles.run(pool, receiver).await }
         })
@@ -273,7 +320,7 @@ async fn serve() -> Result<(), AppError> {
         let pool = pool.clone();
         let directory = database.with_file_name("backups");
         let receiver = receiver.clone();
-        supervise("backups", receiver.clone(), reports, move || {
+        supervisor.supervise("backups", MINUTE * 120, move || {
             backup_schedule
                 .clone()
                 .run(pool.clone(), directory.clone(), receiver.clone())
@@ -319,17 +366,52 @@ async fn serve() -> Result<(), AppError> {
     let result = tokio::select! {
         result = async { tokio::try_join!(public, admin) } => result.map(|_| ()),
         () = stop_deadline => {
-            tracing::warn!("HTTP shutdown deadline reached");
+            tracing::warn!("HTTP shutdown deadline reached; closing the remaining connections");
             Ok(())
         }
     };
-    match time::timeout(Duration::from_secs(2), &mut writer).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => tracing::warn!("analytics writer stopped unexpectedly"),
+    // Events from connections that are still open after this count as dropped.
+    let failures = analytics_jobs.write_failures();
+    writer_stop.send_replace(true);
+    // The supervised writer drains the queue on its signal. One stopped while it waited to
+    // restart after a panic did not, so a last pass writes what it left, and the log says so.
+    let flushed = async {
+        if (&mut writer).await.is_err() {
+            tracing::warn!("analytics writer stopped unexpectedly");
+        }
+        analytics_jobs.finish(failures).await
+    };
+    match time::timeout(ANALYTICS_FLUSH, flushed).await {
+        Ok(Finished {
+            lost: 0,
+            restarting,
+        }) => {
+            tracing::info!(restarting, "analytics queue written");
+        }
+        Ok(Finished { lost, restarting }) => tracing::warn!(
+            lost,
+            restarting,
+            "analytics events could not be written at shutdown; they count as dropped"
+        ),
         Err(_) => {
             writer.abort();
-            tracing::warn!("analytics flush deadline reached");
+            tracing::warn!(
+                "analytics flush deadline reached; queued analytics events were not written"
+            );
         }
+    }
+    // Retention and the storage check stop between chunks once `stop` is set.
+    let analytics_background = async {
+        let _ = (&mut retention).await;
+        let _ = (&mut storage_check).await;
+    };
+    if time::timeout(Duration::from_secs(2), analytics_background)
+        .await
+        .is_err()
+    {
+        retention.abort();
+        storage_check.abort();
+        tracing::warn!("analytics retention shutdown deadline reached");
     }
     for task in [monitoring, title_job, notification_job, sampler] {
         task.abort();

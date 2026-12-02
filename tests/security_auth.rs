@@ -653,8 +653,8 @@ async fn creating_a_key_needs_the_current_password() {
             json!({"current_password": "not-the-password", "name": "thief", "scopes": ["read"]}),
         )
         .await;
-    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(body(wrong).await["code"], "invalid_credentials");
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body(wrong).await["code"], "invalid_current_password");
     let keys: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_api_keys")
         .fetch_one(&app.pool)
         .await
@@ -1003,7 +1003,7 @@ async fn a_failed_reset_keeps_the_staged_restore_and_a_set_aside_one_never_activ
             json!({"current_password": "not-the-password", "password": NEW_PASSWORD}),
         )
         .await;
-    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     let recovery = app
         .anonymous(
             "/api/v1/auth/recover",
@@ -1035,4 +1035,621 @@ async fn a_failed_reset_keeps_the_staged_restore_and_a_set_aside_one_never_activ
     assert!(!held.exists());
     let pool = open_database(&app.database).await.unwrap();
     assert!(Auth::new(pool).login("Owner", PASSWORD).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_wrong_current_password_gets_one_answer_and_keeps_the_session() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let key = body(
+        app.create_key(
+            &owner,
+            json!({"current_password": PASSWORD, "name": "rotating", "scopes": ["read"]}),
+        )
+        .await,
+    )
+    .await;
+    let id = key["key"]["id"].as_i64().unwrap();
+    let wrong = "not-the-current-password";
+    for (path, input) in [
+        (
+            "/api/v1/auth/password".to_owned(),
+            json!({"current_password": wrong, "password": NEW_PASSWORD}),
+        ),
+        (
+            "/api/v1/keys".to_owned(),
+            json!({"current_password": wrong, "name": "other", "scopes": ["read"]}),
+        ),
+        (
+            format!("/api/v1/keys/{id}/rotate"),
+            json!({"current_password": wrong}),
+        ),
+        (
+            "/api/v1/system/backup/authorize".to_owned(),
+            json!({"password": wrong}),
+        ),
+        (
+            "/api/v1/settings/operations/authorize".to_owned(),
+            json!({"password": wrong}),
+        ),
+    ] {
+        let response = app.call(&owner, Method::POST, &path, Some(input)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        assert!(
+            response.headers().get(header::WWW_AUTHENTICATE).is_none(),
+            "{path}"
+        );
+        assert_eq!(
+            body(response).await["code"],
+            "invalid_current_password",
+            "{path}"
+        );
+    }
+    // The session still works, and the refused password change is audited.
+    let listed = app.call(&owner, Method::GET, "/api/v1/keys", None).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    assert!(
+        app.audit()
+            .await
+            .iter()
+            .any(|entry| entry.0 == "password_change" && entry.2 == "rejected")
+    );
+
+    // A new password must differ from the current one.
+    let unchanged = app
+        .change_password(
+            &owner,
+            json!({"current_password": PASSWORD, "password": PASSWORD}),
+        )
+        .await;
+    assert_eq!(unchanged.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body(unchanged).await["code"], "password_unchanged");
+    assert_eq!(
+        app.bearer(key["token"].as_str().unwrap()).await,
+        StatusCode::OK
+    );
+    let changed = app
+        .change_password(
+            &owner,
+            json!({"current_password": PASSWORD, "password": NEW_PASSWORD}),
+        )
+        .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    // An ended session is still an authentication problem.
+    let ended = app
+        .change_password(
+            &owner,
+            json!({"current_password": NEW_PASSWORD, "password": RECOVERED_PASSWORD}),
+        )
+        .await;
+    assert_eq!(ended.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn keys_of_a_missing_host_return_with_it_and_keys_of_a_deleted_domain_do_not() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let bound = body(
+        app.create_key(
+            &owner,
+            json!({"current_password": PASSWORD, "name": "bound", "scopes": ["read"], "host": "go.example"}),
+        )
+        .await,
+    )
+    .await;
+    let token = bound["token"].as_str().unwrap().to_owned();
+    let id = bound["key"]["id"].as_i64().unwrap();
+    let open = body(
+        app.create_key(
+            &owner,
+            json!({"current_password": PASSWORD, "name": "open", "scopes": ["read"]}),
+        )
+        .await,
+    )
+    .await;
+    let open_token = open["token"].as_str().unwrap().to_owned();
+    assert_eq!(bound["key"]["host_unavailable"], false);
+    // A host that is neither listed nor managed is refused when the key is written.
+    let unknown = app
+        .create_key(
+            &owner,
+            json!({"current_password": PASSWORD, "name": "x", "scopes": ["read"], "host": "gone.example"}),
+        )
+        .await;
+    assert_eq!(unknown.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body(unknown).await["code"], "invalid_host");
+
+    let router = |hosts: &str| {
+        admin_router_with(
+            app.pool.clone(),
+            PublicHosts::parse(hosts).unwrap(),
+            AdminConfig::new(ORIGIN, 8080).unwrap(),
+            AdminServices::default(),
+        )
+    };
+    let bearer = |router: Router, token: String| async move {
+        send(
+            &router,
+            Method::GET,
+            "/api/v1/links",
+            &[("authorization", &format!("Bearer {token}"))],
+            None,
+            None,
+        )
+        .await
+        .status()
+    };
+    let browser = [
+        ("cookie", owner.cookie.as_str()),
+        ("origin", ORIGIN),
+        ("x-csrf-token", owner.csrf.as_str()),
+    ];
+    let flagged = |router: Router| {
+        let headers = browser;
+        async move {
+            let listed =
+                body(send(&router, Method::GET, "/api/v1/keys", &headers, None, None).await).await;
+            listed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|key| key["host_unavailable"] == true)
+                .map(|key| key["id"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        }
+    };
+    let rotate = |router: Router| {
+        let headers = browser;
+        async move {
+            send(
+                &router,
+                Method::POST,
+                &format!("/api/v1/keys/{id}/rotate"),
+                &headers,
+                Some(json!({"current_password": PASSWORD})),
+                None,
+            )
+            .await
+            .status()
+        }
+    };
+    // The host is missing from PUBLIC_HOSTS, for example after a typo: the bound key is refused,
+    // flagged, and not rotated, but nothing is stored.
+    let without = router("other.example");
+    assert_eq!(
+        bearer(without.clone(), token.clone()).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        bearer(without.clone(), open_token.clone()).await,
+        StatusCode::OK
+    );
+    assert_eq!(flagged(without.clone()).await, [id]);
+    assert_eq!(
+        rotate(without.clone()).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let marked: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_api_keys WHERE host_removed = 1")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(marked, 0);
+    // Correcting the configuration re-enables the key.
+    assert_eq!(app.bearer(&token).await, StatusCode::OK);
+    assert!(flagged(app.admin.clone()).await.is_empty());
+
+    // Deleting the domain in the app retires its keys for good, although the host stays in
+    // PUBLIC_HOSTS and is served with default settings.
+    let deleted = app
+        .call(
+            &owner,
+            Method::DELETE,
+            "/api/v1/catalog/domains",
+            Some(json!({"host": "go.example", "links": "none", "expected_links": 0})),
+        )
+        .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(app.bearer(&token).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        bearer(router("go.example"), token.clone()).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(app.bearer(&open_token).await, StatusCode::OK);
+    assert_eq!(flagged(app.admin.clone()).await, [id]);
+    assert_eq!(
+        rotate(app.admin.clone()).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+async fn login_from(app: &App, peer: IpAddr, password: &str) -> Response {
+    send(
+        &app.admin,
+        Method::POST,
+        "/api/v1/auth/login",
+        &[("origin", ORIGIN)],
+        Some(json!({"username": "Owner", "password": password})),
+        Some(peer),
+    )
+    .await
+}
+
+async fn sign_in_rows(app: &App) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT payload FROM notification_outbox WHERE event = 'sign_in' ORDER BY id",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn new_sign_in_clients_are_notified_once_without_their_address() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let first = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+    // Not selected by default: nothing is queued.
+    app.configure_security_webhook(&owner).await;
+    assert_eq!(
+        login_from(&app, first, PASSWORD).await.status(),
+        StatusCode::OK
+    );
+    assert!(sign_in_rows(&app).await.is_empty());
+
+    let owner =
+        session(login_from(&app, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), PASSWORD).await).await;
+    let selected = app
+        .call(
+            &owner,
+            Method::PATCH,
+            "/api/v1/settings/operations",
+            Some(json!({"notification_events": ["security", "sign_in"]})),
+        )
+        .await;
+    assert_eq!(selected.status(), StatusCode::OK);
+    // The first client is already known; a refused attempt is not a sign-in.
+    assert_eq!(
+        login_from(&app, first, PASSWORD).await.status(),
+        StatusCode::OK
+    );
+    let second = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 44));
+    assert_eq!(
+        login_from(&app, second, "wrong-password-example")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(sign_in_rows(&app).await.is_empty());
+    for _ in 0..2 {
+        assert_eq!(
+            login_from(&app, second, PASSWORD).await.status(),
+            StatusCode::OK
+        );
+    }
+    let rows = sign_in_rows(&app).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0], r#"{"client":"new"}"#);
+    assert!(!rows[0].contains("192.0.2") && !rows[0].contains("Owner"));
+}
+
+#[tokio::test]
+async fn the_policy_simulator_needs_the_read_scope() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let link = body(
+        app.call(
+            &owner,
+            Method::POST,
+            "/api/v1/links",
+            Some(json!({"host": "go.example", "slug": "simulated", "target": "https://example.com/a"})),
+        )
+        .await,
+    )
+    .await;
+    let path = format!("/api/v1/links/{}/policy/simulate", link["id"]);
+    let draft = json!({"policy": {}});
+    let simulate = |scopes: Value| {
+        let app = &app;
+        let owner = &owner;
+        let path = path.clone();
+        let draft = draft.clone();
+        async move {
+            let key = body(
+                app.create_key(
+                    owner,
+                    json!({"current_password": PASSWORD, "name": "simulator", "scopes": scopes}),
+                )
+                .await,
+            )
+            .await;
+            let token = key["token"].as_str().unwrap();
+            send(
+                &app.admin,
+                Method::POST,
+                &path,
+                &[("authorization", &format!("Bearer {token}"))],
+                Some(draft),
+                None,
+            )
+            .await
+        }
+    };
+    let reader = simulate(json!(["read"])).await;
+    assert_eq!(reader.status(), StatusCode::OK);
+    assert_eq!(body(reader).await["target"], "https://example.com/a");
+    // A write-only key cannot read the destination, so it cannot simulate it either.
+    let writer = simulate(json!(["write"])).await;
+    assert_eq!(writer.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body(writer).await["code"], "insufficient_scope");
+    // Other POST routes keep needing the write scope.
+    let token = body(
+        app.create_key(
+            &owner,
+            json!({"current_password": PASSWORD, "name": "reader", "scopes": ["read"]}),
+        )
+        .await,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let create = send(
+        &app.admin,
+        Method::POST,
+        "/api/v1/links",
+        &[("authorization", &format!("Bearer {token}"))],
+        Some(json!({"host": "go.example", "slug": "nope", "target": "https://example.com/b"})),
+        None,
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn loopback_sessions_use_a_cookie_per_admin_port() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = open_database(&temp.path().join("loopback.db"))
+        .await
+        .unwrap();
+    let router = |origin: &str| {
+        admin_router_with(
+            pool.clone(),
+            PublicHosts::parse("localhost").unwrap(),
+            AdminConfig::new(origin, 8080).unwrap(),
+            AdminServices::default(),
+        )
+    };
+    let token = Auth::new(pool.clone())
+        .issue_bootstrap(BootstrapKind::Setup)
+        .await
+        .unwrap();
+    let first = router("http://localhost:8081");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/setup")
+        .header(header::HOST, "localhost:8081")
+        .header("origin", "http://localhost:8081")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"token": token, "username": "Owner", "password": PASSWORD}).to_string(),
+        ))
+        .unwrap();
+    let created = first.clone().oneshot(request).await.unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let cookie = created.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(cookie.starts_with("shortcircuit_session_8081="), "{cookie}");
+    assert!(!cookie.contains("Secure"));
+    let pair = cookie.split(';').next().unwrap().to_owned();
+    let status = |router: Router, host: &'static str, cookie: String| async move {
+        let request = Request::builder()
+            .uri("/api/v1/auth/session")
+            .header(header::HOST, host)
+            .header("cookie", cookie)
+            .body(Body::empty())
+            .unwrap();
+        body(router.oneshot(request).await.unwrap()).await["user"].is_object()
+    };
+    assert!(status(first.clone(), "localhost:8081", pair.clone()).await);
+    // A second loopback instance on another port ignores the first one's session cookie.
+    assert!(
+        !status(
+            router("http://localhost:9081"),
+            "localhost:9081",
+            pair.clone()
+        )
+        .await
+    );
+    // The unscoped name from earlier releases is not accepted.
+    let legacy = pair.replacen("shortcircuit_session_8081=", "shortcircuit_session=", 1);
+    assert!(!status(first, "localhost:8081", legacy).await);
+}
+
+#[tokio::test]
+async fn the_backup_download_is_a_form_post_and_the_get_route_stays() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let authorize = || async {
+        let response = app
+            .call(
+                &owner,
+                Method::POST,
+                "/api/v1/system/backup/authorize",
+                Some(json!({"password": PASSWORD})),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    };
+    let form_from = |fields: String, origin: &'static str, site: &'static str| {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/system/backup")
+            .header(header::HOST, HOST)
+            .header("origin", origin)
+            .header("cookie", &owner.cookie)
+            .header("sec-fetch-site", site)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(fields))
+            .unwrap();
+        app.admin.clone().oneshot(request)
+    };
+    let form = |fields: String, origin: &'static str| form_from(fields, origin, "same-origin");
+    authorize().await;
+    // The token travels in the form, because a native form cannot send the header.
+    for (fields, origin, status, code) in [
+        (String::new(), ORIGIN, StatusCode::FORBIDDEN, "invalid_csrf"),
+        (
+            "csrf=0".to_owned(),
+            ORIGIN,
+            StatusCode::FORBIDDEN,
+            "invalid_csrf",
+        ),
+        (
+            format!("csrf={}&csrf={}", owner.csrf, owner.csrf),
+            ORIGIN,
+            StatusCode::FORBIDDEN,
+            "invalid_csrf",
+        ),
+        (
+            format!("csrf={}", owner.csrf),
+            "https://evil.example",
+            StatusCode::FORBIDDEN,
+            "invalid_origin",
+        ),
+    ] {
+        let response = form(fields, origin).await.unwrap();
+        assert_eq!(response.status(), status);
+        // The interface submits the form into a hidden frame and reads a refusal there, so
+        // only the admin origin may frame these answers.
+        assert_frameable_by_the_interface_only(&response);
+        assert_eq!(body(response).await["code"], code);
+    }
+    // Browsers send `Origin: null` for a form under `Referrer-Policy: no-referrer`; it counts
+    // only for a same-origin request.
+    let cross = form_from(format!("csrf={}", owner.csrf), "null", "same-site")
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body(cross).await["code"], "invalid_origin");
+    let downloaded = form_from(format!("csrf={}", owner.csrf), "null", "same-origin")
+        .await
+        .unwrap();
+    assert_eq!(downloaded.status(), StatusCode::OK);
+    assert_frameable_by_the_interface_only(&downloaded);
+    assert!(
+        downloaded.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+    // The finished transfer frees its slot, and the grant is used up.
+    drop(downloaded);
+    let again = form(format!("csrf={}", owner.csrf), ORIGIN).await.unwrap();
+    assert_eq!(again.status(), StatusCode::FORBIDDEN);
+    // JSON bodies are refused, and the deprecated GET keeps working with a grant.
+    authorize().await;
+    let json = app
+        .call(
+            &owner,
+            Method::POST,
+            "/api/v1/system/backup",
+            Some(json!({"csrf": owner.csrf})),
+        )
+        .await;
+    assert_eq!(json.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let get = app
+        .call(&owner, Method::GET, "/api/v1/system/backup", None)
+        .await;
+    assert_eq!(get.status(), StatusCode::OK);
+    // The deprecated GET says so and names the form as its successor, also when refused, and
+    // keeps the admin frame policy.
+    let deprecated = get.headers().clone();
+    // The finished transfer frees its slot.
+    drop(get);
+    let refused = app
+        .call(&owner, Method::GET, "/api/v1/system/backup", None)
+        .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    for headers in [&deprecated, refused.headers()] {
+        assert_eq!(headers["deprecation"], "@1796083200");
+        assert_eq!(
+            headers[header::LINK],
+            "</api/v1/system/backup>; rel=\"successor-version\""
+        );
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+    }
+    // Other routes keep `DENY` and send no deprecation.
+    let session = app
+        .call(&owner, Method::GET, "/api/v1/auth/session", None)
+        .await;
+    assert_eq!(session.headers()[header::X_FRAME_OPTIONS], "DENY");
+    assert!(!session.headers().contains_key("deprecation"));
+    assert!(
+        session.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+}
+
+fn assert_frameable_by_the_interface_only(response: &Response) {
+    assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(policy.contains("frame-ancestors 'self'"), "{policy}");
+    assert!(
+        policy.contains("require-trusted-types-for 'script'"),
+        "{policy}"
+    );
+}
+
+#[tokio::test]
+async fn logout_clears_the_browser_cache() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let logout = app
+        .call(&owner, Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert_eq!(logout.headers()["clear-site-data"], "\"cache\"");
+    assert_eq!(
+        app.call(&owner, Method::GET, "/api/v1/keys", None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn admin_responses_keep_other_origins_out() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    for path in ["/api/v1/auth/session", "/api/v1/keys", "/"] {
+        let response = app.call(&owner, Method::GET, path, None).await;
+        for name in ["cross-origin-opener-policy", "cross-origin-resource-policy"] {
+            assert_eq!(response.headers()[name], "same-origin", "{path} {name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_admin_policy_requires_trusted_types() {
+    let app = App::start().await;
+    let owner = app.setup().await;
+    let status = app
+        .call(&owner, Method::GET, "/api/v1/auth/session", None)
+        .await;
+    let policy = status.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    // Only the Svelte runtime's policy and the bundled-markup policy may create HTML.
+    assert!(policy.ends_with(
+        "require-trusted-types-for 'script'; trusted-types svelte-trusted-html shortcircuit-markup"
+    ));
+    assert!(!policy.contains("'allow-duplicates'"));
 }

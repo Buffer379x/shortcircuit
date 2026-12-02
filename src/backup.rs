@@ -104,6 +104,15 @@ pub(crate) async fn verified_snapshot(
     let backups_dir = backups_dir.to_owned();
     let staged =
         tokio::task::spawn_blocking(move || StagedSnapshot::reserve(&backups_dir)).await??;
+    // `VACUUM INTO` writes about the used pages of the database. Refuse before it can take the
+    // last free space from the live database on the same volume.
+    let used: i64 = sqlx::query_scalar(
+        "SELECT (page_count - freelist_count) * page_size
+         FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()",
+    )
+    .fetch_one(pool)
+    .await?;
+    crate::resources::ensure_space(&staged.directory, u64::try_from(used).unwrap_or(0))?;
     let filename = staged.database.to_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

@@ -3,7 +3,7 @@
 use axum::{
     Router,
     body::{Body, to_bytes},
-    http::{Request, StatusCode},
+    http::{Request, StatusCode, header},
     response::Response,
 };
 use serde_json::{Value, json};
@@ -374,11 +374,14 @@ async fn refused_destinations_keep_visit_limits_fallbacks_and_history_intact() {
     }))
     .await;
 
-    // The refused limited link consumes nothing.
+    // The refused limited link consumes nothing and answers like a missing path, which here
+    // follows the permitted missing-path fallback.
     for method in ["GET", "GET", "HEAD"] {
+        let refused = app.visit(method, "/limited").await;
+        assert_eq!(refused.status(), StatusCode::FOUND);
         assert_eq!(
-            app.visit(method, "/limited").await.status(),
-            StatusCode::NOT_FOUND
+            refused.headers()[header::LOCATION],
+            "https://example.com/help"
         );
     }
     let used: i64 =
@@ -402,10 +405,10 @@ async fn refused_destinations_keep_visit_limits_fallbacks_and_history_intact() {
         response.headers()["location"],
         "https://example.com/current"
     );
-    assert_eq!(
-        app.visit("GET", "/ruled?via=rule").await.status(),
-        StatusCode::NOT_FOUND
-    );
+    // The refused rule destination answers like a missing path: the permitted fallback.
+    let refused = app.visit("GET", "/ruled?via=rule").await;
+    assert_eq!(refused.status(), StatusCode::FOUND);
+    assert_eq!(refused.headers()["location"], "https://example.com/help");
 
     // A metadata revision with a refused destination cannot be restored.
     let history = json_body(
@@ -433,14 +436,12 @@ async fn refused_destinations_keep_visit_limits_fallbacks_and_history_intact() {
 
     // Once the policy permits the destination, the full allowance is still available.
     app.set_policy(json!({"enabled": false, "rules": []})).await;
-    assert_eq!(
-        app.visit("GET", "/limited").await.status(),
-        StatusCode::FOUND
-    );
-    assert_eq!(
-        app.visit("GET", "/limited").await.status(),
-        StatusCode::NOT_FOUND
-    );
+    let allowed = app.visit("GET", "/limited").await;
+    assert_eq!(allowed.status(), StatusCode::FOUND);
+    assert_eq!(allowed.headers()["location"], target);
+    // Used up, the link answers like a missing path again.
+    let used = app.visit("GET", "/limited").await;
+    assert_eq!(used.headers()["location"], "https://example.com/help");
     let root = app.visit("GET", "/").await;
     assert_eq!(root.headers()["location"], "https://outside.test/home");
 }

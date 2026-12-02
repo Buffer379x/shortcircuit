@@ -300,7 +300,7 @@
         </button>
         <nav class="crumbs" aria-label={tr('navBreadcrumb')}>
           {#if detailId != null}
-            <a href={href('links')}>{tr('navLinks')}</a><Icon name="chevron-right" /><span aria-current="page" class="truncate">{app.crumb}</span>
+            <a href={href('links')}>{tr('navLinks')}</a><Icon name="chevron-right" /><span aria-current="page" class="truncate"><bdi>{app.crumb}</bdi></span>
           {:else if route.page === 'tags'}
             <a href={href('links')}>{tr('navLinks')}</a><Icon name="chevron-right" /><span aria-current="page">{tr('navTags')}</span>
           {/if}

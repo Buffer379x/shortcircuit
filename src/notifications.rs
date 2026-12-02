@@ -30,6 +30,9 @@ use crate::{
 
 const MAX_ATTEMPTS: i64 = 8;
 const MAX_BACKOFF_SECONDS: i64 = 3600;
+/// When a delivery that found the outbound client busy is tried again. A busy client is a local
+/// condition, so it does not spend one of the `MAX_ATTEMPTS`; the row still expires as stale.
+const BUSY_RETRY_SECONDS: i64 = 30;
 /// Undelivered rows older than this are not sent.
 const STALE_SECONDS: i64 = 24 * 60 * 60;
 /// Expired links are reported only for this long after their expiry.
@@ -41,6 +44,10 @@ const SCAN_LIMIT: i64 = 100;
 const MILESTONE_SCAN_LIMIT: i64 = 5_000;
 const MAX_MILESTONES: usize = 10;
 const MAX_FILE_BYTES: u64 = 4097;
+/// Days before an API key expires on which `key_expiring` is sent, with the notice stage that
+/// `admin_api_keys.expiry_notices` records for each, most urgent first. A key gets only the most
+/// urgent stage that is due, so a key already within one day of its expiry gets only that one.
+const KEY_EXPIRY_NOTICES: [(i64, i64); 2] = [(1, 2), (14, 1)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,10 +60,12 @@ pub(crate) enum EventKind {
     JobFailed,
     StorageLow,
     Security,
+    KeyExpiring,
+    SignIn,
 }
 
 impl EventKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::LinkHealth,
         Self::LinkExpiring,
         Self::LinkExpired,
@@ -65,6 +74,8 @@ impl EventKind {
         Self::JobFailed,
         Self::StorageLow,
         Self::Security,
+        Self::KeyExpiring,
+        Self::SignIn,
     ];
 
     fn name(self) -> &'static str {
@@ -77,6 +88,8 @@ impl EventKind {
             Self::JobFailed => "job_failed",
             Self::StorageLow => "storage_low",
             Self::Security => "security",
+            Self::KeyExpiring => "key_expiring",
+            Self::SignIn => "sign_in",
         }
     }
 
@@ -138,6 +151,11 @@ pub(crate) enum Event {
         job: &'static str,
         day: i64,
     },
+    /// A successful sign-in from a client key without a successful sign-in in the known-client
+    /// lifetime of this process. It names neither the client nor the account.
+    SignIn {
+        nonce: u128,
+    },
 }
 
 /// A notification event, from its API name.
@@ -149,7 +167,7 @@ pub(crate) fn event_name(kind: EventKind) -> &'static str {
     kind.name()
 }
 
-/// The event selection when none is saved or configured.
+/// The event selection when none is saved or configured. Sign-ins are opt-in.
 pub(crate) fn default_events(legacy: bool, milestones: bool) -> BTreeSet<EventKind> {
     if legacy {
         return BTreeSet::from([EventKind::LinkHealth]);
@@ -157,6 +175,7 @@ pub(crate) fn default_events(legacy: bool, milestones: bool) -> BTreeSet<EventKi
     EventKind::ALL
         .into_iter()
         .filter(|kind| *kind != EventKind::ClickMilestone || milestones)
+        .filter(|kind| *kind != EventKind::SignIn)
         .collect()
 }
 
@@ -314,7 +333,7 @@ impl Notifier {
     pub fn new(settings: &RuntimeSettings) -> Self {
         Self(Arc::new(Inner {
             settings: settings.clone(),
-            fetcher: Fetcher::new(),
+            fetcher: settings.fetcher(),
             changed: Notify::new(),
         }))
     }
@@ -374,6 +393,17 @@ impl Notifier {
                     json!({"job": job}),
                 )
             }
+            Event::SignIn { nonce } => {
+                if !config.wants(EventKind::SignIn) {
+                    return Ok(());
+                }
+                (
+                    "sign_in",
+                    format!("sign_in:{nonce:032x}"),
+                    None,
+                    json!({"client": "new"}),
+                )
+            }
         };
         insert(executor, kind, &key, occurred_at, &payload).await?;
         self.0.changed.notify_one();
@@ -396,6 +426,7 @@ impl Notifier {
         loop {
             // While notifications are off, wait for a settings change or shutdown.
             if self.config().is_none() {
+                crate::supervisor::waiting(None);
                 tokio::select! {
                     _ = stop.changed() => return,
                     Ok(()) = settings.changed() => {}
@@ -408,12 +439,15 @@ impl Notifier {
                 }
                 initialized = true;
             }
+            crate::supervisor::waiting(Some(SCAN_INTERVAL));
             let scan_due = tokio::select! {
                 _ = stop.changed() => return,
                 _ = scan.tick() => true,
                 _ = self.0.changed.notified() => false,
                 Ok(()) = settings.changed() => continue,
             };
+            crate::supervisor::run_started();
+            let mut failed = false;
             if scan_due {
                 let current = dropped_events.as_ref().map_or(0, DroppedCounter::get);
                 let newly_dropped = current.saturating_sub(dropped);
@@ -424,12 +458,19 @@ impl Notifier {
                     .is_err()
                 {
                     tracing::warn!("notification detection failed");
+                    failed = true;
                 }
             }
             // Shutdown aborts this task. An interrupted delivery stays pending and is retried,
             // so receivers can see a delivery twice and should deduplicate by its id.
             if self.deliver_due(&pool).await.is_err() {
                 tracing::warn!("notification delivery bookkeeping failed");
+                failed = true;
+            }
+            if failed {
+                crate::supervisor::run_failed(None);
+            } else {
+                crate::supervisor::run_finished(None);
             }
         }
     }
@@ -503,6 +544,9 @@ impl Notifier {
                 )
                 .await?;
             }
+        }
+        if config.wants(EventKind::KeyExpiring) {
+            key_expiry_notices(pool, now).await?;
         }
         if config.wants(EventKind::ClickMilestone) {
             // One query per scan: links with redirects today, their total before today, and
@@ -583,7 +627,9 @@ impl Notifier {
         Ok(())
     }
 
-    /// Sends due rows. Failures back off exponentially and stop after `MAX_ATTEMPTS`.
+    /// Sends due rows. Failures back off exponentially and stop after `MAX_ATTEMPTS`. A busy
+    /// outbound client is not an attempt: the row is tried again shortly, and the rest of the
+    /// batch waits for the next run.
     pub(crate) async fn deliver_due(&self, pool: &SqlitePool) -> Result<(), sqlx::Error> {
         let Some(config) = self.config() else {
             return Ok(());
@@ -623,6 +669,18 @@ impl Notifier {
                 .deliver(config.webhook(), body.to_string().into_bytes())
                 .await;
             match result {
+                Err(Failure::Busy) => {
+                    sqlx::query(
+                        "UPDATE notification_outbox SET last_error = 'busy',
+                             next_attempt_at = unixepoch() + ?
+                         WHERE id = ? AND status = 'pending'",
+                    )
+                    .bind(BUSY_RETRY_SECONDS)
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+                    break;
+                }
                 Ok(()) => {
                     sqlx::query(
                         "UPDATE notification_outbox SET status = 'delivered', attempts = attempts + 1,
@@ -635,7 +693,12 @@ impl Notifier {
                 }
                 Err(failure) => {
                     let attempts = attempts + 1;
-                    let give_up = attempts >= MAX_ATTEMPTS || failure == Failure::Blocked;
+                    // A refused literal address cannot change, so it is not retried. A name
+                    // is retried whether it did not resolve or resolved to a refused address,
+                    // because DNS can change and the outbox must not tell the two apart.
+                    let give_up = attempts >= MAX_ATTEMPTS
+                        || (failure == Failure::Blocked
+                            && config.webhook().targets_private_literal());
                     sqlx::query(
                         "UPDATE notification_outbox SET attempts = ?, last_error = ?,
                              status = CASE WHEN ? THEN 'failed' ELSE 'pending' END,
@@ -656,6 +719,59 @@ impl Notifier {
     }
 }
 
+/// Queues `key_expiring` 14 days and 1 day before a key expires, once each. The stage is kept on
+/// the key in the transaction that queues the notice, so neither a restart nor a trimmed outbox
+/// sends it again; a rotated key is a new row and starts over. Unlike other scheduled events, a
+/// stage that became due before notifications were turned on or a restore is still sent, because
+/// the key still expires: a key gets the most urgent stage that is due and not yet recorded,
+/// never two at once. The payload never holds the token.
+async fn key_expiry_notices(pool: &SqlitePool, now: i64) -> Result<(), sqlx::Error> {
+    // How long before the expiry the next more urgent stage is due; none for the first.
+    let mut urgent = 0;
+    for (days, stage) in KEY_EXPIRY_NOTICES {
+        let notice = days * 86_400;
+        let rows = sqlx::query_as::<_, (i64, String, i64)>(
+            "SELECT id, name, expires_at FROM admin_api_keys
+             WHERE expires_at > ?1 AND expires_at - ?2 <= ?1 AND expires_at - ?3 > ?1
+               AND expiry_notices < ?4
+             ORDER BY expires_at, id LIMIT ?5",
+        )
+        .bind(now)
+        .bind(notice)
+        .bind(urgent)
+        .bind(stage)
+        .bind(SCAN_LIMIT)
+        .fetch_all(pool)
+        .await?;
+        for (id, name, expires_at) in rows {
+            let mut transaction = pool.begin().await?;
+            let marked = sqlx::query(
+                "UPDATE admin_api_keys SET expiry_notices = ?
+                 WHERE id = ? AND expires_at = ? AND expiry_notices < ?",
+            )
+            .bind(stage)
+            .bind(id)
+            .bind(expires_at)
+            .bind(stage)
+            .execute(&mut *transaction)
+            .await?;
+            if marked.rows_affected() == 1 {
+                insert(
+                    &mut *transaction,
+                    "key_expiring",
+                    &format!("key_expiring:{id}:{expires_at}:{days}"),
+                    Some(expires_at - notice),
+                    &json!({"key_id": id, "name": name, "expires_at": expires_at, "days": days}),
+                )
+                .await?;
+            }
+            transaction.commit().await?;
+        }
+        urgent = notice;
+    }
+    Ok(())
+}
+
 fn backoff(attempts: i64, id: i64) -> i64 {
     let exponent = (attempts - 1).clamp(0, 16) as u32;
     (60_i64 << exponent).min(MAX_BACKOFF_SECONDS) + id.rem_euclid(30)
@@ -663,9 +779,10 @@ fn backoff(attempts: i64, id: i64) -> i64 {
 
 fn failure_code(failure: Failure) -> &'static str {
     match failure {
-        Failure::Blocked => "blocked",
+        // Webhooks have no destination policy, so `Policy` cannot occur here.
+        Failure::Blocked | Failure::Unresolved | Failure::Policy => "blocked",
+        // Recorded without spending an attempt; see `deliver_due`.
         Failure::Busy => "busy",
-        Failure::Dns => "dns",
         Failure::Timeout => "timeout",
         Failure::Connection => "connection",
         Failure::Protocol | Failure::NotHtml => "protocol",
@@ -947,6 +1064,9 @@ mod tests {
         let defaults = config(&[("NOTIFICATION_WEBHOOK_URL", "https://hooks.example/notify")]);
         assert!(!defaults.events().contains(&EventKind::ClickMilestone));
         assert!(defaults.events().contains(&EventKind::Security));
+        // Key expiry is on by default; sign-in notifications are opt-in.
+        assert!(defaults.events().contains(&EventKind::KeyExpiring));
+        assert!(!defaults.events().contains(&EventKind::SignIn));
         assert_eq!(defaults.expiry_notice_hours(), 24);
         assert_eq!(defaults.origin(), "https://hooks.example");
         let legacy = config(&[("MONITOR_WEBHOOK_URL", "https://hooks.example/health")]);
@@ -963,6 +1083,142 @@ mod tests {
             ("NOTIFICATION_CONNECTOR_NETWORKS", "10.20.0.0/16"),
         ]);
         assert!(internal.uses_connector());
+    }
+
+    #[tokio::test]
+    async fn key_expiry_notices_are_sent_once_per_stage_and_never_carry_the_token() {
+        let (directory, pool) = database().await;
+        let notifier = notifier(&[
+            ("NOTIFICATION_WEBHOOK_URL", "https://hooks.example/"),
+            ("NOTIFICATION_EVENTS", "key_expiring"),
+        ]);
+        start(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "UPDATE notification_state SET not_before = unixepoch() - 30 * 86400;
+             INSERT INTO admin_accounts (id, username, password_hash)
+                VALUES (1, 'owner', '$argon2id$synthetic');
+             INSERT INTO admin_api_keys (id, account_id, token_hash, name, scopes, expires_at, created_at) VALUES
+                (1, 1, randomblob(32), 'deploy', 1, unixepoch() + 10 * 86400, unixepoch()),
+                (2, 1, randomblob(32), 'later', 1, unixepoch() + 40 * 86400, unixepoch()),
+                (3, 1, randomblob(32), 'tomorrow', 1, unixepoch() + 3600, unixepoch()),
+                (4, 1, randomblob(32), 'expired', 1, unixepoch() - 60, unixepoch() - 86400),
+                (5, 1, randomblob(32), 'legacy', 1, NULL, unixepoch());",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let notices = || async {
+            sqlx::query_as::<_, (i64, String, i64)>(
+                "SELECT json_extract(payload, '$.key_id'), json_extract(payload, '$.name'),
+                        json_extract(payload, '$.days')
+                 FROM notification_outbox WHERE event = 'key_expiring' ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        for _ in 0..2 {
+            notifier.detect(&pool, directory.path(), 0).await.unwrap();
+        }
+        // A key within one day gets only the later notice.
+        assert_eq!(
+            notices().await,
+            [(3, "tomorrow".to_owned(), 1), (1, "deploy".to_owned(), 14)]
+        );
+        // The second notice follows once the key is within a day of its expiry.
+        sqlx::query("UPDATE admin_api_keys SET expires_at = unixepoch() + 7200 WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        notifier.detect(&pool, directory.path(), 0).await.unwrap();
+        assert_eq!(notices().await.len(), 3);
+        assert_eq!(notices().await[2], (1, "deploy".to_owned(), 1));
+        // The stage is kept on the key, so a trimmed outbox and a restart send nothing again.
+        sqlx::query("DELETE FROM notification_outbox")
+            .execute(&pool)
+            .await
+            .unwrap();
+        notifier.detect(&pool, directory.path(), 0).await.unwrap();
+        assert!(notices().await.is_empty());
+        // A rotated key is a new row and starts over.
+        sqlx::raw_sql(
+            "INSERT INTO admin_api_keys (id, account_id, token_hash, name, scopes, expires_at, created_at)
+                SELECT 6, 1, randomblob(32), name, scopes, expires_at, unixepoch()
+                FROM admin_api_keys WHERE id = 1;
+             DELETE FROM admin_api_keys WHERE id = 1;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        notifier.detect(&pool, directory.path(), 0).await.unwrap();
+        assert_eq!(notices().await, [(6, "deploy".to_owned(), 1)]);
+        let payload: String = sqlx::query_scalar(
+            "SELECT payload FROM notification_outbox WHERE event = 'key_expiring'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let fields: Value = serde_json::from_str(&payload).unwrap();
+        let mut names: Vec<_> = fields.as_object().unwrap().keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["days", "expires_at", "key_id", "name"]);
+        // Unselected, nothing is detected.
+        let other = notifier_without_keys();
+        sqlx::query("UPDATE admin_api_keys SET expiry_notices = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        other.detect(&pool, directory.path(), 0).await.unwrap();
+        assert_eq!(notices().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn key_expiry_stages_due_before_activation_are_sent_once() {
+        let (directory, pool) = database().await;
+        let notifier = notifier(&[
+            ("NOTIFICATION_WEBHOOK_URL", "https://hooks.example/"),
+            ("NOTIFICATION_EVENTS", "key_expiring"),
+        ]);
+        // Notifications were just turned on, as on a fresh install or after a restore: both
+        // stages of these keys became due before that.
+        start(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO admin_accounts (id, username, password_hash)
+                VALUES (1, 'owner', '$argon2id$synthetic');
+             INSERT INTO admin_api_keys (id, account_id, token_hash, name, scopes, expires_at, created_at) VALUES
+                (1, 1, randomblob(32), 'deploy', 1, unixepoch() + 10 * 86400, unixepoch() - 86400),
+                (2, 1, randomblob(32), 'tomorrow', 1, unixepoch() + 3600, unixepoch() - 86400),
+                (3, 1, randomblob(32), 'noticed', 1, unixepoch() + 3600, unixepoch() - 86400);
+             UPDATE admin_api_keys SET expiry_notices = 2 WHERE id = 3;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..3 {
+            notifier.detect(&pool, directory.path(), 0).await.unwrap();
+        }
+        let notices: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT json_extract(payload, '$.key_id'), json_extract(payload, '$.days')
+             FROM notification_outbox WHERE event = 'key_expiring' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        // The most urgent due stage only, once; a stage already recorded is not repeated.
+        assert_eq!(notices, [(2, 1), (1, 14)]);
+        let stages: Vec<i64> =
+            sqlx::query_scalar("SELECT expiry_notices FROM admin_api_keys ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stages, [1, 2, 2]);
+    }
+
+    fn notifier_without_keys() -> Notifier {
+        notifier(&[
+            ("NOTIFICATION_WEBHOOK_URL", "https://hooks.example/"),
+            ("NOTIFICATION_EVENTS", "security"),
+        ])
     }
 
     #[tokio::test]
@@ -1156,6 +1412,57 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(state, ("failed".to_owned(), MAX_ATTEMPTS));
+
+        // A busy outbound client spends no attempt and retries the row shortly.
+        unreachable
+            .record(&pool, Event::Test { nonce: 5 })
+            .await
+            .unwrap();
+        let busy_key = format!("test:{:032x}", 5);
+        {
+            let _held = unreachable.0.fetcher.hold_permits();
+            for _ in 0..2 * MAX_ATTEMPTS {
+                sqlx::query(
+                    "UPDATE notification_outbox SET next_attempt_at = 0 WHERE status = 'pending'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                unreachable.deliver_due(&pool).await.unwrap();
+            }
+        }
+        let state: (String, i64, Option<String>, i64) = sqlx::query_as(
+            "SELECT status, attempts, last_error, next_attempt_at - unixepoch()
+             FROM notification_outbox WHERE event_key = ?",
+        )
+        .bind(&busy_key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (state.0.as_str(), state.1, state.2.as_deref()),
+            ("pending", 0, Some("busy"))
+        );
+        assert!((0..=BUSY_RETRY_SECONDS).contains(&state.3), "{state:?}");
+        // Once the client is free again, a real failure counts as the first attempt.
+        sqlx::query("UPDATE notification_outbox SET next_attempt_at = 0 WHERE event_key = ?")
+            .bind(&busy_key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        unreachable.deliver_due(&pool).await.unwrap();
+        let attempts: i64 =
+            sqlx::query_scalar("SELECT attempts FROM notification_outbox WHERE event_key = ?")
+                .bind(&busy_key)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(attempts, 1);
+        sqlx::query("UPDATE notification_outbox SET status = 'failed' WHERE event_key = ?")
+            .bind(&busy_key)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // Rows pending in a restored snapshot are discarded, and stale rows are not sent.
         unreachable

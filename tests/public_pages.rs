@@ -200,7 +200,7 @@ async fn structured_pages_replace_the_copy_and_keep_missing_and_inactive_identic
             "{csp}"
         );
         assert!(csp.contains(
-            "img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+            "img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
         ));
         assert!(!csp.contains("script-src") && !csp.contains("unsafe"));
         assert_ne!(csp, builtin_policy);
@@ -388,7 +388,9 @@ async fn challenge_pages_require_the_server_form_and_keep_its_mechanics() {
     let response = app.visit(Method::GET, "localhost", "/once", None).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::REFERRER_POLICY], "strict-origin");
-    assert!(policy(response.headers()).contains("form-action 'self'"));
+    // The form posts to the page itself; its answer redirects to the HTTP(S) destination, and
+    // browsers check that redirect against `form-action` too.
+    assert!(policy(response.headers()).contains("form-action 'self' https: http:;"));
     let page = text(response).await;
     assert!(page.contains("<h1>One visit at localhost</h1><form method=\"post\" action=\"http://localhost:8080/once\">"), "{page}");
     let challenge = page

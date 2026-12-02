@@ -151,6 +151,8 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
             status.into_response()
         };
     }
+    // Analytics shares the detail budget per client network.
+    let visitor = peer.unwrap_or_else(|| state.proxies.client_key(&request));
     let (parts, body) = request.into_parts();
     let uri = &parts.uri;
     let language = parts
@@ -245,7 +247,7 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
             } else {
                 Kind::RootMissing
             };
-            analytics.record(&host, None, kind, &parts.headers);
+            analytics.record(&host, None, kind, &parts.headers, visitor);
         }
         return response;
     }
@@ -253,7 +255,7 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
         if parts.method == Method::GET
             && let Some(analytics) = &state.analytics
         {
-            analytics.record(&host, None, Kind::Missing, &parts.headers);
+            analytics.record(&host, None, Kind::Missing, &parts.headers, visitor);
         }
         return missing(
             &state,
@@ -271,20 +273,50 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
             .get(name)
             .and_then(|value| value.to_str().ok())
     };
+    let preview = if parts.method == Method::GET {
+        redirect::recognized_preview(&parts.headers)
+    } else {
+        None
+    };
     let lookup = RedirectRequest {
         host: &host,
         slug,
         query: uri.query(),
         user_agent: value(header::USER_AGENT),
         language: value(header::ACCEPT_LANGUAGE),
-        // Inspect the link without reserving any visits before checking the submitted proof.
-        head: parts.method != Method::GET,
+        // Inspect the link without reserving any visits before checking the submitted proof,
+        // and never reserve one for a recognized preview.
+        head: parts.method != Method::GET || preview.is_some(),
     };
     let Ok(mut result) =
         redirect::resolve_with_subject(&state.pool, lookup, &state.destinations).await
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // A preview of a visit-limited link never gets the destination. A browser keeps a successful
+    // answer to its prefetch or prerender and serves it to the visitor's own click, even an
+    // empty `204`, which would end that navigation. It discards a `503`, so the click sends a
+    // normal GET that redirects and uses the allowance. Unfurlers never navigate and get `204`.
+    // Other links redirect previews as before.
+    if let Some(preview) = preview
+        && matches!(result.outcome, Outcome::Redirect { .. })
+        && result
+            .subject
+            .as_ref()
+            .is_some_and(|subject| subject.limited)
+    {
+        return match preview {
+            redirect::Preview::Speculative => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [
+                    (header::RETRY_AFTER, "0"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+            )
+                .into_response(),
+            redirect::Preview::Unfurler => StatusCode::NO_CONTENT.into_response(),
+        };
+    }
     if let Outcome::Challenge(link) = result.outcome {
         let loopback = host == "localhost"
             || host
@@ -320,31 +352,30 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
             let pages = state.pages.current(&state.pool).await;
             return action.page(lookup.language, false, Some(&pages));
         }
-    } else if post {
-        return match result.outcome {
-            // A blocked link answers with the missing-link page. Other paths without a
-            // protected link answer 405, so a POST can still tell an inactive slug apart.
-            Outcome::Blocked => {
-                missing(
-                    &state,
-                    &host,
-                    &domain.origin,
-                    domain.root_target.as_deref(),
-                    &parts.method,
-                    language,
-                )
-                .await
-            }
-            _ => method_not_allowed(),
-        };
+    } else if post && matches!(result.outcome, Outcome::Redirect { .. }) {
+        return method_not_allowed();
     }
+    let redirected = matches!(result.outcome, Outcome::Redirect { .. });
     let (kind, mut response) = match result.outcome {
         Outcome::Redirect { target, status } => (Kind::Redirect, respond(&target, status)),
-        Outcome::Missing => {
-            let Ok(missing_target) =
-                permitted_fallback(&state, domain.missing_target.as_deref()).await
-            else {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        // An inactive link (disabled, outside its window, used up, consumed, or refused by
+        // policy) answers exactly like a missing path on every method, including the
+        // missing-path fallback, so a response never reveals that the slug exists. A POST
+        // gets the missing-link page without a fallback. Analytics still tell them apart.
+        outcome @ (Outcome::Missing | Outcome::Blocked) => {
+            let kind = if outcome == Outcome::Blocked {
+                Kind::Blocked
+            } else {
+                Kind::Missing
+            };
+            let missing_target = if post {
+                None
+            } else {
+                let Ok(target) = permitted_fallback(&state, domain.missing_target.as_deref()).await
+                else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                target
             };
             let response = match fallback(&host, uri.path(), missing_target) {
                 Some(response) => response,
@@ -360,23 +391,13 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
                     .await
                 }
             };
-            (Kind::Missing, response)
+            (kind, response)
         }
-        Outcome::Blocked => (
-            Kind::Blocked,
-            missing(
-                &state,
-                &host,
-                &domain.origin,
-                domain.root_target.as_deref(),
-                &parts.method,
-                language,
-            )
-            .await,
-        ),
         Outcome::Challenge(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    if response.status().is_redirection()
+    // Only the link's own redirect carries its indexing preference; a fallback for an
+    // inactive link must look like the fallback for a missing path.
+    if redirected
         && result
             .subject
             .as_ref()
@@ -401,6 +422,7 @@ async fn resolve(State(state): State<AppState>, request: Request) -> Response {
             result.subject.map(|subject| subject.id),
             kind,
             &parts.headers,
+            visitor,
         );
     }
     response
@@ -429,7 +451,9 @@ async fn confirm(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
         match state.auth.verify_password(&password, &hash, false).await {
-            Ok(_) => attempt.release(),
+            Ok(_) => {
+                attempt.succeed();
+            }
             Err(AuthError::Unauthorized) => return Err(StatusCode::UNAUTHORIZED),
             Err(AuthError::Busy) => {
                 attempt.release();

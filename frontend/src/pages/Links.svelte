@@ -28,6 +28,7 @@
   import { overlays, openCreate, linksChanged } from '../lib/overlays.svelte';
   import { toast } from '../lib/toast.svelte';
   import { tr } from '../lib/locale.svelte';
+  import { safeHref } from '../lib/url';
   import { tip } from '../lib/tooltip';
 
   // Thumbnails appear only while preview images are on.
@@ -715,11 +716,11 @@
                       <a class="link-title" href={href('links', l.id)} onclick={() => opened(l)}>
                         {#if l.favorite}<Icon name="star" label={tr('favorite')} />{/if}
                         {#if l.protection}<Icon name="lock" label={l.protection === 'password' ? tr('lnkProtectedPassword') : tr('oneTimeLink')} />{/if}
-                        <span class="truncate">{name}</span>
+                        <span class="truncate"><bdi>{name}</bdi></span>
                       </a>
                       <span class="link-url"><ShortUrl host={l.host} slug={l.slug} /><CopyButton value={shortUrl(l)} label={tr('copyLabel', { value: `${l.host}/${l.slug}` })} /></span>
                       <span class="dest mobile-dest"><b>{d.host}</b>{d.rest}</span>
-                      {#if l.description}<span class="link-desc truncate">{l.description}</span>{/if}
+                      {#if l.description}<span class="link-desc truncate"><bdi>{l.description}</bdi></span>{/if}
                     </div>
                     </div>
                   </td>
@@ -763,7 +764,7 @@
                           <a class="menu-item" role="menuitem" href={href('links', l.id)} onclick={() => { opened(l); close(); }}><Icon name="arrow-right" />{tr('lnkOpenDetails')}</a>
                           <button class="menu-item" role="menuitem" onclick={() => { close(); opened(l); overlays.editId = l.id; }}><Icon name="pencil" />{tr('editLink')}</button>
                           <button class="menu-item" role="menuitem" onclick={() => { close(); opened(l); overlays.qrId = l.id; }}><Icon name="qr-code" />{tr('qrCode')}</button>
-                          <a class="menu-item" role="menuitem" href={shortUrl(l)} target="_blank" rel="noreferrer noopener" onclick={close}><Icon name="external-link" />{tr('lnkOpenShort')}</a>
+                          <a class="menu-item" role="menuitem" href={safeHref(shortUrl(l))} target="_blank" rel="noreferrer noopener" onclick={close}><Icon name="external-link" />{tr('lnkOpenShort')}</a>
                           <button class="menu-item" role="menuitem" disabled={!app.domains?.hosts.length} onclick={() => { close(); duplicate(l); }}><Icon name="copy-plus" />{tr('duplicateLink')}</button>
                           <button class="menu-item" role="menuitem" disabled={updating !== null} onclick={() => { close(); void organize(l, { favorite: !l.favorite }, l.favorite ? 'favoriteRemoved' : 'favoriteAdded'); }}><Icon name="star" />{l.favorite ? tr('lnkUnfavorite') : tr('lnkFavorite')}</button>
                           <button class="menu-item" role="menuitem" disabled={updating !== null} onclick={() => { close(); void toggleEnabled(l); }}><Icon name={l.enabled ? 'circle-pause' : 'play'} />{l.enabled ? tr('disable') : tr('enable')}</button>

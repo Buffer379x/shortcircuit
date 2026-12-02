@@ -4,6 +4,7 @@ use url::form_urlencoded;
 
 use crate::{
     destinations::{self, Guard},
+    domains,
     history::{self, Action, Actor, Snapshot},
     input::{valid_slug, valid_target},
     store::push_host_scope,
@@ -110,6 +111,62 @@ impl From<sqlx::Error> for PolicyError {
     }
 }
 
+/// User agent markers of link unfurlers that fetch a shared link to build a preview card.
+/// Signal sends a WhatsApp user agent for its previews.
+const PREVIEW_AGENTS: [&str; 7] = [
+    "slackbot",
+    "twitterbot",
+    "facebookexternalhit",
+    "discordbot",
+    "whatsapp",
+    "telegrambot",
+    "linkedinbot",
+];
+/// Longest header value that is inspected for preview markers.
+const MAX_PREVIEW_HEADER: usize = 1024;
+
+/// A GET that is a recognized preview rather than a visitor. Such a request never uses up a
+/// visit allowance, and for a visit-limited link it receives no destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Preview {
+    /// A browser prefetch or prerender (`Sec-Purpose` or `Purpose`). The browser may keep a
+    /// successful answer for the visitor's own navigation, so a limited link answers it with a
+    /// status that the browser discards.
+    Speculative,
+    /// A known link unfurler, which never navigates.
+    Unfurler,
+}
+
+/// Whether a GET is a recognized preview. A speculative request header takes precedence over
+/// an unfurler user agent, because only a browser sends it.
+pub(crate) fn recognized_preview(headers: &axum::http::HeaderMap) -> Option<Preview> {
+    let speculative = ["sec-purpose", "purpose"].into_iter().any(|name| {
+        headers.get_all(name).iter().any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value.len() <= MAX_PREVIEW_HEADER
+                    && value.split([';', ',']).any(|token| {
+                        ["prefetch", "prerender", "preview"]
+                            .iter()
+                            .any(|purpose| token.trim().eq_ignore_ascii_case(purpose))
+                    })
+            })
+        })
+    });
+    if speculative {
+        return Some(Preview::Speculative);
+    }
+    headers
+        .get_all(axum::http::header::USER_AGENT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter(|value| value.len() <= MAX_PREVIEW_HEADER)
+        .any(|agent| {
+            let agent = agent.to_ascii_lowercase();
+            PREVIEW_AGENTS.iter().any(|marker| agent.contains(marker))
+        })
+        .then_some(Preview::Unfurler)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RedirectRequest<'a> {
     pub(crate) host: &'a str,
@@ -139,6 +196,8 @@ pub(crate) struct VisitSubject {
     pub(crate) id: i64,
     pub(crate) analytics_enabled: bool,
     pub(crate) noindex: bool,
+    /// Whether the link has a visit limit, so every redirect uses up an allowance.
+    pub(crate) limited: bool,
 }
 
 pub(crate) struct Resolution {
@@ -212,6 +271,7 @@ impl SelectedLink {
                 id: self.id,
                 analytics_enabled: self.analytics_enabled,
                 noindex: self.policy.noindex.unwrap_or(false),
+                limited: self.policy.max_visits.is_some(),
             }),
         }
     }
@@ -310,6 +370,17 @@ pub(crate) async fn replace_policy_in(
     let Some(previous) = read_policy(&mut *connection, hosts, id).await? else {
         return Ok(None);
     };
+    let (host, slug, target): (String, String, String) =
+        sqlx::query_as("SELECT host, slug, target FROM links WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *connection)
+            .await?;
+    if std::iter::once(target.as_str())
+        .chain(policy.rules.iter().map(|rule| rule.target.as_str()))
+        .any(|target| domains::destination_loops(&host, &slug, policy.forward_path, target))
+    {
+        return Err(PolicyError::Invalid("redirect_loop"));
+    }
     policy.noindex = policy.noindex.or(previous.policy.noindex);
     let saved: Vec<&str> = previous
         .policy
@@ -377,6 +448,26 @@ pub(crate) async fn replace_policy_in(
     Ok(Some(PolicyDetails {
         policy,
         visits_used: previous.visits_used,
+    }))
+}
+
+/// Whether `target` as the destination of link `id` would redirect back to the same link,
+/// given the link's saved extra-path forwarding.
+pub(crate) async fn target_loops(
+    connection: &mut SqliteConnection,
+    id: i64,
+    target: &str,
+) -> Result<bool, sqlx::Error> {
+    let link: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT links.host, links.slug, COALESCE(policy.forward_path, 0) FROM links
+         LEFT JOIN link_redirect_policies AS policy ON policy.link_id = links.id
+         WHERE links.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(connection)
+    .await?;
+    Ok(link.is_some_and(|(host, slug, forward_path)| {
+        domains::destination_loops(&host, &slug, forward_path, target)
     }))
 }
 

@@ -34,7 +34,7 @@ use tokio::{
 };
 use tower_service::Service;
 
-use crate::rate_limit::{TrustedProxies, budget_key};
+use crate::rate_limit::{MalformedRequests, TrustedProxies, budget_key};
 
 /// Time a client has to send a complete request head, and the longest a keep-alive
 /// connection may wait for its next request.
@@ -72,6 +72,8 @@ pub struct ListenerLimits {
     max_connections_per_peer: usize,
     /// Peers without a per-peer cap: the reverse proxies all clients come through.
     trusted: TrustedProxies,
+    /// Where requests that the HTTP parser refuses are charged, if anywhere.
+    malformed: Option<MalformedRequests>,
 }
 
 impl ListenerLimits {
@@ -82,6 +84,7 @@ impl ListenerLimits {
         max_connections: PUBLIC_MAX_CONNECTIONS,
         max_connections_per_peer: PUBLIC_MAX_CONNECTIONS_PER_PEER,
         trusted: TrustedProxies::NONE,
+        malformed: None,
     };
     pub const ADMIN: Self = Self {
         name: "admin",
@@ -90,6 +93,7 @@ impl ListenerLimits {
         max_connections: ADMIN_MAX_CONNECTIONS,
         max_connections_per_peer: ADMIN_MAX_CONNECTIONS_PER_PEER,
         trusted: TrustedProxies::NONE,
+        malformed: None,
     };
 
     /// Custom limits, used by tests to keep timeouts and budgets small. Production uses
@@ -113,6 +117,7 @@ impl ListenerLimits {
             max_connections,
             max_connections_per_peer: max_connections,
             trusted: TrustedProxies::NONE,
+            malformed: None,
         })
     }
 
@@ -136,6 +141,13 @@ impl ListenerLimits {
         if !write_timeout.is_zero() {
             self.write_timeout = write_timeout;
         }
+        self
+    }
+
+    /// Charges each request head that the HTTP parser refuses, such as a header value with a
+    /// control byte, which never reaches the router.
+    pub fn with_malformed_requests(mut self, charge: MalformedRequests) -> Self {
+        self.malformed = Some(charge);
         self
     }
 
@@ -325,7 +337,7 @@ async fn connection(
     tokio::select! {
         result = connection.as_mut() => {
             if let Err(error) = result {
-                tracing::debug!(listener = limits.name, %error, "connection ended with an error");
+                connection_error(limits, peer, &error);
             }
             return;
         }
@@ -333,8 +345,17 @@ async fn connection(
     }
     connection.as_mut().graceful_shutdown();
     if let Err(error) = connection.await {
-        tracing::debug!(listener = limits.name, %error, "connection ended with an error");
+        connection_error(limits, peer, &error);
     }
+}
+
+fn connection_error(limits: &ListenerLimits, peer: SocketAddr, error: &hyper::Error) {
+    if error.is_parse()
+        && let Some(charge) = &limits.malformed
+    {
+        charge.charge(peer.ip());
+    }
+    tracing::debug!(listener = limits.name, %error, "connection ended with an error");
 }
 
 fn is_connection_error(error: &io::Error) -> bool {

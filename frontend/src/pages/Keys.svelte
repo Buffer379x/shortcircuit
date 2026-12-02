@@ -1,7 +1,8 @@
 <script lang="ts">
   // API keys: create with scopes, domain, and an expiry of at most 366 days, confirmed with the
   // administrator password; show the secret once; rotate with the password; revoke with
-  // confirmation. Keys from before the lifetime limit may never expire and are marked.
+  // confirmation. Keys from before the lifetime limit may never expire and are marked. Keys that
+  // expire within 14 days and keys of removed domains, which stay refused, are called out.
   import { onMount, tick } from 'svelte';
   import { ApiError, scopes } from '../api';
   import type { Key, Scope } from '../api';
@@ -146,7 +147,7 @@
       showSecret(result.token, false);
     } catch (error) {
       const message = problemMessage(error);
-      if (error instanceof ApiError && error.code === 'invalid_credentials') await fail('password', 'incorrectCurrentPassword', '#key-create-password');
+      if (error instanceof ApiError && error.code === 'invalid_current_password') await fail('password', 'incorrectCurrentPassword', '#key-create-password');
       else if (message === 'invalidScopes') await fail('scopes', message, '#key-scopes input');
       else if (message === 'invalidExpiration') await fail('expires', message, '#key-expires');
       else formError = message;
@@ -203,7 +204,7 @@
     } catch (error) {
       failed = true;
       if (error instanceof ApiError && error.code === 'expired_key') rotateError = 'expiredKey';
-      else if (error instanceof ApiError && error.code === 'invalid_credentials') rotateError = 'incorrectCurrentPassword';
+      else if (error instanceof ApiError && error.code === 'invalid_current_password') rotateError = 'incorrectCurrentPassword';
       else rotateError = problemMessage(error);
     } finally {
       currentPassword = '';
@@ -259,6 +260,19 @@
     if (ms <= now) return 'expired' as const;
     return ms - now < 30 * 86_400_000 ? ('soon' as const) : ('later' as const);
   }
+
+  // Matches the key_expiring notification, which is sent 14 days and 1 day before the expiry.
+  const NOTICE_DAYS = 14;
+  function daysLeft(key: Key) {
+    if (key.expires_at === null) return null;
+    const ms = key.expires_at * 1000 - now;
+    return ms > 0 ? Math.floor(ms / 86_400_000) : null;
+  }
+
+  function relative(days: number) {
+    if (days === 0) return tr('admExpiresToday');
+    return days === 1 ? tr('admExpiresInDay') : tr('admExpiresInDays', { count: days });
+  }
 </script>
 
 <div class="page">
@@ -267,6 +281,20 @@
       <button class="btn" data-variant="primary" disabled={loading || !!loadError} onclick={openCreate}><Icon name="plus" />{tr('addKey')}</button>
     {/snippet}
   </PageHeader>
+
+  {#if items.some((key) => key.host_unavailable)}
+    <div class="notice" data-tone="warning">
+      <Icon name="circle-alert" />
+      <div><b>{tr('admKeysHostUnavailable')}</b><p>{tr('admKeysHostUnavailableHint')}</p></div>
+    </div>
+  {/if}
+
+  {#if items.some((key) => (daysLeft(key) ?? NOTICE_DAYS) < NOTICE_DAYS)}
+    <div class="notice" data-tone="warning">
+      <Icon name="clock" />
+      <div><b>{tr('admKeysExpiringSoon')}</b><p>{tr('admKeysExpiringSoonHint')}</p></div>
+    </div>
+  {/if}
 
   {#if items.some((key) => key.expires_at === null)}
     <div class="notice" data-tone="warning">
@@ -307,17 +335,17 @@
                     {#each key.scopes as scope (scope)}<span class="badge" data-tone={scope === 'delete' ? 'warning' : 'neutral'}>{scopeLabel(scope)}</span>{/each}
                   </div>
                 </td>
-                <td>{#if key.host}<span class="mono small">{key.host}</span>{:else}<span class="muted">{tr('admAllDomains')}</span>{/if}</td>
+                <td>{#if key.host}<span class="mono small">{key.host}</span>{#if key.host_unavailable} <Badge state={{ tone: 'warning', icon: 'circle-alert', label: tr('admKeyHostUnavailable') }} />{/if}{:else}<span class="muted">{tr('admAllDomains')}</span>{/if}</td>
                 <td class="nowrap">{safe(date, key.created_at)}</td>
                 <td class="nowrap">
                   {#if state === 'never'}<Badge state={{ tone: 'warning', icon: 'clock', label: tr('admNoExpiry') }} />
                   {:else if state === 'expired'}<Badge state={{ tone: 'neutral', icon: 'hourglass', label: tr('expired') }} />
-                  {:else}<span class:warn={state === 'soon'}>{#if state === 'soon'}<Icon name="clock" />{/if}{safe(stamp, key.expires_at ?? 0)}</span>{/if}
+                  {:else}{@const days = daysLeft(key)}<span class:warn={state === 'soon'}>{#if state === 'soon'}<Icon name="clock" />{/if}{safe(stamp, key.expires_at ?? 0)}</span>{#if days !== null && days < NOTICE_DAYS} <span class="muted small">{relative(days)}</span>{/if}{/if}
                 </td>
                 <td class="c-actions">
                   <Menu label={tr('admKeyActions', { name: key.name })} icon="ellipsis" size="sm">
                     {#snippet children(close)}
-                      <button class="menu-item" role="menuitem" disabled={state === 'expired'} onclick={() => { close(); openRotate(key); }}><Icon name="refresh-cw" />{tr('rotateKey')}</button>
+                      <button class="menu-item" role="menuitem" disabled={state === 'expired' || key.host_unavailable} onclick={() => { close(); openRotate(key); }}><Icon name="refresh-cw" />{tr('rotateKey')}</button>
                       <div class="menu-sep"></div>
                       <button class="menu-item" role="menuitem" data-tone="danger" onclick={() => { close(); openRevoke(key); }}><Icon name="ban" />{tr('revoke')}</button>
                     {/snippet}

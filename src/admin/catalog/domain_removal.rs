@@ -216,6 +216,13 @@ pub(super) async fn delete(
         .execute(&mut *transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
+    // An explicit deletion retires the keys bound to the host for good, so neither the host
+    // staying in PUBLIC_HOSTS nor configuring it again later revives them.
+    sqlx::query("UPDATE admin_api_keys SET host_removed = 1 WHERE host = ?")
+        .bind(&host)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
     let details = json!({
         "host": host,
         "links": input.links.label(),

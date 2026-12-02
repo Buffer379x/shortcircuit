@@ -1,5 +1,6 @@
 <script lang="ts">
   import { icons, type IconName } from './icons';
+  import { staticMarkup } from './markup';
   let { name, size, label }: { name: IconName; size?: number; label?: string } = $props();
 </script>
 
@@ -15,4 +16,4 @@
   role={label ? 'img' : undefined}
   aria-label={label}
   aria-hidden={label ? undefined : 'true'}
-  focusable="false">{@html icons[name]}</svg>
+  focusable="false">{@html staticMarkup(icons[name])}</svg>

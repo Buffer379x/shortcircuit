@@ -465,6 +465,31 @@ class LinkSchemaTests(unittest.TestCase):
         db.execute("DELETE FROM links WHERE id = 2")
         self.assertEqual(db.execute("SELECT count(*) FROM link_previews").fetchone(), (0,))
 
+    def test_preview_holds_keep_existing_links_and_follow_the_link(self):
+        # Schema 32: holds start empty, so existing links keep automatic previews; one row per link.
+        holds = MIGRATION.with_name("0032_link_preview_holds.sql")
+        self.assertTrue(holds.is_file(), "expected a versioned preview hold migration")
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("PRAGMA foreign_keys = ON")
+        for migration in sorted(MIGRATION.parent.glob("*.sql")):
+            if migration < holds:
+                db.executescript(migration.read_text())
+        self.insert(db, "go.example", "one")
+        self.insert(db, "go.example", "two")
+        db.executescript(holds.read_text())
+        self.assertEqual(db.execute("SELECT count(*) FROM link_preview_holds").fetchone(), (0,))
+        db.execute("INSERT INTO link_preview_holds (link_id) VALUES (1)")
+        for statement in [
+            "INSERT INTO link_preview_holds (link_id) VALUES (1)",
+            "INSERT INTO link_preview_holds (link_id) VALUES (9)",
+            "INSERT INTO link_preview_holds (link_id) VALUES ('one')",
+        ]:
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
+                db.execute(statement)
+        db.execute("DELETE FROM links WHERE id = 1")
+        self.assertEqual(db.execute("SELECT count(*) FROM link_preview_holds").fetchone(), (0,))
+
 
     def audit_retention_database(self):
         retention = MIGRATION.with_name("0030_audit_retention.sql")
@@ -601,6 +626,72 @@ class LinkSchemaTests(unittest.TestCase):
         )
         with self.assertRaises(sqlite3.IntegrityError):
             db.execute("UPDATE notification_state SET security_events = 2")
+
+    def test_key_lifecycle_keeps_outbox_rows_and_audit_notifications(self):
+        # Schema 31: key notice stages and removed-host marks start at 0; the outbox accepts the
+        # new events and keeps its rows, IDs, sequence, index, and trim trigger.
+        lifecycle = MIGRATION.with_name("0031_key_lifecycle.sql")
+        self.assertTrue(lifecycle.is_file(), "expected a versioned key lifecycle migration")
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.isolation_level = None
+        for migration in sorted(MIGRATION.parent.glob("*.sql")):
+            if migration < lifecycle:
+                db.executescript(migration.read_text())
+        db.execute("INSERT INTO admin_accounts (id, username, password_hash) VALUES (1, 'owner', '$argon2id$x')")
+        db.execute(
+            "INSERT INTO admin_api_keys (id, account_id, token_hash, name, scopes, host, expires_at, created_at) "
+            "VALUES (4, 1, randomblob(32), 'bound', 1, 'go.example', 20, 10)"
+        )
+        for key in ("a", "b"):
+            db.execute(
+                "INSERT INTO notification_outbox (event_key, event, payload, occurred_at) VALUES (?, 'test', '{}', 1)",
+                (key,),
+            )
+        db.execute("DELETE FROM notification_outbox WHERE event_key = 'b'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute(
+                "INSERT INTO notification_outbox (event_key, event, payload, occurred_at) VALUES ('k', 'key_expiring', '{}', 1)"
+            )
+        # Like sqlx, run the migration in one transaction.
+        db.executescript("BEGIN;" + lifecycle.read_text() + "COMMIT;")
+        self.assertEqual(db.execute("PRAGMA legacy_alter_table").fetchone(), (0,))
+        self.assertEqual(db.execute("SELECT expiry_notices, host_removed FROM admin_api_keys").fetchone(), (0, 0))
+        db.execute("UPDATE admin_api_keys SET expiry_notices = 2, host_removed = 1")
+        for update in ("expiry_notices = 3", "host_removed = 2"):
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(f"UPDATE admin_api_keys SET {update}")
+        db.execute(
+            "INSERT INTO admin_api_keys (id, account_id, token_hash, name, scopes, created_at) "
+            "VALUES (5, 1, randomblob(32), 'open', 1, 10)"
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("UPDATE admin_api_keys SET host_removed = 1 WHERE id = 5")
+        self.assertEqual(db.execute("SELECT id, event_key FROM notification_outbox").fetchall(), [(1, "a")])
+        for event in ("key_expiring", "sign_in"):
+            db.execute(
+                "INSERT INTO notification_outbox (event_key, event, payload, occurred_at) VALUES (?, ?, '{}', 1)",
+                (event, event),
+            )
+        self.assertEqual(
+            db.execute("SELECT id, event FROM notification_outbox ORDER BY id").fetchall(),
+            [(1, "test"), (3, "key_expiring"), (4, "sign_in")],
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute(
+                "INSERT INTO notification_outbox (event_key, event, payload, occurred_at) VALUES ('x', 'other', '{}', 1)"
+            )
+        names = {row[0] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE tbl_name = 'notification_outbox'"
+        )}
+        self.assertLessEqual({"notification_outbox_due", "notification_outbox_trim"}, names)
+        # The audit triggers still queue security notifications into the rebuilt table.
+        db.execute("UPDATE notification_state SET security_events = 1")
+        db.execute("INSERT INTO admin_audit (action, actor, actor_id, outcome) VALUES ('key_create', 'admin', 1, 'success')")
+        self.assertEqual(
+            db.execute("SELECT count(*) FROM notification_outbox WHERE event = 'security'").fetchone(), (1,)
+        )
+        self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
 
 if __name__ == "__main__":

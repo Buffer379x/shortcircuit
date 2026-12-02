@@ -366,3 +366,55 @@ async fn expired_and_revoked_analytics_keys_are_rejected() {
     let response = send(&app.admin, "POST", summary, &app.browser(), None).await;
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[tokio::test]
+async fn host_reports_omit_links_that_moved_to_another_host() {
+    let app = Harness::start().await;
+    // Enough traffic today to flag link 1 as unusual on its original host.
+    sqlx::query(
+        "INSERT INTO analytics_daily (day, host, link_id, kind, visit_class, browser, total)
+         VALUES (unixepoch() / 86400, 'go.example', 1, 'redirect', 'human', 'chrome', 300)",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    // A domain deletion moves links with exactly this statement; later edits follow.
+    sqlx::query("UPDATE links SET host = 's.example', title = 'Renamed on s' WHERE id = 1")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let (_, old_host) = app.key(&["analytics"], Some("go.example")).await;
+    let report = |authorization: String, path: &'static str| {
+        let admin = app.admin.clone();
+        async move {
+            let response = send(
+                &admin,
+                "GET",
+                path,
+                &[("authorization", &authorization)],
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            json_body(response).await
+        }
+    };
+
+    let summary = report(old_host.clone(), "/api/v1/analytics/summary?days=7").await;
+    // The traffic that happened on the old host still counts there.
+    assert_eq!(summary["totals"]["redirect"], 377);
+    assert_eq!(summary["top_links"], json!([]));
+    assert_eq!(summary["top_tags"], json!([]));
+    let traffic = report(old_host, "/api/v1/analytics/traffic").await;
+    assert_eq!(traffic["items"], json!([]));
+
+    // An unscoped report still ranks the moved link with all of its traffic.
+    let (_, unscoped) = app.key(&["analytics"], None).await;
+    let summary = report(unscoped.clone(), "/api/v1/analytics/summary?days=7").await;
+    assert_eq!(summary["top_links"][0]["id"], 1);
+    assert_eq!(summary["top_links"][0]["host"], "s.example");
+    assert_eq!(summary["top_links"][0]["total"], 377);
+    assert_eq!(summary["top_tags"][0]["tag"], "go-only");
+    let traffic = report(unscoped, "/api/v1/analytics/traffic").await;
+    assert_eq!(traffic["items"][0]["id"], 1);
+}

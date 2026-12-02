@@ -54,7 +54,7 @@ The initial design relies on indexed reads and bounded SQLite statement and page
 
 ## Shutdown and Observability
 
-The source allows up to ten seconds for HTTP shutdown, two seconds for analytics, five seconds for scheduled backup handling, then two seconds to close the database pool. The Compose configuration allows 25 seconds.
+The source allows up to ten seconds for HTTP shutdown. Then the analytics writer gets its own stop signal, refuses further events from connections that are still open, and has five seconds to write the queue. Retention and the storage check get two seconds, scheduled backup handling five seconds, and closing the database pool two seconds. The Compose configuration allows 25 seconds.
 
 The target shutdown sequence marks the app unready on `SIGTERM` and closes both listeners to new requests. Let in-flight requests finish within a deadline. Block new jobs, stop or checkpoint active jobs, and drain analytics within a bounded period. Report remaining events as lost where possible, then close database handles. A container stop grace period of 30 seconds is one way to accommodate an application shutdown of up to 20 seconds. A host or process crash can lose buffered analytics events. Limits are committed durably before the response.
 

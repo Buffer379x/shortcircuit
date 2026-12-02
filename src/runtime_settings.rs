@@ -23,7 +23,7 @@ use crate::{
         self, EventKind, NotificationConfig, NotificationEnv, default_events, event_name,
         parse_event,
     },
-    outbound::valid_authorization,
+    outbound::{DenyList, Fetcher, valid_authorization},
 };
 
 const DEFAULT_MONITOR_INTERVAL: u16 = 24;
@@ -72,6 +72,8 @@ pub struct OperationsEnvironment {
     backup_interval: Option<u16>,
     backup_keep: Option<u16>,
     notifications: NotificationEnv,
+    /// Networks that outgoing requests never reach. Environment-only.
+    outbound: DenyList,
 }
 
 impl OperationsEnvironment {
@@ -123,6 +125,7 @@ impl OperationsEnvironment {
             backup_interval,
             backup_keep,
             notifications: NotificationEnv::from_env(&read)?,
+            outbound: DenyList::from_env(read("OUTBOUND_DENY_NETWORKS").as_deref())?,
         })
     }
 }
@@ -211,6 +214,14 @@ fn pick<T: Clone>(saved: Option<T>, container: Option<T>, default: T) -> Setting
     }
 }
 
+/// Whether two URLs share scheme, host, and port.
+fn same_origin(left: &str, right: &str) -> bool {
+    match (url::Url::parse(left), url::Url::parse(right)) {
+        (Ok(left), Ok(right)) => left.origin() == right.origin(),
+        _ => false,
+    }
+}
+
 fn parse_events(list: &str) -> Option<BTreeSet<EventKind>> {
     list.split(',').map(parse_event).collect()
 }
@@ -283,12 +294,25 @@ fn resolve(
     );
     let webhook_url = webhook_setting.value.clone();
     let legacy = webhook_setting.source == Source::Container && notification.legacy;
+    // The container header belongs to the container webhook's origin, or to the connector origin
+    // when only the header is a container value. A URL saved for another origin never gets it.
+    let inherits = webhook_url.as_deref().is_some_and(|url| {
+        match (&notification.webhook, &notification.connector) {
+            (Some(container), _) => same_origin(url, container),
+            (None, Some(connector)) => connector.matches_text(url),
+            (None, None) => false,
+        }
+    });
     let authorization = pick(
         saved
             .notification_authorization
             .clone()
             .map(|value| Some(value).filter(|value| !value.is_empty())),
-        notification.authorization.clone().map(Some),
+        notification
+            .authorization
+            .clone()
+            .filter(|_| inherits)
+            .map(Some),
         None,
     );
     let saved_milestones = saved
@@ -601,6 +625,9 @@ pub struct RuntimeSettings(Arc<Shared>);
 
 struct Shared {
     env: OperationsEnvironment,
+    /// The one outbound client that every job shares, so its permits, per-destination limit,
+    /// lookup pool, and deny list bound all outgoing requests together.
+    fetcher: Fetcher,
     current: watch::Sender<Arc<Effective>>,
     /// One save at a time, so the published value always matches the database.
     saving: Mutex<()>,
@@ -631,6 +658,7 @@ impl RuntimeSettings {
         let effective = resolve(&env, saved, false)
             .unwrap_or_else(|_| unreachable!("lenient resolution repairs every combination"));
         Self(Arc::new(Shared {
+            fetcher: Fetcher::new(env.outbound.clone()),
             env,
             current: watch::Sender::new(Arc::new(effective)),
             saving: Mutex::new(()),
@@ -644,6 +672,11 @@ impl RuntimeSettings {
             OperationsEnvironment::from_env(read)?,
             &Saved::default(),
         ))
+    }
+
+    /// The shared outbound client.
+    pub(crate) fn fetcher(&self) -> Fetcher {
+        self.0.fetcher.clone()
     }
 
     pub(crate) fn current(&self) -> Arc<Effective> {
@@ -685,7 +718,10 @@ impl RuntimeSettings {
         confirm: impl FnOnce() -> bool,
     ) -> Result<(), SaveError> {
         let _saving = self.0.saving.lock().await;
-        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Taking the write lock is retried while another writer holds it. Nothing has run yet,
+        // so the password confirmation below is consumed at most once.
+        let mut transaction =
+            crate::store::busy::retry_busy(|| pool.begin_with("BEGIN IMMEDIATE")).await?;
         let saved: Saved = sqlx::query_as(SELECT_SAVED)
             .fetch_one(&mut *transaction)
             .await?;
@@ -1018,5 +1054,76 @@ mod tests {
             applied.notification_click_milestones.as_deref(),
             Some("10,100")
         );
+    }
+
+    #[test]
+    fn the_container_header_stays_with_the_container_webhook_origin() {
+        let directory = tempfile::tempdir().unwrap();
+        let header = directory.path().join("authorization");
+        std::fs::write(&header, "Bearer synthetic-container-token").unwrap();
+        let header = header.to_str().unwrap();
+        let sends = |effective: &Effective| {
+            effective
+                .notifications
+                .as_ref()
+                .is_some_and(|config| config.webhook().sends_authorization())
+        };
+        let saved_url = |url: &str| Saved {
+            notification_webhook_url: Some(url.to_owned()),
+            ..Saved::default()
+        };
+        let container = env(&[
+            ("NOTIFICATION_WEBHOOK_URL", "https://hooks.example/notify"),
+            ("NOTIFICATION_WEBHOOK_AUTHORIZATION_FILE", header),
+        ]);
+        let start = resolve(&container, &Saved::default(), true).unwrap();
+        assert!(sends(&start));
+        assert_eq!(start.authorization.source, Source::Container);
+        for same in [
+            "https://hooks.example/other?topic=a",
+            "https://HOOKS.example:443/notify",
+        ] {
+            let effective = resolve(&container, &saved_url(same), true).unwrap();
+            assert!(sends(&effective), "{same}");
+            assert!(effective.authorization.configured);
+        }
+        for other in [
+            "https://elsewhere.example/notify",
+            "https://hooks.example.net/notify",
+            "https://sub.hooks.example/notify",
+        ] {
+            let effective = resolve(&container, &saved_url(other), true).unwrap();
+            assert!(!sends(&effective), "{other}");
+            assert!(!effective.authorization.configured);
+            assert_eq!(effective.authorization.source, Source::Default);
+            assert!(effective.authorization.container_configured);
+        }
+        // A header saved together with the new URL is the administrator's own choice.
+        let own = Saved {
+            notification_authorization: Some("Bearer synthetic-saved".to_owned()),
+            ..saved_url("https://elsewhere.example/notify")
+        };
+        assert!(sends(&resolve(&container, &own, true).unwrap()));
+
+        // Without a container URL, the header belongs to the connector origin only.
+        let header_only = env(&[("NOTIFICATION_WEBHOOK_AUTHORIZATION_FILE", header)]);
+        let saved = saved_url("https://hooks.example/notify");
+        assert!(!sends(&resolve(&header_only, &saved, true).unwrap()));
+        let connector = env(&[
+            ("NOTIFICATION_WEBHOOK_AUTHORIZATION_FILE", header),
+            ("NOTIFICATION_CONNECTOR_ORIGIN", "https://hooks.lan:8443"),
+            ("NOTIFICATION_CONNECTOR_NETWORKS", "10.20.0.0/16"),
+        ]);
+        let saved = saved_url("https://hooks.lan:8443/notify");
+        assert!(sends(&resolve(&connector, &saved, true).unwrap()));
+    }
+
+    #[test]
+    fn outbound_deny_networks_are_validated_at_startup() {
+        env(&[("OUTBOUND_DENY_NETWORKS", "203.0.114.0/24, 2001:db9:1::/48")]);
+        for invalid in ["203.0.114.0/33", "not-a-network", "0.0.0.0/0"] {
+            let error = env_error(&[("OUTBOUND_DENY_NETWORKS", invalid)]);
+            assert!(error.contains("OUTBOUND_DENY_NETWORKS"), "{error}");
+        }
     }
 }

@@ -385,7 +385,7 @@
             {@const r = reason(item)}
             <li>
               <span class="att-icon" data-tone={r.tone}><Icon name={r.icon} /></span>
-              <a href={href('links', item.id)}><span class="truncate att-title">{item.title || `${item.host}/${item.slug}`}</span><span class="att-reason">{r.text}</span></a>
+              <a href={href('links', item.id)}><span class="truncate att-title"><bdi>{item.title || `${item.host}/${item.slug}`}</bdi></span><span class="att-reason">{r.text}</span></a>
               <button class="btn" type="button" data-variant="ghost" data-size="sm" data-icon-only aria-label={tr('insEditName', { name: item.title || item.slug })} use:tip={tr('insEdit')} onclick={() => (overlays.editId = item.id)}><Icon name="pencil" /></button>
             </li>
           {:else}
@@ -451,7 +451,7 @@
               {#each topLinks as link (link.id)}
                 {@const detail = details[link.id]}
                 <tr>
-                  <td><a class="cell-link" href={href('links', link.id)}><span class="truncate">{link.title || link.slug}</span><ShortUrl host={link.host} slug={link.slug} /></a></td>
+                  <td><a class="cell-link" href={href('links', link.id)}><span class="truncate"><bdi>{link.title || link.slug}</bdi></span><ShortUrl host={link.host} slug={link.slug} /></a></td>
                   {#if hasDetails}
                     <td class="hide-sm">
                       {#if detail}{@const d = splitUrl(detail.target)}<span class="dest dest-cell"><b>{d.host}</b>{d.rest}</span>{:else}<span class="muted">—</span>{/if}
@@ -491,7 +491,7 @@
       <ul class="recent">
         {#each dashboard?.recent_links ?? [] as link (link.id)}
           <li>
-            <a class="cell-link" href={href('links', link.id)}><span class="truncate">{link.title || link.slug}</span><ShortUrl host={link.host} slug={link.slug} /></a>
+            <a class="cell-link" href={href('links', link.id)}><span class="truncate"><bdi>{link.title || link.slug}</bdi></span><ShortUrl host={link.host} slug={link.slug} /></a>
             <Badge state={recentState(link.state)} quiet />
             <time class="muted when" datetime={link.created_at}>{ago(link.created_at)}</time>
           </li>

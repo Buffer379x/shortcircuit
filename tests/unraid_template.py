@@ -47,6 +47,10 @@ class UnraidTemplate(unittest.TestCase):
         )
         variables = {config.get("Target"): config.text or "" for config in template.findall("./Config[@Type='Variable']")}
         self.assertEqual(variables["TRUSTED_PROXIES"], "")
+        # Optional and empty: the container's own networks are refused without it.
+        self.assertEqual(variables["OUTBOUND_DENY_NETWORKS"], "")
+        deny = template.find("./Config[@Target='OUTBOUND_DENY_NETWORKS']")
+        self.assertEqual((deny.get("Required"), deny.get("Display")), ("false", "advanced"))
         # Operational settings are set in Settings > Operations, not in the template. The built-in
         # backup default matches what the template used to set: daily, keeping seven.
         for name in (
@@ -58,6 +62,39 @@ class UnraidTemplate(unittest.TestCase):
         self.assertIn("const DEFAULT_BACKUP_INTERVAL: u16 = 24;", runtime)
         self.assertIn("const DEFAULT_BACKUP_KEEP: u16 = 7;", runtime)
         self.assertIsNone(template.find("./Config[@Target='/data']"))
+
+    def test_template_and_compose_set_resource_and_log_limits(self):
+        template = self.template()
+        params = shlex.split(template.findtext("ExtraParams"))
+        self.assertIn("--pids-limit=256", params)
+        self.assertIn("--ulimit=nofile=65536:65536", params)
+        self.assertIn("--log-driver=json-file", params)
+        self.assertIn("--log-opt=max-size=10m", params)
+        self.assertIn("--log-opt=max-file=3", params)
+        # A memory ceiling is a documented recommendation, not a default: it depends on the host.
+        self.assertFalse([arg for arg in params if arg.startswith(("--memory", "-m"))])
+
+        compose = (ROOT / "compose.yaml").read_text()
+        for line in (
+            "    pids_limit: 256\n",
+            "      nofile:\n        soft: 65536\n        hard: 65536\n",
+            "    logging:\n      driver: json-file\n",
+            "        max-size: 10m\n",
+            '        max-file: "3"\n',
+        ):
+            self.assertIn(line, compose)
+        self.assertNotRegex(compose, r"(?m)^\s+(mem_limit|memswap_limit|memory):")
+
+        # The server raises its soft limit to min(hard, 65536) and sizes both listener budgets
+        # from it, so the hard limit must cover both budgets and the reserve.
+        server = (ROOT / "src" / "server.rs").read_text()
+
+        def constant(name):
+            return int(re.search(rf"const {name}: usize = ([0-9_]+);", server).group(1).replace("_", ""))
+
+        needed = constant("PUBLIC_MAX_CONNECTIONS") + constant("ADMIN_MAX_CONNECTIONS") + constant("RESERVED_DESCRIPTORS")
+        self.assertIn("const MAX_OPEN_FILES: u64 = 65_536;", server)
+        self.assertGreaterEqual(65536, needed)
 
     def test_trusted_proxy_guidance_names_an_exact_address(self):
         # Trusting a whole Docker network lets every container in it choose its client address.

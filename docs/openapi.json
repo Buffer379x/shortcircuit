@@ -852,12 +852,20 @@
         ],
         "responses": {
           "204": {
-            "description": "The current session was revoked and its cookie expired.",
+            "description": "The current session was revoked and its cookie expired. Clear-Site-Data asks the browser to drop cached responses.",
             "headers": {
               "Set-Cookie": {
                 "description": "Expires the browser session cookie with Max-Age=0.",
                 "schema": {
                   "type": "string"
+                }
+              },
+              "Clear-Site-Data": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "\"cache\""
+                  ]
                 }
               }
             }
@@ -982,7 +990,7 @@
             }
           },
           "401": {
-            "description": "The browser session or current password is invalid.",
+            "description": "The browser session is invalid.",
             "headers": {
               "WWW-Authenticate": {
                 "schema": {
@@ -1000,7 +1008,7 @@
             }
           },
           "403": {
-            "description": "The request Origin or X-CSRF-Token is missing or invalid.",
+            "description": "The request Origin or X-CSRF-Token is missing or invalid, or the current password is wrong (invalid_current_password). The session stays valid.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1040,7 +1048,7 @@
             }
           },
           "422": {
-            "description": "The JSON fields or their values are invalid.",
+            "description": "The JSON fields or their values are invalid, or the new password equals the current one (password_unchanged).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2283,7 +2291,7 @@
             }
           },
           "422": {
-            "description": "The exchange document is invalid, references an inactive host, or contains a destination the destination policy refuses (destination_not_allowed). row and field locate the first failing item.",
+            "description": "The exchange document is invalid, references an inactive host, or contains a destination the destination policy refuses (destination_not_allowed). row and field locate the first failing item. A new link whose destination leads back to itself returns redirect_loop.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2303,7 +2311,7 @@
             }
           }
         },
-        "description": "Validate the entire page against active domains. Apply rechecks conflicts and inserts atomically. Existing links are never overwritten. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed.",
+        "description": "Validate the entire page against active domains. Apply rechecks conflicts and inserts atomically. Existing links are never overwritten. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop.",
         "parameters": [
           {
             "name": "Origin",
@@ -2486,7 +2494,7 @@
             }
           },
           "422": {
-            "description": "The exchange document is invalid, references an inactive host, or contains a destination the destination policy refuses (destination_not_allowed). row and field locate the first failing item.",
+            "description": "The exchange document is invalid, references an inactive host, or contains a destination the destination policy refuses (destination_not_allowed). row and field locate the first failing item. A new link whose destination leads back to itself returns redirect_loop.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2506,7 +2514,7 @@
             }
           }
         },
-        "description": "Preview writes no links. Apply rechecks conflicts and inserts the whole page atomically. Existing links are never overwritten. The original eight columns and an optional final description column are supported. Omitting all mapping parameters preserves native CSV behavior. Mapped CSV requires slug_column, target_column and exactly one host selection. Source column positions must be distinct. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed.",
+        "description": "Preview writes no links. Apply rechecks conflicts and inserts the whole page atomically. Existing links are never overwritten. The original eight columns and an optional final description column are supported. Omitting all mapping parameters preserves native CSV behavior. Mapped CSV requires slug_column, target_column and exactly one host selection. Source column positions must be distinct. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop.",
         "parameters": [
           {
             "name": "preview",
@@ -2847,7 +2855,7 @@
             }
           },
           "401": {
-            "description": "A valid browser session and the current password are required. A wrong password returns code invalid_credentials.",
+            "description": "A valid browser session is required.",
             "headers": {
               "WWW-Authenticate": {
                 "schema": {
@@ -2865,7 +2873,7 @@
             }
           },
           "403": {
-            "description": "The request Origin or X-CSRF-Token is missing or invalid.",
+            "description": "The request Origin or X-CSRF-Token is missing or invalid (invalid_origin, invalid_csrf), or the current password is wrong (invalid_current_password).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2905,7 +2913,7 @@
             }
           },
           "422": {
-            "description": "The JSON fields or their values are invalid.",
+            "description": "The JSON fields or their values are invalid, including invalid_expiration and invalid_host for a host that is neither in PUBLIC_HOSTS nor a managed domain.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -3058,7 +3066,7 @@
             }
           }
         },
-        "description": "Requires the current password. The existing key is revoked in the same transaction that creates the replacement, which has a new ID and the same permissions, host and expiry. Expired keys cannot be rotated.",
+        "description": "Requires the current password; a wrong one returns 403 invalid_current_password. The existing key is revoked in the same transaction that creates the replacement, which has a new ID and the same permissions, host and expiry. Expired keys cannot be rotated (409), nor keys whose host is not configured or whose domain was deleted (422 invalid_host).",
         "parameters": [
           {
             "in": "path",
@@ -3269,7 +3277,7 @@
             }
           }
         },
-        "description": "Omit the host to use the first active host visible to the caller. Omit the slug to generate one. Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed.",
+        "description": "Omit the host to use the first active host visible to the caller. Omit the slug to generate one. Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop.",
         "parameters": [
           {
             "name": "Origin",
@@ -3990,7 +3998,7 @@
             }
           }
         },
-        "description": "A link's host and slug are fixed. Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed.",
+        "description": "A link's host and slug are fixed. Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop.",
         "parameters": [
           {
             "name": "Origin",
@@ -4325,7 +4333,7 @@
             }
           }
         },
-        "description": "Restores one category. Protection, visit counters, and the public link identity stay intact. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed."
+        "description": "Restores one category. Protection, visit counters, and the public link identity stay intact. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop."
       }
     },
     "/api/v1/links/{id}/organization": {
@@ -4636,7 +4644,7 @@
             }
           }
         },
-        "description": "Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed.",
+        "description": "Bearer API keys require the write scope and honor any configured host restriction. When the destination policy is enabled, a new or changed destination that it refuses returns 422 with code destination_not_allowed. A destination that leads back to the same short link, at its exact path or below it when the link forwards extra paths, returns 422 with code redirect_loop.",
         "parameters": [
           {
             "name": "Origin",
@@ -4766,7 +4774,7 @@
             }
           }
         },
-        "description": "Uses the first matching draft rule and the saved default destination. A scoped API key requires write access. The simulation reads the link and returns the destination and configured status. Availability, visit limits, and access protection apply to live requests.",
+        "description": "Uses the first matching draft rule and the saved default destination. A scoped API key requires the read scope, because the simulator changes nothing. The simulation reads the link and returns the destination and configured status. Availability, visit limits, and access protection apply to live requests.",
         "parameters": [
           {
             "name": "Origin",
@@ -6690,12 +6698,12 @@
                         "dropped": {
                           "type": "integer",
                           "minimum": 0,
-                          "description": "Events dropped since startup because the queue was full or a write failed."
+                          "description": "Events dropped since startup because the queue and its table of coalesced daily increments were full, or a write failed."
                         },
                         "detail_skipped": {
                           "type": "integer",
                           "minimum": 0,
-                          "description": "Visit details not stored since startup because a detail budget was used up or storage was low. The visits are in the daily totals."
+                          "description": "Visit details not stored since startup because a detail budget or a client network's share was used up, storage was low, or the event arrived while the queue was full. The visits are in the daily totals."
                         },
                         "detail_paused": {
                           "type": "boolean",
@@ -6714,6 +6722,99 @@
                           "type": "integer",
                           "minimum": 1,
                           "description": "Visit details stored per UTC day across all hosts."
+                        }
+                      }
+                    },
+                    "background_jobs": {
+                      "type": "array",
+                      "description": "Heartbeats of the supervised background jobs of this process, in start order. Present on the full server (API v1, additive).",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "name",
+                          "state",
+                          "last_started_at",
+                          "last_finished_at",
+                          "next_run_at",
+                          "last_error",
+                          "last_error_at",
+                          "restarts"
+                        ],
+                        "properties": {
+                          "name": {
+                            "type": "string",
+                            "enum": [
+                              "analytics_writer",
+                              "retention",
+                              "storage_check",
+                              "sampler",
+                              "monitor",
+                              "notifications",
+                              "titles",
+                              "backups"
+                            ]
+                          },
+                          "state": {
+                            "type": "string",
+                            "enum": [
+                              "running",
+                              "waiting",
+                              "restarting",
+                              "stale",
+                              "stopped"
+                            ],
+                            "description": "`stale` when a run lasts longer than the job's limit or a scheduled run is more than two minutes overdue."
+                          },
+                          "last_started_at": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "UTC Unix seconds when the last run started. Null before the first run."
+                          },
+                          "last_finished_at": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "UTC Unix seconds when the last run ended. Null before the first run ended."
+                          },
+                          "next_run_at": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "UTC Unix seconds when the next scheduled run is due while the job waits. Null while a run is in progress or the job waits for new work or a settings change."
+                          },
+                          "last_error": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "enum": [
+                              "panicked",
+                              "failed",
+                              null
+                            ],
+                            "description": "`panicked` when the job stopped unexpectedly and was restarted, `failed` when a run ended with an error."
+                          },
+                          "last_error_at": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "UTC Unix seconds of the last error. Null without an error since startup."
+                          },
+                          "restarts": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Restarts after an unexpected stop since the process started."
+                          }
                         }
                       }
                     }
@@ -6838,6 +6939,243 @@
                   "format": "int64",
                   "minimum": 0
                 }
+              },
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "invalid_origin (Sec-Fetch-Site is not same-origin) or operation_authorization_required (no unused backup grant of this session).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "system_operation_in_progress: another backup or restore transfer is running.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "backup_failed: the snapshot could not be created or verified.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "insufficient_storage: the data volume cannot hold the snapshot plus a 64 MiB reserve. Nothing is written.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "headers": {
+              "Deprecation": {
+                "description": "RFC 9745 deprecation date of this GET: 2026-12-01T00:00:00Z.",
+                "schema": {
+                  "type": "string",
+                  "const": "@1796083200"
+                }
+              },
+              "Link": {
+                "description": "The successor: the form POST on the same path.",
+                "schema": {
+                  "type": "string",
+                  "const": "</api/v1/system/backup>; rel=\"successor-version\""
+                }
+              }
+            }
+          }
+        },
+        "description": "Deprecated: use POST, because this GET changes state. Every answer, including 401 and other refusals, carries Deprecation and a Link to the successor. Consumes a fresh backup grant. The snapshot contains sensitive application data. HEAD requests do not consume a grant and return 405.",
+        "deprecated": true
+      },
+      "post": {
+        "summary": "Download a verified SQLite snapshot through a form",
+        "tags": [
+          "System"
+        ],
+        "security": [
+          {
+            "browserSession": []
+          },
+          {
+            "localSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful operation",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Length": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "invalid_origin (Origin or Sec-Fetch-Site is not same-origin), invalid_csrf (the form's csrf field is missing, repeated, or wrong), or operation_authorization_required (no unused backup grant of this session).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "system_operation_in_progress: another backup or restore transfer is running.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_media_type: the body is not application/x-www-form-urlencoded.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "backup_failed: the snapshot could not be created or verified.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "insufficient_storage: the data volume cannot hold the snapshot plus a 64 MiB reserve. Nothing is written.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
               }
             }
           },
@@ -6852,7 +7190,39 @@
             }
           }
         },
-        "description": "Consumes a fresh backup grant. The snapshot contains sensitive application data. HEAD requests do not consume a grant and return 405."
+        "description": "Consumes a fresh backup grant. The admin interface submits this as a native form, so the browser streams the file to disk. A form cannot send X-CSRF-Token, so the CSRF token is the only form field; the exact Origin is required, or Origin null, which browsers send for a form under Referrer-Policy no-referrer, together with Sec-Fetch-Site same-origin. The body is application/x-www-form-urlencoded with exactly one field, csrf; any other or repeated field returns 403 invalid_csrf. Answers to this POST, refusals included, allow framing by the admin origin only (frame-ancestors 'self', X-Frame-Options SAMEORIGIN), because the admin interface submits the form into a hidden frame and reads a problem answer there. The snapshot contains sensitive application data.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Origin",
+            "required": true,
+            "description": "The exact configured admin origin, or null together with Sec-Fetch-Site: same-origin.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "csrf": {
+                    "type": "string",
+                    "description": "The session's CSRF token.",
+                    "writeOnly": true
+                  }
+                },
+                "required": [
+                  "csrf"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/system/backup/authorize": {
@@ -6977,6 +7347,16 @@
               }
             }
           },
+          "507": {
+            "description": "insufficient_storage: the data volume cannot hold the upload, its check copy, and what the restart writes to apply it, plus a 64 MiB reserve. A declared Content-Length is checked before the body is read; a body without one stops at the same limit. Nothing is staged.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "default": {
             "description": "Request error",
             "content": {
@@ -6988,7 +7368,7 @@
             }
           }
         },
-        "description": "Consumes a fresh restore grant. A staged snapshot is activated during the next controlled startup. Snapshots from schema 6 up to the current schema are accepted; an older one is upgraded to `target_schema_version` during that startup, and validation tests the upgrade on a temporary copy first. Refusals return `422` with `snapshot_schema_newer`, `snapshot_schema_unsupported`, `snapshot_migrations_mismatch`, `snapshot_upgrade_failed`, or `invalid_snapshot`.",
+        "description": "Consumes a fresh restore grant. A staged snapshot is activated during the next controlled startup. Snapshots from schema 6 up to the current schema are accepted; an older one is upgraded to `target_schema_version` during that startup, and validation tests the upgrade on a temporary copy first. Refusals return `422` with `snapshot_schema_newer`, `snapshot_schema_unsupported`, `snapshot_migrations_mismatch`, `snapshot_upgrade_failed`, `snapshot_invalid_content` (a row holds a value that no write accepts), or `invalid_snapshot`.",
         "parameters": [
           {
             "in": "header",
@@ -8908,7 +9288,8 @@
       "localSession": {
         "type": "apiKey",
         "in": "cookie",
-        "name": "shortcircuit_session"
+        "name": "shortcircuit_session_<port>",
+        "description": "The loopback HTTP session cookie. Its name ends with the admin port, for example shortcircuit_session_8081."
       },
       "csrf": {
         "type": "apiKey",
@@ -9062,7 +9443,8 @@
             "type": "boolean"
           },
           "honor_dnt": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Skips recording for requests with `DNT: 1` or `Sec-GPC: 1`."
           },
           "detail_days": {
             "type": "integer",
@@ -9223,7 +9605,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Visit details not stored by this process since startup because the global detail budget was used up or free storage was low. These visits are still counted in the totals. Null for a host-bound API key."
+            "description": "Visit details not stored by this process since startup because the global detail budget or a client network's share of it was used up, free storage was low, or the event arrived while the queue was full. These visits are still counted in the totals. Null for a host-bound API key."
           },
           "start_day": {
             "type": "integer",
@@ -9459,6 +9841,10 @@
             "type": "integer",
             "format": "int64",
             "description": "UTC Unix seconds."
+          },
+          "host_unavailable": {
+            "type": "boolean",
+            "description": "True when the key's host is not in PUBLIC_HOSTS or a managed domain now, or its domain was deleted in the app. Such a key is refused on every request and cannot be rotated. A host missing from the configuration re-enables the key once it is configured again; a deleted domain retires it for good. Added in 1.1; always false in create and rotate responses."
           }
         }
       },
@@ -11344,7 +11730,8 @@
                       "dns",
                       "timeout",
                       "connection",
-                      "protocol"
+                      "protocol",
+                      "policy"
                     ]
                   },
                   {
@@ -12114,7 +12501,8 @@
                   "dns",
                   "timeout",
                   "connection",
-                  "protocol"
+                  "protocol",
+                  "policy"
                 ]
               },
               {
@@ -12483,7 +12871,9 @@
                 "backup_failed",
                 "job_failed",
                 "storage_low",
-                "security"
+                "security",
+                "key_expiring",
+                "sign_in"
               ]
             }
           },
@@ -12561,7 +12951,9 @@
                     "backup_failed",
                     "job_failed",
                     "storage_low",
-                    "security"
+                    "security",
+                    "key_expiring",
+                    "sign_in"
                   ]
                 },
                 "occurred_at": {
@@ -12832,7 +13224,8 @@
                       "dns",
                       "timeout",
                       "connection",
-                      "protocol"
+                      "protocol",
+                      "policy"
                     ]
                   },
                   {
@@ -13476,7 +13869,9 @@
                     "backup_failed",
                     "job_failed",
                     "storage_low",
-                    "security"
+                    "security",
+                    "key_expiring",
+                    "sign_in"
                   ]
                 }
               },
@@ -13502,7 +13897,9 @@
                     "backup_failed",
                     "job_failed",
                     "storage_low",
-                    "security"
+                    "security",
+                    "key_expiring",
+                    "sign_in"
                   ]
                 },
                 "description": "The container value a reset returns to, or null when none is set."
@@ -13653,7 +14050,9 @@
                 "backup_failed",
                 "job_failed",
                 "storage_low",
-                "security"
+                "security",
+                "key_expiring",
+                "sign_in"
               ]
             },
             "minItems": 1

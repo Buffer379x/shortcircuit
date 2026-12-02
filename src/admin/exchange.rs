@@ -18,7 +18,7 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 
 use crate::{
     domains,
-    input::{PublicHosts, normalize_host, plain_description, valid_slug, valid_target},
+    input::{PublicHosts, link_title, normalize_host, plain_description, valid_slug, valid_target},
     store::Link,
 };
 
@@ -361,6 +361,22 @@ async fn apply_import(
     let outcomes = compare_existing(&mut transaction, &input.items)
         .await
         .map_err(|_| Problem::unavailable())?;
+    // A new link may not redirect back to itself. Existing links are never changed here.
+    if let Some(row) = input
+        .items
+        .iter()
+        .zip(&outcomes)
+        .position(|(item, outcome)| {
+            *outcome == ImportOutcome::Create
+                && domains::destination_loops(&item.host, &item.slug, false, &item.target)
+        })
+    {
+        return Err(RowProblem::at(
+            Problem::invalid("redirect_loop"),
+            row + 1,
+            Some("target"),
+        ));
+    }
     // The policy check stops at the first refused destination, which is the last one yielded.
     let checked = std::sync::atomic::AtomicUsize::new(0);
     let created = input
@@ -452,9 +468,7 @@ fn validate(input: &mut ImportPage) -> Result<(), RowProblem> {
         if !valid_target(&item.target) {
             return Err(failed("target"));
         }
-        if item.title.chars().count() > 160 || item.title.chars().any(char::is_control) {
-            return Err(failed("title"));
-        }
+        item.title = link_title(&item.title).ok_or_else(|| failed("title"))?;
         if item.tags.len() > 20 {
             return Err(failed("tags"));
         }
@@ -495,12 +509,23 @@ async fn compare_existing(
            LEFT JOIN link_tags ON link_tags.link_id = links.id
            ORDER BY links.id, link_tags.tag",
     );
-    let existing = combine_tags(
+    let mut existing = combine_tags(
         query
             .build_query_as::<TaggedLink>()
             .fetch_all(connection)
             .await?,
     );
+    // Compare the stored side as an import would write it. Earlier releases kept untrimmed
+    // titles and invisible format characters, so re-importing their own export still finds
+    // the same data unchanged.
+    for (_, stored) in &mut existing {
+        if let Some(title) = link_title(&stored.title) {
+            stored.title = title;
+        }
+        if let Some(description) = plain_description(&stored.description) {
+            stored.description = description.to_owned();
+        }
+    }
     let by_identity: HashMap<_, _> = existing
         .iter()
         .map(|(_, item)| ((item.host.as_str(), item.slug.as_str()), item))
@@ -676,6 +701,33 @@ mod tests {
                            "analytics_enabled": false}]
             })
         );
+    }
+
+    #[tokio::test]
+    async fn titles_stored_before_normalization_import_as_unchanged() {
+        let (_directory, pool, router) = app().await;
+        // Earlier releases stored titles and descriptions as sent.
+        sqlx::query(
+            "INSERT INTO links (host, slug, target, title, description, enabled, analytics_enabled)
+             VALUES ('go.example', 'old', 'https://example.test/old', ?, ?, 0, 0)",
+        )
+        .bind("  Release\u{200F} notes ")
+        .bind(" Notes ")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (status, exported) = request(&router, Method::GET, PATH, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = exported["items"].as_array().unwrap().clone();
+        assert_eq!(items[0]["title"], "  Release\u{200F} notes ");
+        let (status, report) = import(&router, true, items.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report["items"][0]["status"], "unchanged", "{report}");
+        // A title that differs after normalization is still a conflict.
+        let mut changed = items[0].clone();
+        changed["title"] = json!("Other notes");
+        let (_, report) = import(&router, true, vec![changed]).await;
+        assert_eq!(report["items"][0]["status"], "conflict", "{report}");
     }
 
     #[tokio::test]

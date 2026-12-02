@@ -1,0 +1,46 @@
+# Weekly version updates, reviewed like any other change. Minor and patch updates arrive as one
+# pull request per ecosystem; major updates stay separate. Security updates are enabled in the
+# repository settings and are not limited by these schedules.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 2
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 2
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
+
+  # Actions are pinned by commit SHA with the release in a comment; updates keep both in step.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 2
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]
+
+  # The Dockerfile pins each base image by tag and digest; updates change both together.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 2
+    groups:
+      base-images-minor-and-patch:
+        update-types: [minor, patch]

@@ -118,7 +118,7 @@
           <div id="cp-{item.id}" role="option" aria-selected={i === active} class="menu-item" data-active={i === active || undefined} tabindex="-1" onclick={() => run(item)} onkeydown={() => {}} onpointermove={() => (active = i)}>
             <Icon name={item.icon} />
             {#if item.link}
-              <span class="pal-link"><span class="truncate">{item.label}</span><ShortUrl host={item.link.host} slug={item.link.slug} /></span>
+              <span class="pal-link"><span class="truncate"><bdi>{item.label}</bdi></span><ShortUrl host={item.link.host} slug={item.link.slug} /></span>
             {:else}
               <span class="truncate">{item.label}</span>
             {/if}

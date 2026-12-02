@@ -16,6 +16,7 @@ use sqlx::{
 use crate::{
     admin::admin_security::{AuditAction, AuditActor, AuditOutcome, record_audit},
     history::{self, Action, Actor, Metadata, Snapshot},
+    previews,
     protection::{self, ProtectionDraft},
 };
 
@@ -60,6 +61,7 @@ macro_rules! link_state_joins {
 pub(crate) use {link_state_joins, link_state_sql};
 
 pub(crate) mod bulk;
+pub(crate) mod busy;
 pub(crate) mod catalog;
 
 static MIGRATIONS: Migrator = sqlx::migrate!();
@@ -139,6 +141,7 @@ pub async fn open_database_with_timeout(
         .into());
     }
     prepare_file(path)?;
+    busy::note_busy_timeout(busy_timeout);
 
     let opts = SqliteConnectOptions::new()
         .filename(path)
@@ -309,6 +312,7 @@ pub(crate) async fn insert_link(
     pool: &SqlitePool,
     draft: &LinkDraft,
     protection: Option<&ProtectionDraft>,
+    actor: &Actor,
 ) -> Result<Option<Link>, sqlx::Error> {
     let mut transaction = pool.begin().await?;
     let rows = sqlx::query_as::<_, Link>(
@@ -333,6 +337,7 @@ pub(crate) async fn insert_link(
         if let Some(settings) = protection {
             protection::insert(&mut transaction, link.id, settings).await?;
         }
+        previews::record_destination_actor(&mut transaction, link.id, actor).await?;
         Some(link)
     } else {
         None
@@ -341,6 +346,9 @@ pub(crate) async fn insert_link(
     Ok(result)
 }
 
+/// One metadata update in its own transaction. The admin route runs its destination checks in
+/// the same transaction and calls [`update_link_in`] itself.
+#[cfg(test)]
 pub(crate) async fn update_link(
     pool: &SqlitePool,
     hosts: &[String],
@@ -443,6 +451,9 @@ pub(crate) async fn write_link_in(
         link.tags = insert_tags(connection, id, link.tags).await?;
     }
     let target_changed = previous.target() != link.target;
+    if target_changed {
+        previews::record_destination_actor(connection, id, actor).await?;
+    }
     history::record(
         connection,
         id,
@@ -670,13 +681,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unknown_free_space_reading_does_not_stop_the_upgrade() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("upgrade.sqlite");
+        let legacy = open_database_at_version(&path, 20).await;
+        legacy.close().await;
+        // The data volume reports no blocks, like an unlimited tmpfs.
+        let _unknown = crate::resources::test_space::reading(
+            directory.path(),
+            crate::resources::Reading {
+                blocks: 0,
+                available: 0,
+                fragment: 4096,
+            },
+        );
+        let pool = open_database(&path).await.unwrap();
+        let (current, latest): (i64, i64) = (
+            sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            MIGRATIONS
+                .iter()
+                .map(|migration| migration.version)
+                .max()
+                .unwrap(),
+        );
+        assert_eq!(current, latest);
+        pool.close().await;
+        let pre_upgrade = directory.path().join("backups").join("pre-upgrade");
+        assert_eq!(std::fs::read_dir(pre_upgrade).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
     async fn disabled_link_remains_listed_and_stops_resolving() {
         let directory = tempfile::tempdir().unwrap();
         let pool = open_database(&directory.path().join("links.sqlite"))
             .await
             .unwrap();
         let hosts = [HOST.to_owned()];
-        let link = insert_link(&pool, &draft(), None).await.unwrap().unwrap();
+        let link = insert_link(&pool, &draft(), None, &Actor::Admin("test".to_owned()))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(link.tags, ["docs", "work"]);
 
         update_link(
@@ -715,7 +762,10 @@ mod tests {
             .await
             .unwrap();
         let hosts = [HOST.to_owned()];
-        let link = insert_link(&pool, &draft(), None).await.unwrap().unwrap();
+        let link = insert_link(&pool, &draft(), None, &Actor::Admin("test".to_owned()))
+            .await
+            .unwrap()
+            .unwrap();
         sqlx::raw_sql(
             "CREATE TABLE deferred_tag_check (
                 link_id INTEGER REFERENCES links(id) DEFERRABLE INITIALLY DEFERRED
@@ -766,7 +816,10 @@ mod tests {
             .await
             .unwrap();
         let hosts = [HOST.to_owned()];
-        let link = insert_link(&pool, &draft(), None).await.unwrap().unwrap();
+        let link = insert_link(&pool, &draft(), None, &Actor::Admin("test".to_owned()))
+            .await
+            .unwrap()
+            .unwrap();
         sqlx::raw_sql(
             "CREATE TRIGGER reject_link_history BEFORE INSERT ON link_history
              BEGIN SELECT RAISE(ABORT, 'history write failed'); END;",
@@ -809,7 +862,16 @@ mod tests {
             one_time: true,
             password_hash: None,
         };
-        assert!(insert_link(&pool, &draft, Some(&protection)).await.is_err());
+        assert!(
+            insert_link(
+                &pool,
+                &draft,
+                Some(&protection),
+                &Actor::Admin("test".to_owned())
+            )
+            .await
+            .is_err()
+        );
         let links = list(&pool, &[HOST.to_owned()], 0).await.unwrap();
         assert!(links.is_empty());
         let tags: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM link_tags")
@@ -826,7 +888,10 @@ mod tests {
             .await
             .unwrap();
         let hosts = [HOST.to_owned()];
-        let link = insert_link(&pool, &draft(), None).await.unwrap().unwrap();
+        let link = insert_link(&pool, &draft(), None, &Actor::Admin("test".to_owned()))
+            .await
+            .unwrap()
+            .unwrap();
 
         assert!(
             !remove_link(&pool, &["other.example".to_owned()], link.id)
@@ -834,7 +899,10 @@ mod tests {
                 .unwrap()
         );
         assert!(remove_link(&pool, &hosts, link.id).await.unwrap());
-        let new_link = insert_link(&pool, &draft(), None).await.unwrap().unwrap();
+        let new_link = insert_link(&pool, &draft(), None, &Actor::Admin("test".to_owned()))
+            .await
+            .unwrap()
+            .unwrap();
         let links = list(&pool, &hosts, link.id).await.unwrap();
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].id, new_link.id);

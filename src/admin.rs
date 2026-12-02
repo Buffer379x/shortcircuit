@@ -39,7 +39,6 @@ use crate::{
     admin::admin_security::{AuditAction, AuditActor, AuditOutcome, audit_event},
     analytics::Analytics,
     auth::{Auth, AuthError, BootstrapKind, IssuedSession, KeyMeta, Session},
-    domains,
     http::response_headers,
     input::{PublicHosts, normalize_host},
     monitor::Monitor,
@@ -72,6 +71,8 @@ struct AppState {
     /// The live database, when browser restores are available, to discard a staged restore
     /// when the credentials are reset.
     database: Option<PathBuf>,
+    /// Notifications for events the admin listener observes, such as sign-ins.
+    notifications: Option<Notifier>,
 }
 
 /// Optional services that add routes to the admin listener.
@@ -137,16 +138,14 @@ pub fn admin_router_with(
             "password_confirmation",
             config.sensitive_limit,
         )),
-        api_attempts: Arc::new(
-            AttemptLimiter::with_limit("api_unauthenticated", config.api_limit)
-                .with_reserve(Reserve::REQUESTS),
-        ),
+        api_attempts: config.unauthenticated.clone(),
         api_credentials: Arc::new(AttemptLimiter::with_limit(
             "api_authenticated",
             config.api_limit,
         )),
         config: Arc::new(config),
         database: operations.as_ref().map(Operations::database),
+        notifications: notifications.clone(),
     };
 
     let settings_routes = match (&operations, runtime_settings) {
@@ -419,9 +418,16 @@ async fn logout(
     Extension(token): Extension<access::BrowserToken>,
 ) -> Result<Response, Problem> {
     state.auth.logout(&token.0).await?;
+    // Cached responses, such as preview images, do not outlive the session in this browser.
     Ok((
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, state.config.cookie("", 0))],
+        [
+            (header::SET_COOKIE, state.config.cookie("", 0)),
+            (
+                header::HeaderName::from_static("clear-site-data"),
+                HeaderValue::from_static("\"cache\""),
+            ),
+        ],
     )
         .into_response())
 }
@@ -453,6 +459,20 @@ async fn change_password(
             held.is_some(),
         )
         .await;
+    // A wrong current password is audited like the other password confirmations.
+    if matches!(result, Err(AuthError::IncorrectPassword))
+        && audit_event(
+            &state.pool,
+            AuditAction::PasswordChange,
+            AuditActor::Admin,
+            None,
+            AuditOutcome::Rejected,
+        )
+        .await
+        .is_err()
+    {
+        tracing::warn!("could not record a refused password change");
+    }
     let updated = finish_reset(&state, held, result, "password_change").await?;
     Ok(session_response(&state.config, updated, StatusCode::OK))
 }
@@ -552,9 +572,12 @@ struct KeyList {
 }
 
 async fn list_keys(State(state): State<AppState>) -> Result<Json<KeyList>, Problem> {
-    Ok(Json(KeyList {
-        items: state.auth.list_keys().await?,
-    }))
+    let removed = state.auth.keys_with_unavailable_host(&state.hosts).await?;
+    let mut items = state.auth.list_keys().await?;
+    for key in &mut items {
+        key.host_unavailable = removed.contains(&key.id);
+    }
+    Ok(Json(KeyList { items }))
 }
 
 #[derive(Deserialize)]
@@ -581,18 +604,11 @@ async fn create_key(
     body: Result<Json<KeyInput>, JsonRejection>,
 ) -> Result<(StatusCode, Json<KeyCreated>), Problem> {
     let input = json_payload(body)?;
-    let host = if let Some(raw) = input.host {
-        let host = normalize_host(&raw).ok_or_else(|| Problem::invalid("invalid_host"))?;
-        let domain = domains::lookup(&state.pool, &state.hosts, &host, state.config.local_port)
-            .await
-            .map_err(|_| Problem::unavailable())?;
-        if domain.is_none() {
-            return Err(Problem::invalid("invalid_host"));
-        }
-        Some(host)
-    } else {
-        None
-    };
+    // The host must be configured when the key is written; the insert transaction checks it.
+    let host = input
+        .host
+        .map(|raw| normalize_host(&raw).ok_or_else(|| Problem::invalid("invalid_host")))
+        .transpose()?;
     let issued = match state
         .auth
         .create_key_for_session(
@@ -602,11 +618,12 @@ async fn create_key(
             input.scopes,
             host,
             input.expires_at,
+            &state.hosts,
         )
         .await
     {
         Ok(issued) => issued,
-        Err(AuthError::Unauthorized) => {
+        Err(AuthError::IncorrectPassword) => {
             if audit_event(
                 &state.pool,
                 AuditAction::KeyCreate,
@@ -619,7 +636,7 @@ async fn create_key(
             {
                 tracing::warn!("could not record a refused key creation");
             }
-            return Err(Problem(StatusCode::UNAUTHORIZED, "invalid_credentials"));
+            return Err(AuthError::IncorrectPassword.into());
         }
         Err(error) => return Err(error.into()),
     };
@@ -688,7 +705,10 @@ impl From<AuthError> for Problem {
         match error {
             AuthError::Invalid => Self::invalid("invalid_auth_input"),
             AuthError::InvalidExpiry => Self::invalid("invalid_expiration"),
+            AuthError::InvalidHost => Self::invalid("invalid_host"),
             AuthError::Unauthorized => Self::unauthorized(),
+            AuthError::IncorrectPassword => Self(StatusCode::FORBIDDEN, "invalid_current_password"),
+            AuthError::PasswordUnchanged => Self::invalid("password_unchanged"),
             AuthError::NotFound => Self(StatusCode::NOT_FOUND, "not_found"),
             AuthError::Conflict => Self(StatusCode::CONFLICT, "auth_conflict"),
             AuthError::Busy => Self(StatusCode::TOO_MANY_REQUESTS, "try_again_later"),

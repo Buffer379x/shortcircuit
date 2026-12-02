@@ -8,6 +8,7 @@ use tokio::{
 };
 
 use crate::{
+    destinations,
     notifications::{Event, Notifier},
     outbound::{Failure, Fetcher, Probe},
     runtime_settings::RuntimeSettings,
@@ -76,7 +77,7 @@ impl Monitor {
         Self(Arc::new(Service {
             settings: settings.clone(),
             notifier,
-            fetcher: Fetcher::new(),
+            fetcher: settings.fetcher(),
             job: Semaphore::new(1),
             changed: Notify::new(),
         }))
@@ -186,7 +187,9 @@ impl Monitor {
         origin: &str,
     ) -> Result<Result<Probe, Failure>, CheckError> {
         let _job = self.try_job()?;
-        Ok(self.0.fetcher.probe(origin).await)
+        // A short-link domain is not a link destination, so the destination policy does not
+        // apply to it.
+        Ok(self.0.fetcher.probe(origin, None).await)
     }
 
     fn try_job(&self) -> Result<tokio::sync::SemaphorePermit<'_>, CheckError> {
@@ -206,18 +209,25 @@ impl Monitor {
                 return;
             }
             if !self.enabled() {
+                crate::supervisor::waiting(None);
                 tokio::select! {
                     _ = stop.changed() => return,
                     Ok(()) = settings.changed() => {}
                 }
                 continue;
             }
+            crate::supervisor::run_started();
             let wait = tokio::select! {
                 result = self.run_due(&pool) => match result {
-                    Ok(wait) => wait,
+                    Ok(wait) => {
+                        crate::supervisor::run_finished(Some(wait));
+                        wait
+                    }
                     Err(_) => {
                         tracing::warn!("could not update link monitor");
-                        Duration::from_secs(60)
+                        let wait = Duration::from_secs(60);
+                        crate::supervisor::run_failed(Some(wait));
+                        wait
                     }
                 },
                 _ = stop.changed() => return,
@@ -272,7 +282,10 @@ impl Monitor {
     }
 
     async fn process_rows(&self, pool: &SqlitePool, rows: &[&DueLink]) -> Result<(), sqlx::Error> {
-        let result = self.0.fetcher.probe(&rows[0].target).await;
+        // The destination policy applies to the stored destination and every redirect hop, so a
+        // link saved before a block rule existed is not probed either.
+        let policy = destinations::load(pool).await?;
+        let result = self.0.fetcher.probe(&rows[0].target, Some(&policy)).await;
         let checked_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs() as i64);
@@ -369,16 +382,21 @@ fn classify(
         },
         Err(error) => {
             let code = match error {
-                Failure::Blocked => "blocked",
+                // One code for both, so the failure field cannot tell which internal names
+                // exist.
+                Failure::Blocked | Failure::Unresolved => "blocked",
                 Failure::Busy => "busy",
-                Failure::Dns => "dns",
                 Failure::Timeout => "timeout",
                 Failure::Connection => "connection",
                 Failure::Protocol => "protocol",
                 Failure::NotHtml => "protocol",
+                Failure::Policy => "policy",
             };
+            // A refused address, a busy fetcher, and the destination policy say nothing about
+            // the destination's health. A name that no longer resolves does: it counts like
+            // other failures, so a dead domain turns `warning`, then `unreachable`.
             let status = match error {
-                Failure::Blocked | Failure::Busy => "unknown",
+                Failure::Blocked | Failure::Busy | Failure::Policy => "unknown",
                 _ if failures >= 2 => "unreachable",
                 _ => "warning",
             };
@@ -450,6 +468,15 @@ mod tests {
         assert_eq!(classify(&response(429, 0), 4).0, "warning");
         assert_eq!(classify(&response(200, 1), 4), ("redirected", 0, None));
         assert_eq!(classify(&Err(Failure::Blocked), 2).0, "unknown");
+        assert_eq!(
+            classify(&Err(Failure::Unresolved), 0),
+            ("warning", 1, Some("blocked"))
+        );
+        assert_eq!(
+            classify(&Err(Failure::Unresolved), 1),
+            ("unreachable", 2, Some("blocked"))
+        );
+        assert!(changed_health("warning", "unreachable"));
         assert_eq!(classify(&Err(Failure::Timeout), 1).0, "unreachable");
         assert!(changed_health("warning", "broken"));
         assert!(!changed_health("broken", "broken"));

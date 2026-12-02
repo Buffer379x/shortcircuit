@@ -112,6 +112,8 @@ impl PendingUpload {
                 // Prove the upgrade on the same private copy.
                 upgrade_snapshot(&trial, schema_version, &schemas).await?;
             }
+            // Refuse row content that the restart would refuse, before anything is staged.
+            check_content(&trial).await?;
             Ok::<_, RestoreError>((schema_version, created_at))
         }
         .await;
@@ -248,8 +250,18 @@ fn read_status(database: &Path) -> io::Result<RestoreStatus> {
     })
 }
 
-/// Take the server's shared lock after processing a staged activation offline.
+/// Take the server's shared lock after processing a staged activation offline. When no other
+/// process uses the data directory, first remove staging directories that interrupted work
+/// left behind.
 pub async fn apply_pending_restore(database: &Path) -> io::Result<(File, Option<bool>)> {
+    match data_lock(database, true) {
+        Ok(_exclusive) => {
+            remove_stale_staging(database);
+        }
+        // Another process, such as a running backup, may still use its staging directory.
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+        Err(error) => return Err(error),
+    }
     let shared = data_lock(database, false)?;
     if discard_held(database).is_err() {
         tracing::warn!("could not remove a browser restore set aside by a credential reset");
@@ -365,6 +377,69 @@ mod tests {
             .unwrap();
         pool.close().await;
         result
+    }
+
+    #[tokio::test]
+    async fn startup_removes_interrupted_staging_only_while_no_process_uses_the_data() {
+        let work = tempfile::tempdir().unwrap();
+        let live = work.path().join("live.sqlite");
+        database(&live, "kept").await.close().await;
+        let backups = work.path().join("backups");
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let staged = [
+            work.path().join(format!(".restore-{nonce}")),
+            backups.join(format!(".snapshot-{nonce}")),
+            backups.join("scheduled").join(format!(".snapshot-{nonce}")),
+            backups
+                .join("pre-upgrade")
+                .join(format!(".snapshot-{nonce}")),
+        ];
+        for directory in &staged {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("incoming.sqlite"), b"synthetic copy").unwrap();
+        }
+        fs::hard_link(&live, staged[0].join("previous.sqlite")).unwrap();
+        // Names this code never stages, a link to a directory elsewhere, and files stay.
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("keep"), b"outside").unwrap();
+        let link = work
+            .path()
+            .join(".restore-fedcba9876543210fedcba9876543210");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let kept = [
+            work.path().join(".restore-notes"),
+            work.path().join(".restore-0123"),
+            backups.join(".snapshot-0123456789ABCDEF0123456789ABCDEF"),
+            backups.join(format!("shortcircuit-1-{nonce}.sqlite")),
+        ];
+        fs::write(&kept[0], b"synthetic").unwrap();
+        fs::create_dir_all(&kept[1]).unwrap();
+        fs::create_dir_all(&kept[2]).unwrap();
+        fs::write(&kept[3], b"synthetic").unwrap();
+
+        // A process that holds the shared lock may still be writing into its directory.
+        let running = data_lock(&live, false).unwrap();
+        let (shared, _) = apply_pending_restore(&live).await.unwrap();
+        drop(shared);
+        assert!(staged.iter().all(|directory| directory.exists()));
+        drop(running);
+
+        let (shared, _) = apply_pending_restore(&live).await.unwrap();
+        drop(shared);
+        for directory in &staged {
+            assert!(!directory.exists(), "{}", directory.display());
+        }
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(outside.path().join("keep").exists());
+        for path in &kept {
+            assert!(path.exists(), "{}", path.display());
+        }
+        assert_eq!(slug(&live).await, "kept");
     }
 
     #[tokio::test]

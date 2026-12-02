@@ -19,6 +19,7 @@ use sqlx::{
 };
 
 use crate::backup::MAX_SNAPSHOT_BYTES;
+mod content;
 mod pending;
 
 pub use pending::apply_pending_restore;
@@ -307,12 +308,91 @@ pub fn data_lock(database: &Path, exclusive: bool) -> io::Result<File> {
     Ok(lock)
 }
 
+/// Where interrupted work can leave private staging directories: `.restore-<nonce>` beside the
+/// database from uploads and restores, and `.snapshot-<nonce>` in the backup directories from
+/// backups, downloads, and status updates.
+fn staging_locations(database: &Path) -> [(PathBuf, &'static str); 4] {
+    let backups = database.with_file_name("backups");
+    [
+        (parent(database).to_owned(), ".restore-"),
+        (backups.join("scheduled"), ".snapshot-"),
+        (backups.join("pre-upgrade"), ".snapshot-"),
+        (backups, ".snapshot-"),
+    ]
+}
+
+/// Whether `name` is a staging directory name that only this code creates: the prefix followed
+/// by a 128-bit nonce in 32 lowercase hex digits.
+fn staging_name(name: &std::ffi::OsStr, prefix: &str) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(prefix))
+        .is_some_and(|nonce| {
+            nonce.len() == 32
+                && nonce
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Removes the private staging directories that an interrupted upload, restore, or backup left
+/// behind, with the snapshot copies and hard links to the database inside them. Call it only
+/// while holding the exclusive data lock: every process that stages holds the data lock, so no
+/// directory can still be in use. Symbolic links and other names are left alone. Each removal
+/// is logged with its random name, which carries no data.
+pub(crate) fn remove_stale_staging(database: &Path) -> usize {
+    let mut removed = 0;
+    for (directory, prefix) in staging_locations(database) {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                tracing::warn!(
+                    reason_code = io_code(&error),
+                    "could not inspect a directory for interrupted staging"
+                );
+                continue;
+            }
+        };
+        let mut changed = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !staging_name(&name, prefix) || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => {
+                    changed = true;
+                    removed += 1;
+                    tracing::info!(
+                        name = %name.to_string_lossy(),
+                        "removed a staging directory that an interrupted upload, restore, or backup left behind"
+                    );
+                }
+                Err(error) => tracing::warn!(
+                    name = %name.to_string_lossy(),
+                    reason_code = io_code(&error),
+                    "could not remove an interrupted staging directory"
+                ),
+            }
+        }
+        if changed
+            && File::open(&directory)
+                .and_then(|handle| handle.sync_all())
+                .is_err()
+        {
+            tracing::warn!("could not sync a directory after removing interrupted staging");
+        }
+    }
+    removed
+}
+
 /// Restore a snapshot while the ShortCircuit server is stopped.
 pub async fn restore_snapshot(
     database: &Path,
     source: &Path,
 ) -> Result<RestoreOutcome, RestoreError> {
     let lock = Arc::new(data_lock(database, true)?);
+    remove_stale_staging(database);
     if pending::has_pending_work(database)? {
         return Err(invalid_input(
             "a browser restore is pending; start ShortCircuit to process it or discard it in the admin interface",
@@ -350,6 +430,13 @@ async fn restore_with(
     {
         return Err(invalid_input("restore source must differ from the live database").into());
     }
+    // Activation writes the staged copy, the copy that the final `VACUUM` makes, and a rollback
+    // snapshot of the live database, all on the data volume.
+    let snapshot_bytes = fs::metadata(source)?.len();
+    crate::resources::ensure_space(
+        &directory,
+        activation_bytes(snapshot_bytes, live_bytes(&database)),
+    )?;
     let source = source.to_owned();
     let staged =
         tokio::task::spawn_blocking(move || Stage::copy_source(&directory, &source)).await??;
@@ -365,6 +452,8 @@ async fn restore_with(
         None
     };
     scrub_snapshot(&staged.incoming).await?;
+    // The rows of the copy that will become the live database get the write rules last.
+    check_content(&staged.incoming).await?;
     checkpoint_live(&database).await?;
 
     let previous = regular_metadata(&database)?;
@@ -390,6 +479,34 @@ async fn restore_with(
         upgraded_to,
         created_at,
     })
+}
+
+/// Bytes a restore writes while it takes effect for a snapshot of `snapshot` bytes and a live
+/// database of `live` bytes: the staged copy, the copy that the final `VACUUM` makes, and the
+/// rollback snapshot.
+fn activation_bytes(snapshot: u64, live: u64) -> u64 {
+    snapshot.saturating_mul(2).saturating_add(live)
+}
+
+/// The size of the live database and its write-ahead log.
+fn live_bytes(database: &Path) -> u64 {
+    let size = |path: &Path| fs::metadata(path).map_or(0, |metadata| metadata.len());
+    size(database) + sibling(database, "-wal").map_or(0, |wal| size(&wal))
+}
+
+/// The largest browser upload that the data volume can take now: the upload and its check copy,
+/// and then, at the restart that applies it, what activation writes beside the staged upload.
+/// `None` when free space is unknown.
+pub(crate) fn upload_allowance(database: &Path) -> Option<u64> {
+    let available = crate::resources::available_bytes(parent(database))?;
+    let live = live_bytes(database);
+    // Peak use is the upload plus the larger of its check copy and activation: 3N + L.
+    Some(
+        available
+            .saturating_sub(crate::resources::RESERVE_BYTES)
+            .saturating_sub(live)
+            / 3,
+    )
 }
 
 struct Stage {
@@ -881,6 +998,22 @@ async fn upgrade_snapshot(
     result.map_err(|error| budget.explain(error))
 }
 
+/// Applies the write rules to the rows of a private copy at the current schema. See `content`.
+async fn check_content(path: &Path) -> Result<(), RestoreError> {
+    let budget = Budget::for_file(path)?;
+    let mut snapshot = budget.connect(&private_check(path)).await?;
+    let result = content::check(&mut snapshot).await;
+    snapshot.close().await?;
+    result.map_err(|error| budget.explain(error))
+}
+
+/// Whether a restore was refused because a row holds a value that no write path accepts.
+pub(crate) fn content_refused(error: &(dyn Error + Send + Sync + 'static)) -> bool {
+    error
+        .downcast_ref::<Refusal>()
+        .is_some_and(|refusal| content::REFUSALS.contains(refusal))
+}
+
 async fn scrub_snapshot(path: &Path) -> Result<(), RestoreError> {
     let budget = Budget::for_file(path)?;
     let mut snapshot = budget
@@ -1197,7 +1330,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let migrator = crate::store::migrator();
         let mut schemas = Schemas::new(directory.path(), migrator).await.unwrap();
-        for version in MIN_RESTORE_SCHEMA..=current_version() {
+        // Every embedded schema version. Versions need not be contiguous.
+        let versions: Vec<i64> = migrator
+            .iter()
+            .map(|migration| migration.version)
+            .filter(|version| *version >= MIN_RESTORE_SCHEMA)
+            .collect();
+        assert_eq!(versions.last().copied(), Some(current_version()));
+        for version in versions {
             let snapshot = snapshot_at(directory.path(), version, "restored").await;
             let original = fs::read(&snapshot).unwrap();
             let (found, created_at) = validate_snapshot(&snapshot, &mut schemas).await.unwrap();
@@ -1448,6 +1588,142 @@ mod tests {
         );
         assert_eq!(fs::read(&live).unwrap(), original);
         drop((likewise, lock));
+    }
+
+    #[tokio::test]
+    async fn row_content_that_no_write_accepts_is_refused_at_upload_and_restore() {
+        let directory = tempfile::tempdir().unwrap();
+        let live = directory.path().join("data").join("live.sqlite");
+        database(&live, "original").await.close().await;
+        let source = database(&directory.path().join("source.sqlite"), "restored").await;
+        sqlx::raw_sql(
+            "INSERT INTO domains (host, origin, root_target) VALUES
+                ('go.example', 'https://go.example', 'https://example.test/home');
+             INSERT INTO link_redirect_policies (link_id, status, forward_query, forward_path, rules)
+                 VALUES (1, 302, 0, 0, '[{\"target\":\"https://example.test/rule\",\"conditions\":[]}]');
+             INSERT INTO link_protection (link_id, password_hash) VALUES
+                 (1, '$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');",
+        )
+        .execute(&source)
+        .await
+        .unwrap();
+        let clean = crate::backup::create_snapshot(&source, &directory.path().join("backups"))
+            .await
+            .unwrap();
+        source.close().await;
+        let costly = "$argon2id$v=19$m=4194304,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA\
+                      $AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let cases = [
+            (
+                "UPDATE links SET target = 'javascript:alert(1)//https://example.test/'".to_owned(),
+                "invalid_destination",
+            ),
+            (
+                "UPDATE links SET host = 'GO.example'".to_owned(),
+                "invalid_destination",
+            ),
+            (
+                "UPDATE link_redirect_policies SET rules =
+                     '[{\"target\":\"data:text/html,x\",\"conditions\":[]}]'"
+                    .to_owned(),
+                "invalid_destination",
+            ),
+            (
+                "UPDATE domains SET root_target = 'javascript:void(0)'".to_owned(),
+                "invalid_destination",
+            ),
+            (
+                "UPDATE domains SET origin = 'https://attacker.example'".to_owned(),
+                "invalid_origin",
+            ),
+            (
+                "INSERT INTO link_history (link_id, actor_kind, actor_label, action, previous)
+                 VALUES (1, 'admin', 'Owner', 'metadata',
+                         json_object('kind', 'metadata', 'value', hex(zeroblob(600000))))"
+                    .to_owned(),
+                "oversized_content",
+            ),
+            (
+                format!("UPDATE link_protection SET password_hash = '{costly}'"),
+                "password_cost",
+            ),
+            (
+                format!(
+                    "INSERT INTO admin_accounts (username, password_hash) VALUES ('owner', '{costly}')"
+                ),
+                "password_cost",
+            ),
+        ];
+        let before = fs::read(&live).unwrap();
+        for (index, (tamper, code)) in cases.iter().enumerate() {
+            let snapshot = directory.path().join(format!("tampered-{index}.sqlite"));
+            fs::copy(&clean, &snapshot).unwrap();
+            let mut connection =
+                SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&snapshot))
+                    .await
+                    .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(tamper.clone()))
+                .execute(&mut connection)
+                .await
+                .unwrap();
+            connection.close().await.unwrap();
+
+            // A browser upload runs the same check and is refused before anything is staged.
+            // Each validation rebuilds the reference schema, so two cases cover that path.
+            if index == 0 || index == cases.len() - 1 {
+                let pending = PendingUpload::reserve(&live).unwrap();
+                fs::copy(&snapshot, pending.path()).unwrap();
+                let refused = pending.validate().await.err().expect(code);
+                assert_eq!(reason_code(refused.as_ref()), *code, "{tamper}");
+                assert!(content_refused(refused.as_ref()));
+            }
+            // The offline restore refuses the same rows and leaves the live database alone.
+            let refused = restore_snapshot(&live, &snapshot).await.unwrap_err();
+            assert_eq!(reason_code(refused.as_ref()), *code, "{tamper}");
+            assert_eq!(fs::read(&live).unwrap(), before);
+        }
+        restore_snapshot(&live, &clean).await.unwrap();
+        assert_eq!(link_slug(&live).await, "restored");
+    }
+
+    #[tokio::test]
+    async fn restores_and_backups_need_free_space_beyond_a_reserve() {
+        let directory = tempfile::tempdir().unwrap();
+        let live = directory.path().join("data").join("live.sqlite");
+        database(&live, "original").await.close().await;
+        let source = database(&directory.path().join("source.sqlite"), "restored").await;
+        let backups = directory.path().join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let low = crate::resources::test_space::limit(&backups, 1024 * 1024);
+        let refused = crate::backup::create_snapshot(&source, &backups)
+            .await
+            .unwrap_err();
+        assert!(crate::resources::storage_full(refused.as_ref()));
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
+        drop(low);
+        let snapshot = crate::backup::create_snapshot(&source, &backups)
+            .await
+            .unwrap();
+        source.close().await;
+
+        let data = live.parent().unwrap();
+        let low = crate::resources::test_space::limit(data, 1024 * 1024);
+        let before = fs::read(&live).unwrap();
+        let error = restore_snapshot(&live, &snapshot).await.unwrap_err();
+        assert_eq!(reason_code(error.as_ref()), "storage_full");
+        assert_eq!(fs::read(&live).unwrap(), before);
+        assert!(fs::read_dir(data).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("restore-")
+        }));
+        drop(low);
+        let _enough =
+            crate::resources::test_space::limit(data, crate::resources::RESERVE_BYTES * 2);
+        restore_snapshot(&live, &snapshot).await.unwrap();
+        assert_eq!(link_slug(&live).await, "restored");
     }
 
     #[tokio::test]

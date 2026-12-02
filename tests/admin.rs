@@ -1527,8 +1527,11 @@ async fn rotation_requires_browser_reauthentication_and_replaces_the_key_once() 
         Some(json!({"current_password": "synthetic-wrong-password"})),
     )
     .await;
-    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(response_body(rejected).await["code"], "invalid_credentials");
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_body(rejected).await["code"],
+        "invalid_current_password"
+    );
     assert!(app.auth.key(&old_key.token).await.is_ok());
 
     let (first, second) = tokio::join!(

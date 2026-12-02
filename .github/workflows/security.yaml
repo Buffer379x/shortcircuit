@@ -1,0 +1,98 @@
+name: Weekly security checks
+
+# Catches advisories published between releases: RustSec for the locked crates, Trivy for the
+# image that `latest` points to, and secrets anywhere in the Git history. Nothing here writes to
+# the repository or the registry.
+on:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: shortcircuit-weekly-security
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  rust-advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo install cargo-deny --version 0.22.2 --locked
+      # Both tools fetch the current RustSec advisory database.
+      - run: cargo audit
+      - run: cargo deny --locked check advisories
+        if: always()
+
+  latest-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Resolve the digest that latest points to, without credentials
+        id: latest
+        run: |
+          name=buffer379x/shortcircuit
+          accept=application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json
+          accept+=,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json
+          token=$(curl --fail --silent --show-error "https://ghcr.io/token?scope=repository:$name:pull" | jq --exit-status --raw-output .token)
+          # The digest is the hash of the exact manifest bytes, so hash the response body itself.
+          digest=sha256:$(curl --fail --silent --show-error --header "Authorization: Bearer $token" \
+            --header "Accept: $accept" "https://ghcr.io/v2/$name/manifests/latest" | sha256sum | cut -d ' ' -f 1)
+          printf 'Scanning ghcr.io/%s@%s\n' "$name" "$digest"
+          printf 'ref=ghcr.io/%s@%s\n' "$name" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Refuse fixed high and critical findings in the latest image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.latest.outputs.ref }}
+          version: v0.76.2
+          cache: 'false'
+          scanners: vuln
+          exit-code: '1'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+      - name: Report unfixed high and critical findings for review
+        if: ${{ !cancelled() && steps.latest.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.latest.outputs.ref }}
+          version: v0.76.2
+          cache: 'false'
+          scanners: vuln
+          exit-code: '0'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: false
+          format: table
+
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # gitleaks 8.21.2, pinned by the digest of its multi-platform image index.
+      GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.21.2@sha256:0e99e8821643ea5b235718642b93bb32486af9c8162c8b8731f7cbdc951a7f46
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan every commit of every branch and tag for secrets
+        run: |
+          docker pull "$GITLEAKS_IMAGE"
+          # Without network access, and with findings redacted in the log.
+          docker run --rm --network none --volume "$GITHUB_WORKSPACE:/repo:ro" "$GITLEAKS_IMAGE" \
+            git /repo --redact --no-banner --verbose

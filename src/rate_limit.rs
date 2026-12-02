@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
+    fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -27,6 +28,14 @@ const MAX_TRACKED_NETWORKS: usize = 4_096;
 /// Scopes, such as protected links, tracked per window and limiter. Further scopes are refused
 /// until the window ends.
 const MAX_TRACKED_SCOPES: usize = 4_096;
+/// Client keys with a recent correct password or token, per limiter. Only a successful
+/// verification adds one, so a flood without a password cannot fill the list; when it is full,
+/// the oldest entry gives way. Each limiter keeps its own list, so a protected-link password,
+/// which visitors share by design, never makes a client known to the admin sign-in, setup, or
+/// recovery limiters.
+const MAX_KNOWN_CLIENTS: usize = 1_024;
+/// How long a successful verification marks its client key as known.
+pub(crate) const KNOWN_CLIENT_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone, Debug, Default)]
 pub struct TrustedProxies(Vec<Network>);
@@ -140,6 +149,38 @@ fn peer(request: &Request) -> IpAddr {
 
 const PROXY_ERROR: &str =
     "TRUSTED_PROXIES must contain IP addresses or CIDR networks with nonzero prefixes";
+
+/// Charges requests that never reach the router, because the HTTP parser refused their head, to
+/// an unauthenticated budget, as malformed credentials are. A trusted proxy is never charged
+/// itself: its forwarding header was not read, so such requests share the unattributable budget.
+#[derive(Clone)]
+pub struct MalformedRequests {
+    limiter: Arc<AttemptLimiter>,
+    proxies: TrustedProxies,
+}
+
+impl MalformedRequests {
+    pub(crate) fn new(limiter: Arc<AttemptLimiter>, proxies: TrustedProxies) -> Self {
+        Self { limiter, proxies }
+    }
+
+    pub(crate) fn charge(&self, peer: IpAddr) {
+        let address = peer.to_canonical();
+        let key = if self.proxies.contains(address) {
+            ClientKey::Unattributable
+        } else {
+            ClientKey::address(address)
+        };
+        // The response is already the parser's `400`; the charge only counts.
+        let _ = self.limiter.allow(key);
+    }
+}
+
+impl fmt::Debug for MalformedRequests {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("MalformedRequests")
+    }
+}
 
 /// IPv6 clients usually control a whole /64, so they share one budget per /64 prefix.
 pub(crate) fn budget_key(peer: IpAddr) -> IpAddr {
@@ -318,29 +359,39 @@ impl RateLimit {
 /// While a ceiling is full, a client key whose own record in the window holds fewer than
 /// `per_key` charged attempts may still try. Those attempts draw on a separate reserve pool
 /// as large as the ceiling, and at most `per_network` reserve charges come from one IPv4 /24
-/// or IPv6 /48 network. So an attacker needs many networks to drain the reserve, and the
-/// total charged attempts per window stay below twice the ceiling.
+/// or IPv6 /48 network. So an attacker needs many networks to drain the reserve.
+///
+/// A client key that verified correctly for the same scope within [`KNOWN_CLIENT_LIFETIME`]
+/// draws on a second pool of the same size first, with `per_known_network` charges per
+/// network, so attackers in its network cannot use up its reserve without the password. The
+/// total charged attempts per window stay below twice the ceiling for clients without a
+/// recent success, and three times the ceiling in all.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reserve {
     per_key: u32,
     per_network: u32,
+    per_known_network: u32,
 }
 
 impl Reserve {
     pub(crate) const NONE: Self = Self {
         per_key: 0,
         per_network: 0,
+        per_known_network: 0,
     };
     /// Password and token checks: a client without a failed attempt in the window may try
     /// once more while the ceiling is full.
     pub(crate) const VERIFICATION: Self = Self {
         per_key: 1,
         per_network: 2,
+        per_known_network: 8,
     };
     /// Unauthenticated admin API requests, such as the session status of the sign-in page.
+    /// Plain request budgets never verify anything, so no client becomes known.
     pub(crate) const REQUESTS: Self = Self {
         per_key: 10,
         per_network: 20,
+        per_known_network: 0,
     };
 }
 
@@ -359,6 +410,11 @@ pub(crate) struct AttemptLimiter {
     scoped: Option<RateLimit>,
     reserve: Reserve,
     window: Mutex<Window>,
+    /// Client keys with a recent successful verification, by scope (`None` for unscoped
+    /// verifications such as sign-in). A scoped success adds only its scope, so the password of
+    /// one protected link earns no known-client reserve against another. The list outlives
+    /// windows and is kept in memory only.
+    known: Mutex<HashMap<(Option<i64>, ClientKey), Instant>>,
 }
 
 #[derive(Default)]
@@ -374,6 +430,9 @@ struct Ceiling {
     charged: u32,
     reserved: u32,
     networks: HashMap<IpAddr, u32>,
+    /// Reserve charges of known clients, in their own pool.
+    known_reserved: u32,
+    known_networks: HashMap<IpAddr, u32>,
 }
 
 /// Counters of one window. Each map is bounded: client keys by `MAX_TRACKED_CLIENTS`,
@@ -393,6 +452,7 @@ struct Window {
 enum Charge {
     Ceiling,
     Reserve(IpAddr),
+    KnownReserve(IpAddr),
 }
 
 #[derive(Clone, Copy)]
@@ -419,14 +479,29 @@ impl Exhausted {
 pub(crate) struct Attempt<'a> {
     limiter: &'a AttemptLimiter,
     generation: u64,
+    /// The client as requested, before a full map coarsened it.
+    client: ClientKey,
     key: ClientKey,
     process: Option<Charge>,
     scope: Option<(i64, ClientKey, Option<Charge>)>,
 }
 
 impl Attempt<'_> {
-    /// Removes the attempt from the shared ceilings, because the password or token was
-    /// correct or nothing was verified. It still counts toward the client's own budget.
+    /// Releases the attempt after a correct password or token and marks the client key as
+    /// known: for the scope of a scoped attempt, otherwise for the limiter. Returns whether the
+    /// key was already known there, as a sign-in notification needs to tell.
+    pub(crate) fn succeed(self) -> bool {
+        let known = self.limiter.mark_known(self.client, self.scope_id());
+        self.release();
+        known
+    }
+
+    fn scope_id(&self) -> Option<i64> {
+        self.scope.map(|(scope, _, _)| scope)
+    }
+
+    /// Removes the attempt from the shared ceilings, because nothing was verified. It still
+    /// counts toward the client's own budget. A correct password uses [`Self::succeed`].
     pub(crate) fn release(self) {
         let Ok(mut window) = self.limiter.window.lock() else {
             return;
@@ -459,14 +534,23 @@ impl Ceiling {
         key: ClientKey,
         usage: &Usage,
         reserve: Reserve,
+        known: bool,
     ) -> Option<Charge> {
         if self.charged < limit.global {
             return Some(Charge::Ceiling);
         }
         let network = key.network()?;
-        (usage.charged < reserve.per_key
-            && self.reserved < limit.global
-            && self.networks.get(&network).copied().unwrap_or(0) < reserve.per_network)
+        if usage.charged >= reserve.per_key {
+            return None;
+        }
+        let count = |networks: &HashMap<IpAddr, u32>| networks.get(&network).copied().unwrap_or(0);
+        if known
+            && self.known_reserved < limit.global
+            && count(&self.known_networks) < reserve.per_known_network
+        {
+            return Some(Charge::KnownReserve(network));
+        }
+        (self.reserved < limit.global && count(&self.networks) < reserve.per_network)
             .then_some(Charge::Reserve(network))
     }
 
@@ -477,27 +561,41 @@ impl Ceiling {
                 self.reserved += 1;
                 *self.networks.entry(network).or_default() += 1;
             }
+            Charge::KnownReserve(network) => {
+                self.known_reserved += 1;
+                *self.known_networks.entry(network).or_default() += 1;
+            }
         }
     }
 
     fn refund(&mut self, charge: Charge) {
-        match charge {
-            Charge::Ceiling => self.charged = self.charged.saturating_sub(1),
-            Charge::Reserve(network) => {
-                self.reserved = self.reserved.saturating_sub(1);
-                if let Some(count) = self.networks.get_mut(&network) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.networks.remove(&network);
-                    }
-                }
+        let (pool, networks, network) = match charge {
+            Charge::Ceiling => {
+                self.charged = self.charged.saturating_sub(1);
+                return;
+            }
+            Charge::Reserve(network) => (&mut self.reserved, &mut self.networks, network),
+            Charge::KnownReserve(network) => {
+                (&mut self.known_reserved, &mut self.known_networks, network)
+            }
+        };
+        *pool = pool.saturating_sub(1);
+        if let Some(count) = networks.get_mut(&network) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                networks.remove(&network);
             }
         }
     }
 }
 
-/// The key a client uses in a map, falling back to coarser keys once the map is full.
-fn bounded_key(clients: &HashMap<ClientKey, Usage>, key: ClientKey) -> ClientKey {
+/// The key a client uses in a map, falling back to coarser keys once the map is full. A known
+/// client keeps its own key: only successful verifications make one, so they add at most
+/// `MAX_KNOWN_CLIENTS` entries beyond the bound.
+fn bounded_key(clients: &HashMap<ClientKey, Usage>, key: ClientKey, known: bool) -> ClientKey {
+    if known && clients.len() < MAX_TRACKED_CLIENTS + MAX_TRACKED_NETWORKS + MAX_KNOWN_CLIENTS + 1 {
+        return key;
+    }
     let mut key = key;
     while !clients.contains_key(&key) {
         let coarser = key.bounded(clients.len());
@@ -513,7 +611,11 @@ fn bounded_scope_key(
     clients: &HashMap<(i64, ClientKey), Usage>,
     scope: i64,
     key: ClientKey,
+    known: bool,
 ) -> ClientKey {
+    if known && clients.len() < MAX_TRACKED_CLIENTS + MAX_TRACKED_NETWORKS + MAX_KNOWN_CLIENTS + 1 {
+        return key;
+    }
     let mut key = key;
     while !clients.contains_key(&(scope, key)) {
         let coarser = key.bounded(clients.len());
@@ -541,6 +643,7 @@ impl AttemptLimiter {
                 scope_clients: HashMap::new(),
                 reported: 0,
             }),
+            known: Mutex::new(HashMap::new()),
         }
     }
 
@@ -593,7 +696,54 @@ impl AttemptLimiter {
         self.check(key, Some(scope))
     }
 
+    /// Whether a client key verified correctly for this scope within the known-client lifetime.
+    /// Shared and unattributable keys are never known.
+    pub(crate) fn is_known(&self, key: ClientKey, scope: Option<i64>) -> bool {
+        if !matches!(key, ClientKey::Address(_)) {
+            return false;
+        }
+        self.known.lock().is_ok_and(|known| {
+            known
+                .get(&(scope, key))
+                .is_some_and(|since| since.elapsed() < KNOWN_CLIENT_LIFETIME)
+        })
+    }
+
+    /// Records a successful verification for its scope, or for the limiter without one, and
+    /// returns whether the key was already known there.
+    fn mark_known(&self, key: ClientKey, scope: Option<i64>) -> bool {
+        if !matches!(key, ClientKey::Address(_)) {
+            return false;
+        }
+        let Ok(mut known) = self.known.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        let entry = (scope, key);
+        let was_known = known
+            .get(&entry)
+            .is_some_and(|since| since.elapsed() < KNOWN_CLIENT_LIFETIME);
+        if !known.contains_key(&entry) && known.len() >= MAX_KNOWN_CLIENTS {
+            known.retain(|_, since| since.elapsed() < KNOWN_CLIENT_LIFETIME);
+            if known.len() >= MAX_KNOWN_CLIENTS
+                && let Some(oldest) = known
+                    .iter()
+                    .min_by_key(|(_, since)| **since)
+                    .map(|(entry, _)| *entry)
+            {
+                known.remove(&oldest);
+            }
+        }
+        known.insert(entry, now);
+        was_known
+    }
+
     fn check(&self, key: ClientKey, scope: Option<i64>) -> Result<Attempt<'_>, StatusCode> {
+        // A scoped attempt draws on the known-client pools, of the process ceiling and of its
+        // scope, only after a success for that same scope.
+        let known_scope = self.is_known(key, scope);
+        let known_process = known_scope;
+        let client = key;
         let mut window = self
             .window
             .lock()
@@ -608,7 +758,7 @@ impl AttemptLimiter {
             window.reported = 0;
         }
         let window = &mut *window;
-        let key = bounded_key(&window.clients, key);
+        let key = bounded_key(&window.clients, key, known_process);
         let empty = Usage::default();
         let usage = window.clients.get(&key).unwrap_or(&empty);
         if usage.attempts >= self.limit.per_peer {
@@ -621,7 +771,7 @@ impl AttemptLimiter {
             Some(
                 window
                     .process
-                    .admits(self.limit, key, usage, self.reserve)
+                    .admits(self.limit, key, usage, self.reserve, known_process)
                     .ok_or_else(|| self.exhausted(window, Exhausted::Ceiling))?,
             )
         };
@@ -632,7 +782,11 @@ impl AttemptLimiter {
                 {
                     return Err(self.exhausted(window, Exhausted::ScopeCeiling));
                 }
-                let scope_key = bounded_scope_key(&window.scope_clients, scope, key);
+                let scope_key = if known_scope {
+                    bounded_scope_key(&window.scope_clients, scope, client, true)
+                } else {
+                    bounded_scope_key(&window.scope_clients, scope, key, false)
+                };
                 let usage = window
                     .scope_clients
                     .get(&(scope, scope_key))
@@ -645,7 +799,7 @@ impl AttemptLimiter {
                     .scopes
                     .get(&scope)
                     .unwrap_or(&empty_ceiling)
-                    .admits(limit, scope_key, usage, self.reserve)
+                    .admits(limit, scope_key, usage, self.reserve, known_scope)
                     .ok_or_else(|| self.exhausted(window, Exhausted::ScopeCeiling))?;
                 Some((scope, scope_key, limit, charge))
             }
@@ -674,6 +828,7 @@ impl AttemptLimiter {
         Ok(Attempt {
             limiter: self,
             generation: window.generation,
+            client,
             key,
             process,
             scope,
@@ -1093,6 +1248,154 @@ mod tests {
                 .all(|event| event["level"] == "WARN" && event["fields"]["limiter"] == "sign_in")
         );
         assert!(!output.contains("192.0.2") && !output.contains("10.0."));
+    }
+
+    #[test]
+    fn known_clients_keep_a_reserve_that_their_network_cannot_drain() {
+        let limiter = AttemptLimiter::with_limit("test", RateLimit::new(8, 60).unwrap())
+            .with_reserve(Reserve::VERIFICATION);
+        let owner = key("198.51.100.210");
+        // The first success makes the client known; the answer says whether it already was.
+        assert!(!limiter.begin(owner).unwrap().succeed());
+        assert!(limiter.begin(owner).unwrap().succeed());
+        assert!(limiter.is_known(owner, None));
+        // Shared and unattributable keys never become known.
+        assert!(!limiter.begin(ClientKey::Unattributable).unwrap().succeed());
+        assert!(!limiter.is_known(ClientKey::Unattributable, None));
+        for client in 0..8 {
+            for _ in 0..8 {
+                let _ = fail(&limiter, spread(client));
+            }
+        }
+        // Neighbors use up the network's reserve for unknown clients.
+        assert_eq!(fail(&limiter, key("198.51.100.1")), Ok(()));
+        assert_eq!(fail(&limiter, key("198.51.100.2")), Ok(()));
+        assert_eq!(fail(&limiter, key("198.51.100.3")), LIMITED);
+        assert_eq!(succeed(&limiter, key("198.51.100.4")), LIMITED);
+        // The known owner still gets its attempt, from the pool of known clients.
+        assert_eq!(succeed(&limiter, owner), Ok(()));
+        let window = limiter.window.lock().unwrap();
+        assert_eq!(window.process.reserved, 2);
+        assert_eq!(window.process.known_reserved, 0);
+        drop(window);
+        assert_eq!(fail(&limiter, owner), Ok(()));
+        assert_eq!(fail(&limiter, owner), LIMITED);
+        let window = limiter.window.lock().unwrap();
+        assert_eq!(window.process.known_reserved, 1);
+        drop(window);
+        // Known clients of one network share at most eight attempts of that pool.
+        let known: Vec<_> = (10..30)
+            .map(|host| key(&format!("203.0.113.{host}")))
+            .collect();
+        let fresh = AttemptLimiter::with_limit("test", RateLimit::new(2, 20).unwrap())
+            .with_reserve(Reserve::VERIFICATION);
+        for client in &known {
+            fresh.begin(*client).unwrap().succeed();
+        }
+        for client in 0..10 {
+            for _ in 0..2 {
+                let _ = fail(&fresh, spread(client));
+            }
+        }
+        assert_eq!(fresh.window.lock().unwrap().process.charged, 20);
+        let admitted = known
+            .iter()
+            .filter(|client| fail(&fresh, **client).is_ok())
+            .count();
+        // Eight from the pool of known clients for this network, then the two any network gets.
+        assert_eq!(admitted, 8 + 2);
+    }
+
+    #[test]
+    fn one_link_password_earns_no_known_reserve_for_other_links() {
+        let limiter = AttemptLimiter::with_scope_limit(
+            "test",
+            RateLimit::PASSWORD_DEFAULT,
+            RateLimit::PASSWORD_LINK_DEFAULT,
+        )
+        .with_reserve(Reserve::VERIFICATION);
+        // Twenty addresses of one network know the shared password of link 1.
+        let visitors: Vec<_> = (10..30)
+            .map(|host| key(&format!("198.51.100.{host}")))
+            .collect();
+        for visitor in &visitors {
+            limiter.begin_scoped(*visitor, 1).unwrap().succeed();
+        }
+        // Failures on links 10 to 17 fill the process ceiling.
+        for client in 0..8 {
+            for link in 10..18 {
+                let _ = fail_scoped(&limiter, spread(client), link);
+            }
+        }
+        assert_eq!(
+            limiter.window.lock().unwrap().process.charged,
+            RateLimit::PASSWORD_DEFAULT.global()
+        );
+        // Against link 2 they are unknown clients: two reserve attempts for their network.
+        let admitted = visitors
+            .iter()
+            .filter(|visitor| fail_scoped(&limiter, **visitor, 2).is_ok())
+            .count();
+        assert_eq!(admitted, 2);
+        let window = limiter.window.lock().unwrap();
+        assert_eq!(window.process.known_reserved, 0);
+        drop(window);
+        // Against link 1, whose password they know, the pool of known clients still applies.
+        let admitted = visitors
+            .iter()
+            .filter(|visitor| fail_scoped(&limiter, **visitor, 1).is_ok())
+            .count();
+        assert_eq!(admitted, 8);
+        assert_eq!(limiter.window.lock().unwrap().process.known_reserved, 8);
+    }
+
+    #[test]
+    fn known_clients_keep_their_own_key_when_the_map_is_full_and_the_list_is_bounded() {
+        let limiter = AttemptLimiter::per_client("test", 2);
+        let owner = key("198.51.100.210");
+        limiter.begin(owner).unwrap().succeed();
+        limiter.window.lock().unwrap().since -= WINDOW;
+        for index in 0..MAX_TRACKED_CLIENTS as u32 {
+            let _ = limiter.allow(ClientKey::address(IpAddr::V4(Ipv4Addr::from(index))));
+        }
+        assert_eq!(limiter.allow(key("198.51.100.1")), Ok(()));
+        assert_eq!(limiter.allow(owner), Ok(()));
+        let window = limiter.window.lock().unwrap();
+        assert!(window.clients.contains_key(&owner));
+        assert!(
+            window
+                .clients
+                .contains_key(&ClientKey::Network("198.51.100.0".parse().unwrap()))
+        );
+        drop(window);
+        // Only successes add known clients, and the list stays bounded.
+        let crowded = AttemptLimiter::per_client("test", 2);
+        for index in 0..(MAX_KNOWN_CLIENTS as u32 + 100) {
+            crowded
+                .begin(ClientKey::address(IpAddr::V4(Ipv4Addr::from(
+                    0x0a00_0000 + index,
+                ))))
+                .unwrap()
+                .succeed();
+        }
+        assert_eq!(crowded.known.lock().unwrap().len(), MAX_KNOWN_CLIENTS);
+        assert!(crowded.is_known(
+            ClientKey::address(IpAddr::V4(Ipv4Addr::from(
+                0x0a00_0000 + MAX_KNOWN_CLIENTS as u32 + 99
+            ))),
+            None
+        ));
+        // A scoped success makes the client known for that scope only.
+        let scoped = AttemptLimiter::with_scope_limit(
+            "test",
+            RateLimit::new(8, 60).unwrap(),
+            RateLimit::new(5, 30).unwrap(),
+        );
+        assert!(!scoped.begin_scoped(owner, 7).unwrap().succeed());
+        assert!(scoped.begin_scoped(owner, 7).unwrap().succeed());
+        assert!(!scoped.is_known(owner, None));
+        assert!(scoped.is_known(owner, Some(7)));
+        assert!(!scoped.is_known(owner, Some(8)));
     }
 
     #[test]

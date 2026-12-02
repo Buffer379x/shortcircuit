@@ -5,6 +5,8 @@ type Message = keyof Messages;
 
 const problemMessages = new Map<string, Message>([
   ['invalid_credentials', 'invalidCredentials'],
+  ['invalid_current_password', 'incorrectCurrentPassword'],
+  ['password_unchanged', 'admPasswordUnchanged'],
   ['invalid_monitor_intervals', 'opsInvalidIntervals'],
   ['invalid_backup_interval', 'opsInvalidBackupInterval'],
   ['invalid_backup_keep', 'opsInvalidBackupKeep'],
@@ -42,6 +44,7 @@ const problemMessages = new Map<string, Message>([
   ['invalid_redirect_rule', 'invalidRedirectRule'],
   ['invalid_target', 'invalidTarget'],
   ['destination_not_allowed', 'destinationNotAllowed'],
+  ['redirect_loop', 'redirectLoop'],
   ['invalid_destination_rule', 'invalidDestinationRule'],
   ['duplicate_destination_rule', 'duplicateDestinationRule'],
   ['too_many_destination_rules', 'tooManyDestinationRules'],

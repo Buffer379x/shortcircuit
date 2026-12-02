@@ -33,7 +33,7 @@ pub use admin::{
     AdminConfig, AdminServices, Operations, admin_router, admin_router_with,
     admin_router_with_analytics,
 };
-pub use analytics::{Analytics, DroppedCounter};
+pub use analytics::{Analytics, AnalyticsJobs, DroppedCounter, Finished};
 pub use auth::{Auth, AuthError, BootstrapKind};
 pub use backup::create_snapshot;
 pub use backup_schedule::BackupSchedule;
@@ -44,7 +44,7 @@ pub use http::{
 pub use input::PublicHosts;
 pub use monitor::Monitor;
 pub use notifications::Notifier;
-pub use rate_limit::{RateLimit, TrustedProxies};
+pub use rate_limit::{MalformedRequests, RateLimit, TrustedProxies};
 pub use restore::{apply_pending_restore, data_lock, restore_snapshot};
 pub use runtime_settings::{OperationsEnvironment, RuntimeSettings};
 pub use server::{
@@ -54,7 +54,7 @@ pub use server::{
 };
 pub use store::{open_database, open_database_with_timeout};
 pub use supervisor::{
-    FIRST_RESTART_DELAY, JobReports, MAX_RESTART_DELAY, install_panic_hook, supervise,
+    FIRST_RESTART_DELAY, JobReports, Jobs, MAX_RESTART_DELAY, Supervisor, install_panic_hook,
 };
 pub use titles::TitleLookup;
 

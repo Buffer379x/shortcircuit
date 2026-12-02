@@ -15,7 +15,7 @@
   import { health, healthState } from '../../lib/status';
   import { toast } from '../../lib/toast.svelte';
 
-  type Failure = 'blocked' | 'busy' | 'dns' | 'timeout' | 'connection' | 'protocol';
+  type Failure = 'blocked' | 'busy' | 'dns' | 'timeout' | 'connection' | 'protocol' | 'policy';
   interface Item {
     id: number;
     priority: boolean;
@@ -38,7 +38,7 @@
 
   const failures: Record<Failure, keyof Messages> = {
     blocked: 'monitorBlocked', busy: 'monitorBusy', dns: 'monitorDns', timeout: 'monitorTimeout',
-    connection: 'monitorConnection', protocol: 'monitorProtocol',
+    connection: 'monitorConnection', protocol: 'monitorProtocol', policy: 'titlePolicy',
   };
   const statusLabels: Record<MonitorStatus, keyof Messages> = {
     not_checked: 'monitorNotChecked', healthy: 'monitorHealthy', redirected: 'monitorRedirected',

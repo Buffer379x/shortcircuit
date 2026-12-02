@@ -16,6 +16,7 @@
   import { app, loadPreviewSetting, shortUrl } from '../lib/app.svelte';
   import { ago, date, day, num, splitUrl, when } from '../lib/fmt';
   import { tr } from '../lib/locale.svelte';
+  import { safeHref } from '../lib/url';
   import { linksChanged, openCreate, overlays } from '../lib/overlays.svelte';
   import { href, route, setParams } from '../lib/router.svelte';
   import { health, healthState, linkState } from '../lib/status';
@@ -277,12 +278,12 @@
           {#if protection}<span class="badge" data-tone="accent"><Icon name="lock" />{protection === 'password' ? tr('protectionPassword') : tr('protectionOneTime')}</span>{/if}
           {#if link.favorite}<span class="badge"><Icon name="star" />{tr('favorite')}</span>{/if}
         </div>
-        <h1 id="{uid}-name" tabindex="-1">{name}</h1>
+        <h1 id="{uid}-name" tabindex="-1"><bdi>{name}</bdi></h1>
         <div class="hero-url">
           <span class="short"><span class="host">{link.host}/</span><span class="slug">{link.slug}</span></span>
           <CopyButton value={url} size="md" />
         </div>
-        <a class="hero-dest" href={link.target} target="_blank" rel="noreferrer noopener">
+        <a class="hero-dest" href={safeHref(link.target)} target="_blank" rel="noreferrer noopener">
           <Icon name="corner-down-right" /><span class="truncate"><b>{dest.host}</b>{dest.rest}</span><Icon name="external-link" />
           <span class="visually-hidden">{tr('detOpensNewTab')}</span>
         </a>
@@ -295,7 +296,7 @@
         <button type="button" class="btn" onclick={() => (overlays.editId = link!.id)}><Icon name="pencil" />{tr('detEdit')}</button>
         <Menu label={tr('moreActions')} icon="ellipsis" variant="secondary">
           {#snippet children(close)}
-            <a class="menu-item" role="menuitem" href={url} target="_blank" rel="noreferrer noopener" onclick={() => close()}><Icon name="external-link" />{tr('detOpenShort')}</a>
+            <a class="menu-item" role="menuitem" href={safeHref(url)} target="_blank" rel="noreferrer noopener" onclick={() => close()}><Icon name="external-link" />{tr('detOpenShort')}</a>
             <button class="menu-item" role="menuitem" onclick={() => { close(); overlays.qrId = link!.id; }}><Icon name="qr-code" />{tr('qrCode')}</button>
             <a class="menu-item" role="menuitem" href={href('qr', link?.id)} onclick={() => close()}><Icon name="palette" />{tr('detOpenStudio')}</a>
             <button class="menu-item" role="menuitem" onclick={() => { close(); openCreate(link!.target); }}><Icon name="copy-plus" />{tr('detDuplicate')}</button>

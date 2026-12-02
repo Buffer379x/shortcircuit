@@ -74,7 +74,7 @@ jobs:
       RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
       VERSION: ${{ needs.plan.outputs.version }}
       IMAGE: ${{ needs.plan.outputs.image }}
-      # The published 0.8.0-preview.3 image: the schema 24 to 30 upgrade path. CI covers the upgrade from 0.9.0-preview.3.
+      # The published 0.8.0-preview.3 image: the schema 24 to 32 upgrade path. CI covers the upgrade from 0.9.0-preview.3.
       PREVIOUS_IMAGE: ghcr.io/buffer379x/shortcircuit@sha256:5e023edc6245ef520b1e42bab8de6b275a53343a2ca0d30f77622b7caa58395d
     outputs:
       version: ${{ needs.plan.outputs.version }}
@@ -112,6 +112,11 @@ jobs:
           docker exec shortcircuit-template shortcircuit setup-token >/dev/null
           curl --fail --silent --show-error http://localhost:8081/favicon.png --output "$RUNNER_TEMP/favicon.png"
           cmp "$RUNNER_TEMP/favicon.png" assets/branding/favicon.png
+      - name: Check that the image has no setuid or setgid files
+        run: |
+          container=$(docker create "$IMAGE")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker export "$container" | python3 tests/image_privileges.py
       - name: Upgrade a disposable volume from 0.8.0-preview.3
         run: |
           set -euo pipefail
@@ -192,7 +197,36 @@ jobs:
           gh attestation verify "oci://${IMAGE%:*}@$DIGEST" --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yaml"
 
-  # The scanner runs without any write permission. The release job only downloads its output.
+  # Gates the release and the `latest` tag on the image that was actually pushed, not the CI
+  # candidate build. Findings without a fixed package version do not block: they are reviewed
+  # from the core workflow's report. The scanner runs without permissions or the Actions cache.
+  scan:
+    needs: [publish, public-pull]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      IMAGE: ${{ needs.publish.outputs.image }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - name: Name the published image by digest
+        id: pinned
+        run: printf 'ref=%s@%s\n' "${IMAGE%:*}" "$DIGEST" >> "$GITHUB_OUTPUT"
+      - name: Refuse fixed high and critical findings in the published digest
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.pinned.outputs.ref }}
+          version: v0.76.2
+          cache: 'false'
+          scanners: vuln
+          exit-code: '1'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+
+  # The scanner runs without any write permission or the Actions cache, so another workflow's
+  # cache entry cannot replace the scanner or its database. The release job only downloads its
+  # output.
   sbom:
     needs: [publish, public-pull]
     runs-on: ubuntu-latest
@@ -211,6 +245,7 @@ jobs:
           scan-type: image
           image-ref: ${{ steps.pinned.outputs.ref }}
           version: v0.76.2
+          cache: 'false'
           format: cyclonedx
           output: shortcircuit-sbom.cdx.json
       - name: Copy the frontend SBOM from the image
@@ -232,7 +267,7 @@ jobs:
           retention-days: 30
 
   release:
-    needs: [publish, public-pull, sbom]
+    needs: [publish, public-pull, scan, sbom]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -285,3 +320,58 @@ jobs:
             "$sboms/frontend-sbom.cdx.json" \
             --target "$RELEASE_SHA" "${channel[@]}" \
             --title "ShortCircuit $VERSION" --notes-file "$notes"
+
+  # Moves `latest` to the released digest of a version without a SemVer prerelease suffix. The
+  # manifest is copied by digest, not rebuilt, and only this job can write packages besides
+  # publish. It runs no repository code.
+  latest:
+    needs: [publish, public-pull, scan, release]
+    if: needs.publish.outputs.digest != '' && !contains(needs.publish.outputs.version, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    env:
+      VERSION: ${{ needs.publish.outputs.version }}
+      IMAGE: ${{ needs.publish.outputs.image }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - name: Tag the published digest as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$IMAGE" == "ghcr.io/buffer379x/shortcircuit:$VERSION" ]]
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          repository=${IMAGE%:*}
+          plugins=$HOME/.docker/cli-plugins
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          if [[ -d "$plugins" ]]; then
+            ln -s "$plugins" "$DOCKER_CONFIG/cli-plugins"
+          fi
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          # Without --prefer-index=false, a single image manifest would be wrapped in a new index
+          # with a different digest.
+          docker buildx imagetools create --prefer-index=false --tag "$repository:latest" "$repository@$DIGEST"
+      - name: Verify without credentials that latest resolves to the published digest
+        run: |
+          name=${IMAGE#ghcr.io/}
+          name=${name%:*}
+          accept=application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json
+          accept+=,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json
+          token=$(curl --fail --silent --show-error "https://ghcr.io/token?scope=repository:$name:pull" | jq --exit-status --raw-output .token)
+          # The digest is the hash of the exact manifest bytes, so hash the response body itself.
+          for attempt in 1 2 3 4 5 6; do
+            resolved=sha256:$(curl --fail --silent --show-error --header "Authorization: Bearer $token" \
+              --header "Accept: $accept" "https://ghcr.io/v2/$name/manifests/latest" | sha256sum | cut -d ' ' -f 1) ||
+              resolved=unavailable
+            if [[ "$resolved" == "$DIGEST" ]]; then
+              printf 'latest resolves to %s@%s\n' "ghcr.io/$name" "$DIGEST"
+              exit 0
+            fi
+            sleep 10
+          done
+          printf 'latest resolves to %s, not %s.\n' "$resolved" "$DIGEST" >&2
+          exit 1

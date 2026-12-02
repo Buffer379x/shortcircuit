@@ -86,6 +86,18 @@ async fn analytics_respects_request_and_link_privacy() {
         .status(),
         StatusCode::FOUND
     );
+    // Global Privacy Control suppresses the event like Do Not Track.
+    assert_eq!(
+        send(
+            &public,
+            "GET",
+            "/tracked",
+            &[("host", "go.example"), ("Sec-GPC", "1")]
+        )
+        .await
+        .status(),
+        StatusCode::FOUND
+    );
     assert_eq!(
         send(&public, "GET", "/missing?private=discarded", &host_headers)
             .await

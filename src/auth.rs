@@ -69,7 +69,13 @@ pub enum AuthError {
     Invalid,
     /// A key expiry that is not in the future or exceeds the maximum key lifetime.
     InvalidExpiry,
+    /// A key host that is neither in `PUBLIC_HOSTS` nor a managed domain.
+    InvalidHost,
     Unauthorized,
+    /// The session is valid, but the current password given for a step-up check is wrong.
+    IncorrectPassword,
+    /// A password change to the password that is already set.
+    PasswordUnchanged,
     Conflict,
     Busy,
     NotFound,
@@ -81,7 +87,10 @@ impl fmt::Display for AuthError {
         formatter.write_str(match self {
             Self::Invalid => "invalid authentication input",
             Self::InvalidExpiry => "invalid key expiry",
+            Self::InvalidHost => "unknown key host",
             Self::Unauthorized => "invalid or expired credentials",
+            Self::IncorrectPassword => "incorrect current password",
+            Self::PasswordUnchanged => "the new password equals the current one",
             Self::Conflict => "operation conflicts with the account state",
             Self::Busy => "password verification is busy",
             Self::NotFound => "authentication record not found",
@@ -117,6 +126,9 @@ pub struct KeyMeta {
     pub host: Option<String>,
     pub expires_at: Option<i64>,
     pub created_at: i64,
+    /// The key is bound to a host that is no longer configured, so every request with it is
+    /// refused. Set by the key list.
+    pub host_unavailable: bool,
 }
 
 pub struct IssuedKey {
@@ -137,7 +149,7 @@ impl KeyAccess {
 }
 
 type KeyRow = (i64, String, i64, Option<String>, Option<i64>, i64);
-type RotationSource = (String, i64, Option<String>, Option<i64>, i64);
+type RotationSource = (String, i64, Option<String>, Option<i64>, i64, bool);
 
 struct VerifiedSession {
     digest: [u8; TOKEN_BYTES],
@@ -157,6 +169,7 @@ impl From<KeyRow> for KeyMeta {
             host,
             expires_at,
             created_at,
+            host_unavailable: false,
         }
     }
 }
@@ -357,16 +370,20 @@ impl Auth {
 
     pub async fn session(&self, token: &str) -> Result<Session, AuthError> {
         let digest = credential_hash(SESSION_DOMAIN, token)?;
-        let usernames = sqlx::query_scalar(
-            "UPDATE admin_sessions SET last_seen_at = max(last_seen_at, unixepoch())
-             WHERE token_hash = ? AND last_seen_at > unixepoch() - ?
-                 AND created_at > unixepoch() - ?
-             RETURNING (SELECT username FROM admin_accounts WHERE id = account_id)",
-        )
-        .bind(digest.as_slice())
-        .bind(SESSION_IDLE_SECONDS)
-        .bind(SESSION_ABSOLUTE_SECONDS)
-        .fetch_all(&self.pool)
+        // Every authenticated browser request touches its session, so a busy database gets a
+        // bounded retry instead of failing the request at once. The touch can run again safely.
+        let usernames: Vec<String> = crate::store::busy::retry_busy(|| {
+            sqlx::query_scalar(
+                "UPDATE admin_sessions SET last_seen_at = max(last_seen_at, unixepoch())
+                 WHERE token_hash = ? AND last_seen_at > unixepoch() - ?
+                     AND created_at > unixepoch() - ?
+                 RETURNING (SELECT username FROM admin_accounts WHERE id = account_id)",
+            )
+            .bind(digest.as_slice())
+            .bind(SESSION_IDLE_SECONDS)
+            .bind(SESSION_ABSOLUTE_SECONDS)
+            .fetch_all(&self.pool)
+        })
         .await?;
         let username = usernames
             .into_iter()
@@ -407,6 +424,9 @@ impl Auth {
         restore_discarded: bool,
     ) -> Result<IssuedSession, AuthError> {
         let verified = self.verify_current_session(token, current).await?;
+        if bool::from(password.as_bytes().ct_eq(current.as_bytes())) {
+            return Err(AuthError::PasswordUnchanged);
+        }
         let hash = self.hash_password(password).await?;
         let mut transaction = self.pool.begin().await?;
         let result = sqlx::query(
@@ -457,7 +477,13 @@ impl Auth {
     ) -> Result<VerifiedSession, AuthError> {
         let digest = credential_hash(SESSION_DOMAIN, token)?;
         let password_hash = session_password_hash(&self.pool, &digest).await?;
-        self.verify_password(current, &password_hash, false).await?;
+        // A wrong password is not an expired session, so clients keep the session.
+        self.verify_password(current, &password_hash, false)
+            .await
+            .map_err(|error| match error {
+                AuthError::Unauthorized => AuthError::IncorrectPassword,
+                other => other,
+            })?;
         Ok(VerifiedSession {
             digest,
             password_hash,
@@ -491,7 +517,10 @@ impl Auth {
 
     /// Creates a key for a browser session after verifying the current password. The session
     /// must still be current when the key is written, so a concurrent password change, which
-    /// revokes keys, cannot be outlived by a key created with the old credentials.
+    /// revokes keys, cannot be outlived by a key created with the old credentials. A key host
+    /// must be in `hosts` or a managed domain when the key is written, so a concurrent domain
+    /// deletion cannot leave a key bound to a removed domain.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_key_for_session(
         &self,
         token: &str,
@@ -500,11 +529,17 @@ impl Auth {
         scopes: Vec<String>,
         host: Option<String>,
         expires_at: Option<i64>,
+        hosts: &crate::input::PublicHosts,
     ) -> Result<IssuedKey, AuthError> {
         let request = KeyRequest::new(name, &scopes, host)?;
         let verified = self.verify_current_session(token, current).await?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         verified.require_current(&mut *transaction).await?;
+        if let Some(host) = &request.host
+            && !crate::domains::configured(&mut *transaction, hosts, host).await?
+        {
+            return Err(AuthError::InvalidHost);
+        }
         let issued = request.insert(&mut transaction, expires_at).await?;
         transaction.commit().await?;
         Ok(issued)
@@ -516,20 +551,43 @@ impl Auth {
         token: &str,
         current: &str,
     ) -> Result<IssuedKey, AuthError> {
+        self.rotate_key_with(id, token, current, None).await
+    }
+
+    /// Like `rotate_key`. With `hosts`, a key whose host is not configured is not rotated either,
+    /// because the replacement could not be used.
+    pub(crate) async fn rotate_key_with(
+        &self,
+        id: i64,
+        token: &str,
+        current: &str,
+        hosts: Option<&crate::input::PublicHosts>,
+    ) -> Result<IssuedKey, AuthError> {
         let verified = self.verify_current_session(token, current).await?;
         let secret = new_token()?;
         let digest = token_hash(KEY_DOMAIN, &secret);
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         verified.require_current(&mut *transaction).await?;
-        let (name, scopes, host, expires_at, now) = sqlx::query_as::<_, RotationSource>(
-            "SELECT name, scopes, host, expires_at, unixepoch() FROM admin_api_keys WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(AuthError::NotFound)?;
+        let (name, scopes, host, expires_at, now, host_removed) =
+            sqlx::query_as::<_, RotationSource>(
+                "SELECT name, scopes, host, expires_at, unixepoch(), host_removed
+                 FROM admin_api_keys WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or(AuthError::NotFound)?;
         if expires_at.is_some_and(|expiry| expiry <= now) {
             return Err(AuthError::Conflict);
+        }
+        // A replacement would start unmarked and revive a key of a deleted domain.
+        if host_removed {
+            return Err(AuthError::InvalidHost);
+        }
+        if let (Some(hosts), Some(host)) = (hosts, &host)
+            && !crate::domains::configured(&mut *transaction, hosts, host).await?
+        {
+            return Err(AuthError::InvalidHost);
         }
         // The replacement keeps the expiry within the maximum lifetime, so rotating a key that
         // never expires gives it one.
@@ -574,7 +632,8 @@ impl Auth {
         let digest = credential_hash(KEY_DOMAIN, secret)?;
         let (stored, scopes, host): (Vec<u8>, i64, Option<String>) = sqlx::query_as(
             "SELECT token_hash, scopes, host FROM admin_api_keys
-             WHERE id = ? AND (expires_at IS NULL OR expires_at > unixepoch())",
+             WHERE id = ? AND (expires_at IS NULL OR expires_at > unixepoch())
+                 AND host_removed = 0",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -584,6 +643,28 @@ impl Auth {
             return Err(AuthError::Unauthorized);
         }
         Ok(KeyAccess { id, host, scopes })
+    }
+
+    /// The IDs of keys that cannot be used because of their host: marked when an administrator
+    /// deleted the domain in the app, or bound to a host that the current configuration does not
+    /// list. Only the first is stored; the second clears once the configuration lists the host
+    /// again.
+    pub async fn keys_with_unavailable_host(
+        &self,
+        hosts: &crate::input::PublicHosts,
+    ) -> Result<Vec<i64>, AuthError> {
+        let listed = serde_json::to_string(hosts.all()).map_err(|_| AuthError::Unavailable)?;
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM admin_api_keys
+             WHERE host IS NOT NULL AND (host_removed = 1 OR (
+                 host NOT IN (SELECT value FROM json_each(?))
+                 AND NOT EXISTS (SELECT 1 FROM domains WHERE domains.host = admin_api_keys.host)
+             ))
+             ORDER BY id",
+        )
+        .bind(listed)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn revoke_key(&self, id: i64) -> Result<(), AuthError> {
@@ -655,6 +736,9 @@ impl Auth {
         self.password_work(move || {
             let hash = PasswordHash::new(&stored).map_err(|_| AuthError::Unavailable)?;
             let parameters = Params::try_from(&hash).map_err(|_| AuthError::Unavailable)?;
+            if !within_cost_ceiling(&parameters) {
+                return Err(AuthError::Unavailable);
+            }
             let argon2 = Argon2::default();
             argon2
                 .verify_password(password.as_bytes(), &hash)
@@ -894,8 +978,35 @@ async fn replace_sessions(
 fn session_credentials(username: String, token: &str) -> Session {
     Session {
         username,
-        csrf: lowercase_hex(&token_hash(CSRF_DOMAIN, token)),
+        csrf: csrf_token(token),
     }
+}
+
+/// The highest Argon2 cost a stored hash may ask for: four times the parameters this release
+/// hashes with. Hashes only come from this code, but a restored snapshot can carry any string,
+/// and verifying a hash with a huge memory cost would allocate that much per password attempt.
+const MAX_HASH_M_COST: u32 = 4 * Params::DEFAULT_M_COST;
+const MAX_HASH_T_COST: u32 = 4 * Params::DEFAULT_T_COST;
+const MAX_HASH_P_COST: u32 = 4;
+
+fn within_cost_ceiling(parameters: &Params) -> bool {
+    parameters.m_cost() <= MAX_HASH_M_COST
+        && parameters.t_cost() <= MAX_HASH_T_COST
+        && parameters.p_cost() <= MAX_HASH_P_COST
+}
+
+/// Whether a stored password hash asks for more Argon2 cost than verification accepts. A string
+/// that is not an Argon2 hash is not reported: verification refuses it without any work.
+pub(crate) fn excessive_hash_cost(stored: &str) -> bool {
+    PasswordHash::new(stored)
+        .ok()
+        .and_then(|hash| Params::try_from(&hash).ok())
+        .is_some_and(|parameters| !within_cost_ceiling(&parameters))
+}
+
+/// The CSRF token of a session token.
+pub(crate) fn csrf_token(token: &str) -> String {
+    lowercase_hex(&token_hash(CSRF_DOMAIN, token))
 }
 
 fn make_password_hash(password: &str) -> Result<String, AuthError> {
@@ -1068,7 +1179,12 @@ mod tests {
         assert!(matches!(
             auth.change_password(&old.token, NEW_PASSWORD, PASSWORD, false)
                 .await,
-            Err(AuthError::Unauthorized)
+            Err(AuthError::IncorrectPassword)
+        ));
+        assert!(matches!(
+            auth.change_password(&old.token, PASSWORD, PASSWORD, false)
+                .await,
+            Err(AuthError::PasswordUnchanged)
         ));
         let changed = auth
             .change_password(&old.token, PASSWORD, NEW_PASSWORD, false)
@@ -1080,6 +1196,45 @@ mod tests {
         assert!(auth.session(&changed.token).await.is_ok());
         auth.logout(&changed.token).await.unwrap();
         assert!(auth.session(&changed.token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stored_hashes_above_the_cost_ceiling_are_never_computed() {
+        let (_directory, auth) = database().await;
+        account(&auth).await;
+        // A crafted hash only encodes its parameters; verifying would recompute with them.
+        let crafted = |parameters: &str| {
+            format!(
+                "$argon2id$v=19${parameters}$AAAAAAAAAAAAAAAAAAAAAA\
+                 $AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            )
+        };
+        let hash = crafted("m=4194304,t=2,p=1");
+        for over in [
+            hash.clone(),
+            crafted(&format!("m={},t=2,p=1", MAX_HASH_M_COST + 8)),
+            crafted("m=19456,t=9,p=1"),
+            crafted("m=19456,t=2,p=5"),
+        ] {
+            assert!(excessive_hash_cost(&over), "{over}");
+        }
+        assert!(!excessive_hash_cost(&crafted(&format!(
+            "m={MAX_HASH_M_COST},t=8,p=4"
+        ))));
+        assert!(!excessive_hash_cost(DUMMY_PASSWORD_HASH));
+        assert!(!excessive_hash_cost("$argon2id$not-a-hash"));
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            auth.verify_password(PASSWORD, &hash, false).await,
+            Err(AuthError::Unavailable)
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        sqlx::query("UPDATE admin_accounts SET password_hash = ?")
+            .bind(&hash)
+            .execute(&auth.pool)
+            .await
+            .unwrap();
+        assert!(auth.login("operator", PASSWORD).await.is_err());
     }
 
     #[tokio::test]
@@ -1150,17 +1305,58 @@ mod tests {
     async fn a_key_needs_the_password_of_a_session_that_is_still_current() {
         let (_directory, auth) = database().await;
         let old = account(&auth).await;
+        let hosts = crate::input::PublicHosts::parse("go.example").unwrap();
         let create = |token: String, current: &'static str| {
             let auth = auth.clone();
+            let hosts = hosts.clone();
             async move {
-                auth.create_key_for_session(&token, current, "key", vec!["read".into()], None, None)
-                    .await
+                auth.create_key_for_session(
+                    &token,
+                    current,
+                    "key",
+                    vec!["read".into()],
+                    None,
+                    None,
+                    &hosts,
+                )
+                .await
+            }
+        };
+        // A wrong password leaves the session valid.
+        assert!(matches!(
+            create(old.token.clone(), NEW_PASSWORD).await,
+            Err(AuthError::IncorrectPassword)
+        ));
+        // The host is checked in the transaction that writes the key.
+        let bound = |host: &'static str| {
+            let auth = auth.clone();
+            let hosts = hosts.clone();
+            let token = old.token.clone();
+            async move {
+                auth.create_key_for_session(
+                    &token,
+                    PASSWORD,
+                    "bound",
+                    vec!["read".into()],
+                    Some(host.into()),
+                    None,
+                    &hosts,
+                )
+                .await
             }
         };
         assert!(matches!(
-            create(old.token.clone(), NEW_PASSWORD).await,
-            Err(AuthError::Unauthorized)
+            bound("gone.example").await,
+            Err(AuthError::InvalidHost)
         ));
+        sqlx::query("INSERT INTO domains (host, origin) VALUES ('managed.example', 'https://managed.example/')")
+            .execute(&auth.pool)
+            .await
+            .unwrap();
+        for host in ["go.example", "managed.example"] {
+            let key = bound(host).await.unwrap();
+            auth.revoke_key(key.key.id).await.unwrap();
+        }
         let kept = create(old.token.clone(), PASSWORD).await.unwrap();
         // A password change ends the session, so its password no longer creates keys, and the
         // key created before is revoked.
@@ -1233,7 +1429,7 @@ mod tests {
         assert!(matches!(
             auth.rotate_key(old.key.id, &session.token, NEW_PASSWORD)
                 .await,
-            Err(AuthError::Unauthorized)
+            Err(AuthError::IncorrectPassword)
         ));
         assert!(auth.key(&old.token).await.is_ok());
         let (first, second) = tokio::join!(

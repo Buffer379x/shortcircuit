@@ -192,8 +192,11 @@ async fn create_link(
         None => None,
     };
     if let Some(slug) = input.slug {
+        if domains::destination_loops(&draft.host, &slug, false, &draft.target) {
+            return Err(redirect_loop());
+        }
         draft.slug = slug;
-        let link = store::insert_link(&state.pool, &draft, protection.as_ref())
+        let link = store::insert_link(&state.pool, &draft, protection.as_ref(), &access.actor)
             .await
             .map_err(|_| Problem::unavailable())?
             .ok_or(Problem(StatusCode::CONFLICT, "slug_in_use"))?;
@@ -201,9 +204,13 @@ async fn create_link(
     }
     for _ in 0..MAX_CODE_ATTEMPTS {
         draft.slug = random_slug(state.app.config.shortcode_length)?;
-        if let Some(link) = store::insert_link(&state.pool, &draft, protection.as_ref())
-            .await
-            .map_err(|_| Problem::unavailable())?
+        if domains::destination_loops(&draft.host, &draft.slug, false, &draft.target) {
+            continue;
+        }
+        if let Some(link) =
+            store::insert_link(&state.pool, &draft, protection.as_ref(), &access.actor)
+                .await
+                .map_err(|_| Problem::unavailable())?
         {
             return Ok((StatusCode::CREATED, Json(link)));
         }
@@ -236,10 +243,13 @@ fn forbidden() -> Problem {
     Problem(StatusCode::FORBIDDEN, "insufficient_scope")
 }
 
+/// A destination that would redirect back to the same short link.
+fn redirect_loop() -> Problem {
+    Problem::invalid("redirect_loop")
+}
+
 fn title(value: String) -> Result<String, Problem> {
-    link_title(&value)
-        .map(str::to_owned)
-        .ok_or_else(|| Problem::invalid("invalid_title"))
+    link_title(&value).ok_or_else(|| Problem::invalid("invalid_title"))
 }
 
 fn description(value: String) -> Result<String, Problem> {
@@ -345,7 +355,9 @@ async fn read_preview(
     Ok((
         [
             (header::CONTENT_TYPE, "image/jpeg"),
-            (header::CACHE_CONTROL, "private, max-age=3600"),
+            // Short enough that a shared browser does not keep thumbnails long after a session
+            // ended without a logout; logout also clears the cache.
+            (header::CACHE_CONTROL, "private, max-age=300"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (
                 header::HeaderName::from_static("cross-origin-resource-policy"),
@@ -396,23 +408,6 @@ async fn update_link(
         return Err(Problem::invalid("invalid_target"));
     }
     let id = resource_id(id)?;
-    if let Some(target) = input.target.as_deref() {
-        // Read within the caller's host scope, so a host-bound key learns nothing about
-        // links on other hosts. An invisible link is reported as not found.
-        let hosts = access.allowed_hosts(&state, false).await?;
-        let mut query =
-            sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT target FROM links WHERE id = ");
-        query.push_bind(id);
-        store::push_host_scope(&mut query, &hosts);
-        let current: String = query
-            .build_query_scalar()
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|_| Problem::unavailable())?
-            .ok_or(Problem(StatusCode::NOT_FOUND, "not_found"))?;
-        let unchanged = [current.as_str()];
-        require_permitted(&state.pool, [target], &unchanged).await?;
-    }
     let update = LinkUpdate {
         target: input.target,
         title: input.title.map(title).transpose()?,
@@ -421,17 +416,54 @@ async fn update_link(
         analytics_enabled: input.analytics_enabled,
         tags: input.tags.map(tags).transpose()?,
     };
-    store::update_link(
-        &state.pool,
-        &access.allowed_hosts(&state, false).await?,
+    let hosts = access.allowed_hosts(&state, false).await?;
+    // The destination checks run in the write transaction, so a concurrent change of the
+    // link's forwarding cannot pass its own check against the old destination.
+    let mut transaction = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    if let Some(target) = update.target.as_deref() {
+        // Read within the caller's host scope, so a host-bound key learns nothing about
+        // links on other hosts. An invisible link is reported as not found.
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT links.target, links.host, links.slug, COALESCE(policy.forward_path, 0)
+             FROM links LEFT JOIN link_redirect_policies AS policy ON policy.link_id = links.id
+             WHERE links.id = ",
+        );
+        query.push_bind(id);
+        store::push_host_scope(&mut query, &hosts);
+        let (current, host, slug, forward_path): (String, String, String, bool) = query
+            .build_query_as()
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?
+            .ok_or(Problem(StatusCode::NOT_FOUND, "not_found"))?;
+        if domains::destination_loops(&host, &slug, forward_path, target) {
+            return Err(redirect_loop());
+        }
+        destinations::check_writes(&mut *transaction, [target], &[current.as_str()])
+            .await
+            .map_err(|_| Problem::unavailable())?
+            .map_err(|_| Problem::invalid("destination_not_allowed"))?;
+    }
+    let link = store::update_link_in(
+        &mut transaction,
+        &hosts,
         id,
         update,
         &access.actor,
+        history::Action::Metadata,
     )
     .await
     .map_err(|_| Problem::unavailable())?
-    .map(Json)
-    .ok_or(Problem(StatusCode::NOT_FOUND, "not_found"))
+    .ok_or(Problem(StatusCode::NOT_FOUND, "not_found"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    Ok(Json(link))
 }
 
 async fn remove_link(

@@ -17,6 +17,7 @@
   import { go } from '../lib/router.svelte';
   import { toast } from '../lib/toast.svelte';
   import { tr } from '../lib/locale.svelte';
+  import { safeHref } from '../lib/url';
 
   const defaultHost = () => app.domains?.hosts[0] ?? '';
   let draft = $state<LinkDraft>(emptyDraft(defaultHost()));
@@ -148,7 +149,7 @@
         <p class="dest truncate" title={created.target}>{created.target}</p>
         <div class="btn-group">
           <CopyButton value={shortUrl(created)} variant="primary" size="md" text={tr('copyShortLink')} />
-          <a class="btn" href={shortUrl(created)} target="_blank" rel="noreferrer noopener"><Icon name="external-link" />{tr('lnkOpen')}</a>
+          <a class="btn" href={safeHref(shortUrl(created))} target="_blank" rel="noreferrer noopener"><Icon name="external-link" />{tr('lnkOpen')}</a>
           <button type="button" class="btn" onclick={() => (overlays.qrId = created!.id)}><Icon name="qr-code" />{tr('qrCode')}</button>
         </div>
       </div>

@@ -14,7 +14,10 @@
 //! image URL is recorded, because the full URL can carry tokens.
 //!
 //! Previews run in the title lookup worker and need both switches: title lookup and preview
-//! images. Links with password or one-time protection are never fetched.
+//! images. Links with password or one-time protection are never fetched. A link whose
+//! destination an API key set is held: automatic fetches skip it until a browser session
+//! refreshes its preview or changes its destination, so a key alone cannot start outgoing
+//! requests.
 
 use std::io::Cursor;
 
@@ -23,11 +26,12 @@ use image::{
     codecs::jpeg::JpegEncoder, imageops::FilterType,
 };
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use url::Url;
 
 use crate::{
     destinations::Compiled,
+    history::Actor,
     outbound::{Failure, Fetcher, ImageFailure, Page, decode_entities, find_ignore_case},
 };
 
@@ -448,18 +452,19 @@ pub(crate) enum Outcome {
 
 pub(crate) fn failure_code(failure: Failure) -> &'static str {
     match failure {
-        Failure::Blocked => "blocked",
+        Failure::Blocked | Failure::Unresolved => "blocked",
         Failure::Busy => "busy",
-        Failure::Dns => "dns",
         Failure::Timeout => "timeout",
         Failure::Connection => "connection",
         Failure::Protocol => "protocol",
         Failure::NotHtml => "not_html",
+        Failure::Policy => "policy",
     }
 }
 
 /// Fetches and processes the page's candidate images in order until one succeeds. At most
-/// three image requests are sent. Each candidate URL must also pass the destination policy.
+/// three image requests are sent. Each candidate URL and each of its redirect hops must also
+/// pass the destination policy.
 pub(crate) async fn build(fetcher: &Fetcher, policy: &Compiled, page: &Page) -> Outcome {
     // A failure that says something about the network or the image rather than its absence.
     let mut failure: Option<&'static str> = None;
@@ -467,11 +472,7 @@ pub(crate) async fn build(fetcher: &Fetcher, policy: &Compiled, page: &Page) -> 
         .into_iter()
         .take(MAX_ATTEMPTS)
     {
-        if !policy.permits(candidate.url.as_str()) {
-            failure.get_or_insert("policy");
-            continue;
-        }
-        let bytes = match fetcher.fetch_image(candidate.url.as_str()).await {
+        let bytes = match fetcher.fetch_image(candidate.url.as_str(), policy).await {
             Ok(bytes) => bytes,
             // A missing image or an unsupported type only means there is no preview here.
             Err(ImageFailure::Fetch(Failure::Protocol) | ImageFailure::Unsupported) => continue,
@@ -541,8 +542,42 @@ macro_rules! not_protected {
     };
 }
 
+/// The link `links` is not held for an administrator: its destination was last set in a
+/// browser session.
+macro_rules! not_held {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM link_preview_holds AS hold WHERE hold.link_id = links.id)"
+    };
+}
+
+/// Records who set a link's destination, in the transaction that sets it. An API key holds the
+/// link, so automatic previews skip it, and drops a fetch that the destination change queued.
+/// A browser session releases the hold.
+pub(crate) async fn record_destination_actor(
+    connection: &mut SqliteConnection,
+    link_id: i64,
+    actor: &Actor,
+) -> Result<(), sqlx::Error> {
+    if actor.is_admin() {
+        sqlx::query("DELETE FROM link_preview_holds WHERE link_id = ?")
+            .bind(link_id)
+            .execute(connection)
+            .await?;
+        return Ok(());
+    }
+    sqlx::query("INSERT INTO link_preview_holds (link_id) VALUES (?) ON CONFLICT DO NOTHING")
+        .bind(link_id)
+        .execute(&mut *connection)
+        .await?;
+    sqlx::query("DELETE FROM link_previews WHERE link_id = ?")
+        .bind(link_id)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
 /// Queues a new fetch for one link and clears its current preview. A fetch that is already
-/// pending is kept.
+/// pending is kept. Only a browser session can request it, so it also releases a hold.
 pub(crate) async fn request(pool: &SqlitePool, id: i64) -> Result<(), RequestError> {
     let protected = sqlx::query_scalar::<_, bool>(concat!(
         "SELECT NOT ",
@@ -556,6 +591,10 @@ pub(crate) async fn request(pool: &SqlitePool, id: i64) -> Result<(), RequestErr
     if protected {
         return Err(RequestError::Protected);
     }
+    sqlx::query("DELETE FROM link_preview_holds WHERE link_id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
     sqlx::query(concat!(
         "INSERT INTO link_previews (link_id) SELECT id FROM links WHERE id = ? AND ",
         not_protected!(),
@@ -578,7 +617,8 @@ async fn job(pool: &SqlitePool, id: i64) -> Result<Option<Job>, sqlx::Error> {
          FROM link_previews AS preview JOIN links ON links.id = preview.link_id
          WHERE preview.link_id = ? AND preview.status = 'pending' AND ",
         not_protected!(),
-        ""
+        " AND ",
+        not_held!()
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -592,6 +632,8 @@ pub(crate) async fn claim(pool: &SqlitePool, id: i64) -> Result<Option<Job>, sql
     sqlx::query(concat!(
         "INSERT INTO link_previews (link_id) SELECT id FROM links WHERE id = ? AND ",
         not_protected!(),
+        " AND ",
+        not_held!(),
         "
          ON CONFLICT (link_id) DO NOTHING"
     ))
@@ -602,13 +644,16 @@ pub(crate) async fn claim(pool: &SqlitePool, id: i64) -> Result<Option<Job>, sql
 }
 
 /// The oldest pending preview, otherwise a new one for the newest link that has never had one.
-/// Each call queues at most one link, so the backlog drains at the worker's pace.
+/// Each call queues at most one link, so the backlog drains at the worker's pace. Held links are
+/// skipped.
 pub(crate) async fn next_job(pool: &SqlitePool) -> Result<Option<Job>, sqlx::Error> {
     let pending: Option<i64> = sqlx::query_scalar(concat!(
         "SELECT preview.link_id FROM link_previews AS preview
          JOIN links ON links.id = preview.link_id
          WHERE preview.status = 'pending' AND ",
         not_protected!(),
+        " AND ",
+        not_held!(),
         "
          ORDER BY preview.requested_at, preview.link_id LIMIT 1"
     ))
@@ -624,6 +669,8 @@ pub(crate) async fn next_job(pool: &SqlitePool) -> Result<Option<Job>, sqlx::Err
                                    WHERE preview.link_id = links.id)
                    AND ",
                 not_protected!(),
+                " AND ",
+                not_held!(),
                 "
                  ORDER BY links.id DESC LIMIT 1
                  ON CONFLICT (link_id) DO NOTHING
@@ -1153,7 +1200,10 @@ pub(crate) mod tests {
     }
 
     async fn page_from(server: &test_server::Server, fetcher: &Fetcher, path: &str) -> Page {
-        fetcher.fetch_page(&server.url(path), true).await.unwrap()
+        fetcher
+            .fetch_page(&server.url(path), true, &Compiled::permissive())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -1225,14 +1275,14 @@ pub(crate) mod tests {
             &server.url("/loop.png"),
         ] {
             assert_eq!(
-                fetcher.fetch_image(url).await,
+                fetcher.fetch_image(url, &policy).await,
                 Err(ImageFailure::Fetch(Failure::Blocked)),
                 "{url}"
             );
         }
 
         assert_eq!(
-            fetcher.fetch_image(&server.url("/drawing")).await,
+            fetcher.fetch_image(&server.url("/drawing"), &policy).await,
             Err(ImageFailure::Unsupported)
         );
         let page = page_from(&server, &fetcher, "/svg").await;
@@ -1241,7 +1291,7 @@ pub(crate) mod tests {
             Outcome::None
         ));
         assert_eq!(
-            fetcher.fetch_image(&server.url("/huge.png")).await,
+            fetcher.fetch_image(&server.url("/huge.png"), &policy).await,
             Err(ImageFailure::TooLarge)
         );
         let page = page_from(&server, &fetcher, "/huge").await;
@@ -1256,5 +1306,108 @@ pub(crate) mod tests {
             build(&fetcher, &blocking, &page).await,
             Outcome::Failed("policy")
         ));
+    }
+
+    #[tokio::test]
+    async fn links_whose_destination_a_key_set_wait_for_a_browser_session() {
+        use crate::store::{self, LinkDraft, LinkUpdate};
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::open_database(&directory.path().join("holds.db"))
+            .await
+            .unwrap();
+        let hosts = ["go.example".to_owned()];
+        async fn insert(pool: &SqlitePool, slug: &str, actor: &Actor) -> i64 {
+            let draft = LinkDraft {
+                host: "go.example".to_owned(),
+                slug: slug.to_owned(),
+                target: format!("https://example.test/{slug}"),
+                title: String::new(),
+                description: String::new(),
+                enabled: true,
+                analytics_enabled: true,
+                tags: Vec::new(),
+            };
+            store::insert_link(pool, &draft, None, actor)
+                .await
+                .unwrap()
+                .unwrap()
+                .id
+        }
+        async fn held(pool: &SqlitePool, id: i64) -> bool {
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM link_preview_holds WHERE link_id = ?)")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        }
+        let key = &Actor::ApiKey(7);
+        let admin = &Actor::Admin("Owner".to_owned());
+        let by_admin = insert(&pool, "admin", admin).await;
+        let by_key = insert(&pool, "key", key).await;
+        assert!(held(&pool, by_key).await);
+        assert!(!held(&pool, by_admin).await);
+
+        // The newest link was created by a key, so the backlog skips it.
+        let first = next_job(&pool).await.unwrap().unwrap();
+        assert_eq!(first.link_id, by_admin);
+        assert!(finish(&pool, &first, Outcome::None).await.unwrap());
+        assert!(next_job(&pool).await.unwrap().is_none());
+        // A title lookup does not serve a held link's preview either.
+        assert!(claim(&pool, by_key).await.unwrap().is_none());
+
+        // A key that changes a destination holds the link and drops the fetch it queued.
+        let moved = |target: &str| LinkUpdate {
+            target: Some(target.to_owned()),
+            ..LinkUpdate::default()
+        };
+        store::update_link(
+            &pool,
+            &hosts,
+            by_admin,
+            moved("https://example.test/a"),
+            key,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(held(&pool, by_admin).await);
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM link_previews")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert!(next_job(&pool).await.unwrap().is_none());
+        // Edits that keep the destination change nothing.
+        store::update_link(
+            &pool,
+            &hosts,
+            by_key,
+            LinkUpdate {
+                title: Some("Renamed".to_owned()),
+                ..LinkUpdate::default()
+            },
+            admin,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(held(&pool, by_key).await);
+
+        // A browser session releases the hold by changing the destination or by a refresh.
+        store::update_link(
+            &pool,
+            &hosts,
+            by_key,
+            moved("https://example.test/b"),
+            admin,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!held(&pool, by_key).await);
+        assert_eq!(next_job(&pool).await.unwrap().unwrap().link_id, by_key);
+        request(&pool, by_admin).await.unwrap();
+        assert!(!held(&pool, by_admin).await);
+        assert!(job(&pool, by_admin).await.unwrap().is_some());
     }
 }

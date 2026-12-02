@@ -61,6 +61,7 @@ impl BackupSchedule {
             }
             let (Some(interval), _) = self.current() else {
                 active_since = None;
+                crate::supervisor::waiting(None);
                 tokio::select! {
                     biased;
                     _ = shutdown.wait_for(|stopped| *stopped) => return,
@@ -89,22 +90,26 @@ impl BackupSchedule {
                 since.elapsed(),
                 last_attempt.map(|attempt| attempt.elapsed()),
             );
+            crate::supervisor::waiting(Some(delay));
             tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
                 Ok(()) = settings.changed() => continue,
                 _ = time::sleep(delay) => {}
             }
+            crate::supervisor::run_started();
             last_attempt = Some(Instant::now());
             let result = crate::backup::create_snapshot(&pool, &scheduled).await;
             crate::backup::record_backup_result(&backup_dir, result.is_ok()).await;
             let completed = match result {
                 Ok(path) => {
                     tracing::info!("scheduled backup verified");
+                    crate::supervisor::run_finished(None);
                     path
                 }
                 Err(_) => {
                     tracing::warn!("scheduled backup creation failed");
+                    crate::supervisor::run_failed(None);
                     let at = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |elapsed| elapsed.as_secs() as i64);

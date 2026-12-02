@@ -109,6 +109,7 @@ async fn read_traffic(
     let day: i64 = sqlx::query_scalar("SELECT unixepoch() / 86400")
         .fetch_one(&mut *transaction)
         .await?;
+    // As in the summary rankings, a host's report flags only links that are on it now.
     let mut items = sqlx::query_as::<_, FlaggedLink>(
         "WITH counts AS (
             SELECT link_id,
@@ -116,7 +117,7 @@ async fn read_traffic(
                    COALESCE(SUM(total) FILTER (WHERE day < ?1), 0) AS baseline
             FROM analytics_daily
             WHERE day BETWEEN ?1 - ?2 AND ?1 AND kind = 'redirect' AND link_id > 0
-              AND (?3 IS NULL OR host = ?3)
+              AND (?3 IS NULL OR (host = ?3 AND link_id IN (SELECT id FROM links WHERE host = ?3)))
             GROUP BY link_id
          )
          SELECT links.id, links.host, links.slug, links.title, counts.today, counts.baseline
@@ -464,12 +465,16 @@ async fn query_summary(
     .bind(link)
     .fetch_all(&mut *connection)
     .await?;
+    // A host's rankings name only links that are on that host now. A link that a domain
+    // deletion moved keeps its earlier traffic in the old host's totals, but its current host,
+    // title, and tags never appear in the old host's report. Unscoped rankings are unchanged.
     let top_links = sqlx::query_as(
         "SELECT links.id, links.host, links.slug, links.title, counts.total
          FROM (
             SELECT link_id, SUM(total) AS total FROM analytics_daily
             WHERE day BETWEEN ?1 AND ?2 AND kind = 'redirect' AND link_id > 0
-              AND (?3 IS NULL OR host = ?3) AND (?4 IS NULL OR link_id = ?4)
+              AND (?3 IS NULL OR (host = ?3 AND link_id IN (SELECT id FROM links WHERE host = ?3)))
+              AND (?4 IS NULL OR link_id = ?4)
             GROUP BY link_id ORDER BY total DESC, link_id ASC LIMIT 10
          ) AS counts
          JOIN links ON links.id = counts.link_id
@@ -497,7 +502,8 @@ async fn query_summary(
         "WITH counts AS (
             SELECT link_id, SUM(total) AS total FROM analytics_daily
             WHERE day BETWEEN ?1 AND ?2 AND kind = 'redirect' AND link_id > 0
-              AND (?3 IS NULL OR host = ?3) AND (?4 IS NULL OR link_id = ?4)
+              AND (?3 IS NULL OR (host = ?3 AND link_id IN (SELECT id FROM links WHERE host = ?3)))
+              AND (?4 IS NULL OR link_id = ?4)
             GROUP BY link_id
          )
          SELECT link_tags.tag, SUM(counts.total) AS total

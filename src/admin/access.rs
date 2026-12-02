@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
@@ -12,15 +14,21 @@ use crate::{
     confirmation::{Notice, notice},
     history::Actor,
     input::{normalize_host, request_host_port},
-    rate_limit::{ClientKey, RateLimit, TrustedProxies},
+    rate_limit::{
+        AttemptLimiter, ClientKey, MalformedRequests, RateLimit, Reserve, TrustedProxies,
+    },
 };
 
 use super::{AppState, Problem};
 
 const HTTPS_SESSION_COOKIE: &str = "__Host-shortcircuit_session";
+/// Loopback HTTP origins add the admin port, because browsers share cookies across the ports of
+/// one host, so two local instances would otherwise overwrite each other's session.
 const HTTP_SESSION_COOKIE: &str = "shortcircuit_session";
 const CSRF_HEADER: &str = "x-csrf-token";
 const LOGIN_PATH: &str = "/api/v1/auth/login";
+/// The backup download form, which carries its CSRF token in the body.
+pub(super) const BACKUP_FORM_PATH: &str = "/api/v1/system/backup";
 /// Failed setup and recovery attempts per minute across all clients.
 const BOOTSTRAP_CEILING: u32 = 600;
 /// Sign-in, setup, and recovery have their own budgets instead of the API budget.
@@ -35,12 +43,22 @@ pub struct AdminConfig {
     port: u16,
     default_port: u16,
     secure: bool,
+    cookie_name: String,
     pub(super) local_port: u16,
     pub(super) shortcode_length: usize,
     proxies: TrustedProxies,
     pub(super) entry_limit: RateLimit,
     pub(super) sensitive_limit: RateLimit,
     pub(super) api_limit: RateLimit,
+    /// The budget of admin API requests without valid credentials. The listener also charges
+    /// request heads that the HTTP parser refuses to it.
+    pub(super) unauthenticated: Arc<AttemptLimiter>,
+}
+
+fn unauthenticated_budget(limit: RateLimit) -> Arc<AttemptLimiter> {
+    Arc::new(
+        AttemptLimiter::with_limit("api_unauthenticated", limit).with_reserve(Reserve::REQUESTS),
+    )
 }
 
 impl AdminConfig {
@@ -64,18 +82,26 @@ impl AdminConfig {
             .and_then(normalize_host)
             .ok_or("invalid admin host")?;
         let default_port = if secure { 443 } else { 80 };
+        let port = url.port().unwrap_or(default_port);
+        let cookie_name = if secure {
+            HTTPS_SESSION_COOKIE.to_owned()
+        } else {
+            format!("{HTTP_SESSION_COOKIE}_{port}")
+        };
         Ok(Self {
             origin: url.origin().ascii_serialization(),
             host,
-            port: url.port().unwrap_or(default_port),
+            port,
             default_port,
             secure,
+            cookie_name,
             local_port,
             shortcode_length: DEFAULT_SHORTCODE_LENGTH,
             proxies: TrustedProxies::default(),
             entry_limit: RateLimit::PASSWORD_DEFAULT,
             sensitive_limit: RateLimit::SENSITIVE_DEFAULT,
             api_limit: RateLimit::ADMIN_DEFAULT,
+            unauthenticated: unauthenticated_budget(RateLimit::ADMIN_DEFAULT),
         })
     }
 
@@ -90,7 +116,14 @@ impl AdminConfig {
         self.entry_limit = entry_limit;
         self.sensitive_limit = sensitive_limit;
         self.api_limit = api_limit;
+        self.unauthenticated = unauthenticated_budget(api_limit);
         self
+    }
+
+    /// The charge for request heads that the admin listener's HTTP parser refuses. They count
+    /// toward the unauthenticated API budget of their client, like malformed credentials.
+    pub fn malformed_requests(&self) -> MalformedRequests {
+        MalformedRequests::new(self.unauthenticated.clone(), self.proxies.clone())
     }
 
     /// Setup and recovery: the per-client part of the sign-in budget, and a generous process
@@ -108,12 +141,8 @@ impl AdminConfig {
         Ok(self)
     }
 
-    fn cookie_name(&self) -> &'static str {
-        if self.secure {
-            HTTPS_SESSION_COOKIE
-        } else {
-            HTTP_SESSION_COOKIE
-        }
+    fn cookie_name(&self) -> &str {
+        &self.cookie_name
     }
 
     pub(super) fn cookie(&self, token: &str, ttl: u32) -> HeaderValue {
@@ -238,10 +267,40 @@ pub(super) async fn entry_access(
     let response = next.run(request).await;
     // A success, or a refusal before verification because every password worker was busy,
     // leaves the shared ceiling. Every other outcome stays charged.
-    if response.status().is_success() || response.status() == StatusCode::TOO_MANY_REQUESTS {
+    if response.status().is_success() {
+        // A success also marks the client as known, which keeps its reserve apart from other
+        // clients in its network.
+        let known = attempt.succeed();
+        if bootstrap.is_none() && !known {
+            notify_sign_in(&state).await;
+        }
+    } else if response.status() == StatusCode::TOO_MANY_REQUESTS {
         attempt.release();
     }
     Ok(response)
+}
+
+/// Queues a `sign_in` notification for a sign-in from a client key that has not signed in
+/// successfully within the known-client lifetime of this process. The event is opt-in and names
+/// neither the client nor the account.
+async fn notify_sign_in(state: &AppState) {
+    let Some(notifier) = &state.notifications else {
+        return;
+    };
+    let mut nonce = [0; 16];
+    if getrandom::fill(&mut nonce).is_err()
+        || notifier
+            .record(
+                &state.pool,
+                crate::notifications::Event::SignIn {
+                    nonce: u128::from_be_bytes(nonce),
+                },
+            )
+            .await
+            .is_err()
+    {
+        tracing::warn!("could not queue a sign-in notification");
+    }
 }
 
 async fn pending_bootstrap(state: &AppState, kind: &str) -> Result<bool, Problem> {
@@ -417,8 +476,15 @@ fn authorize_browser(
     token: String,
     session: crate::auth::Session,
 ) -> Result<Request, Problem> {
-    require_csrf(&request, &state.config, &session.csrf)?;
     let path = request.uri().path();
+    if request.method() == Method::POST && path == BACKUP_FORM_PATH {
+        // A native form cannot send the CSRF header; the handler checks the token from the
+        // form body. Under `Referrer-Policy: no-referrer` browsers send `Origin: null` for a
+        // form, so that counts only together with `Sec-Fetch-Site: same-origin`.
+        require_form_origin(request.headers(), &state.config)?;
+    } else {
+        require_csrf(&request, &state.config, &session.csrf)?;
+    }
     if request.method() == Method::POST
         && (matches!(
             path,
@@ -462,6 +528,8 @@ pub(super) async fn link_access(
             let budget = charge(&state, ClientKey::ApiKey(key.id));
             let scope = match *request.method() {
                 Method::GET | Method::HEAD => Ok("read"),
+                // The policy simulator only evaluates a draft against saved data.
+                Method::POST if is_simulation(request.uri().path()) => Ok("read"),
                 Method::POST | Method::PATCH => Ok("write"),
                 Method::DELETE => Ok("delete"),
                 _ => Err(Problem(
@@ -483,6 +551,12 @@ pub(super) async fn link_access(
         }
         _ => Err(Problem::unauthorized()),
     }
+}
+
+fn is_simulation(path: &str) -> bool {
+    path.strip_prefix("/api/v1/links/")
+        .and_then(|rest| rest.strip_suffix("/policy/simulate"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 fn with_link_access(
@@ -553,7 +627,17 @@ async fn bearer_key(state: &AppState, value: &str) -> Result<crate::auth::KeyAcc
     if !scheme.eq_ignore_ascii_case("bearer") {
         return Err(Problem::unauthorized());
     }
-    Ok(state.auth.key(token).await?)
+    let key = state.auth.key(token).await?;
+    // A key bound to a host that the configuration does not list is refused until the host is
+    // configured again. Keys of a domain deleted in the app are refused for good by `key`.
+    if let Some(host) = &key.host
+        && !crate::domains::configured(&state.pool, &state.hosts, host)
+            .await
+            .map_err(|_| Problem::unavailable())?
+    {
+        return Err(Problem::unauthorized());
+    }
+    Ok(key)
 }
 
 fn require_origin(headers: &HeaderMap, config: &AdminConfig) -> Result<(), Problem> {
@@ -565,6 +649,19 @@ fn require_origin(headers: &HeaderMap, config: &AdminConfig) -> Result<(), Probl
         return Err(Problem(StatusCode::FORBIDDEN, "invalid_origin"));
     }
     Ok(())
+}
+
+fn require_form_origin(headers: &HeaderMap, config: &AdminConfig) -> Result<(), Problem> {
+    let origin = single_header(headers, header::ORIGIN.as_str())
+        .ok()
+        .flatten();
+    let same_origin =
+        single_header(headers, "sec-fetch-site").ok().flatten() == Some("same-origin");
+    if origin == Some(config.origin.as_str()) || (same_origin && origin == Some("null")) {
+        Ok(())
+    } else {
+        Err(Problem(StatusCode::FORBIDDEN, "invalid_origin"))
+    }
 }
 
 fn require_csrf(request: &Request, config: &AdminConfig, csrf: &str) -> Result<(), Problem> {
