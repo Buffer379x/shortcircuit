@@ -38,7 +38,7 @@ LABEL org.opencontainers.image.title="ShortCircuit" \
       org.opencontainers.image.description="Self-hosted URL shortener and link management" \
       org.opencontainers.image.source="https://github.com/Buffer379x/shortcircuit" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.version="1.0.0"
+      org.opencontainers.image.version="1.1.0"
 # The pinned base can lag behind Debian security updates, so apply them at build time.
 # The service needs no setuid or setgid program, so their bits are removed: they stay inert
 # even when a runtime omits no-new-privileges or keeps the default capabilities. The shell stays

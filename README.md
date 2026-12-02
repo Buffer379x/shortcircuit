@@ -4,11 +4,11 @@
 
 ShortCircuit is a self-hosted URL shortener and link manager. It uses Rust and SQLite and is designed to run in one Docker container. You can recreate an existing short URL by configuring its original host and creating a link with the same slug.
 
-**1.0.0.** ShortCircuit is licensed under the [MIT License](LICENSE). See the [project plan](docs/PROJECT_PLAN.md) and [verification status](docs/PROJECT_STATUS.md).
+**1.1.0.** ShortCircuit is licensed under the [MIT License](LICENSE). See the [project plan](docs/PROJECT_PLAN.md) and [verification status](docs/PROJECT_STATUS.md).
 
 ## Install on Unraid
 
-Download `my-shortcircuit.xml` from the [GitHub release](https://github.com/Buffer379x/shortcircuit/releases/tag/v1.0.0) and select it in Unraid Docker Manager. Docker Manager pulls the versioned amd64 image from GitHub Container Registry and initializes its data volume automatically. [Installation and upgrade](docs/UNRAID_INSTALLATION.md)
+Download `my-shortcircuit.xml` from the [GitHub release](https://github.com/Buffer379x/shortcircuit/releases/tag/v1.1.0) and select it in Unraid Docker Manager. Docker Manager pulls the versioned amd64 image from GitHub Container Registry and initializes its data volume automatically. [Installation and upgrade](docs/UNRAID_INSTALLATION.md)
 
 ## Start the local container
 
@@ -21,9 +21,9 @@ Open `http://localhost:8081` and enter the one-time token, a username, and a pas
 
 The Analytics page shows UTC daily counts, period comparisons, and privacy settings. QR codes are available from the link list.
 
-Compose builds the development image `shortcircuit:1.0.0`, publishes both ports on loopback, and runs as UID/GID 10001. The application uses one persistent Docker volume. For a reverse proxy, set `ADMIN_ORIGIN` to the external HTTPS origin and keep the cleartext admin backend reachable only by the proxy. Use a dedicated admin hostname. [Network setup](docs/REVERSE_PROXY.md)
+Compose builds the development image `shortcircuit:1.1.0`, publishes both ports on loopback, and runs as UID/GID 10001. The application uses one persistent Docker volume. For a reverse proxy, set `ADMIN_ORIGIN` to the external HTTPS origin and keep the cleartext admin backend reachable only by the proxy. Use a dedicated admin hostname. [Network setup](docs/REVERSE_PROXY.md)
 
-Upgrading from any 0.9.0 preview, 0.8.0-preview.3, or an earlier preview preserves the existing administrator and links. 1.0.0 migrates the schema to version 30 and first writes a verified pre-upgrade snapshot to `/data/backups/pre-upgrade`. Going back to a preview means restoring that snapshot with the preview image into a separate volume. API clients that create keys must send `current_password`; see the [changelog](CHANGELOG.md#100). Follow the [upgrade instructions](docs/UNRAID_INSTALLATION.md#persistent-storage-and-updates). When upgrading from a development build that predates administrator accounts, remove `ADMIN_TOKEN_FILE` and use `setup-token` to claim the first account. Issue scoped keys from the admin interface. For account recovery, run `docker compose exec -T shortcircuit shortcircuit recovery-token` and choose **Reset password** on the sign-in screen. Recovery revokes every API key, so issue new keys afterwards.
+Upgrading from 1.0.0, any 0.9.0 preview, 0.8.0-preview.3, or an earlier preview preserves the existing administrator and links. 1.1.0 migrates the schema to version 32 and first writes a verified pre-upgrade snapshot to `/data/backups/pre-upgrade`. Going back to an older release means restoring that snapshot with the older image into a separate volume. Read the [1.1.0 upgrade notes](CHANGELOG.md#110) for API status changes, and the [1.0.0 notes](CHANGELOG.md#100) when coming from a preview: API clients that create keys must send `current_password`. Follow the [upgrade instructions](docs/UNRAID_INSTALLATION.md#persistent-storage-and-updates). When upgrading from a development build that predates administrator accounts, remove `ADMIN_TOKEN_FILE` and use `setup-token` to claim the first account. Issue scoped keys from the admin interface. For account recovery, run `docker compose exec -T shortcircuit shortcircuit recovery-token` and choose **Reset password** on the sign-in screen. Recovery revokes every API key, so issue new keys afterwards.
 
 ## Build from source
 
