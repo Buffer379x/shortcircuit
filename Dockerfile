@@ -1,5 +1,5 @@
 # Base images are pinned by digest. Update a tag and its digest together in a reviewed change.
-FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS frontend
+FROM node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS frontend
 WORKDIR /web
 COPY frontend/package.json frontend/package-lock.json ./
 # No locked package needs an install script on Linux: the native Rolldown and Lightning CSS
